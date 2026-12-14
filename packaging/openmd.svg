@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- OpenMD icon: Markdown "M" + down-arrow on a dark rounded square.
+       Drawn for v11 packaging; no prior icon asset existed in the repo. -->
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="#1f2430"/>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="none" stroke="#3a4257" stroke-width="4"/>
+  <!-- M -->
+  <path d="M48 176 V80 L96 140 L144 80 V176" fill="none" stroke="#f2f4f8"
+        stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- down arrow -->
+  <path d="M192 84 V156 M164 128 L192 158 L220 128" fill="none" stroke="#5ec8a7"
+        stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

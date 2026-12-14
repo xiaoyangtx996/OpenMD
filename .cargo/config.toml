@@ -1,0 +1,6 @@
+# Faster dev linking on Linux via lld (requires lld installed:
+# `apt install lld` / `pacman -S lld`). Scoped to the GNU Linux
+# target only; Windows/macOS/other targets keep their default
+# linker. If lld is missing, remove this file.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

@@ -1,0 +1,11 @@
+[package]
+name = "openmd-markdown"
+version = "1.0.0"
+edition = "2021"
+description = "OpenMD Markdown parsing: block model, SourceMap, HTML export"
+license = "MIT"
+
+[dependencies]
+pulldown-cmark = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

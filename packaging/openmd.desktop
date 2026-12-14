@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OpenMD
+GenericName=Markdown Editor
+Comment=Typora-style WYSIWYG Markdown editor
+Exec=openmd %F
+Icon=openmd
+Terminal=false
+Categories=Office;TextEditor;
+MimeType=text/markdown;text/x-markdown;
+StartupWMClass=OpenMD
+Keywords=markdown;editor;md;writing;

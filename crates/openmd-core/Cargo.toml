@@ -1,0 +1,9 @@
+[package]
+name = "openmd-core"
+version = "1.0.0"
+edition = "2021"
+description = "OpenMD document model: rope-backed text, transactional undo/redo, statistics"
+license = "MIT"
+
+[dependencies]
+ropey = { workspace = true }

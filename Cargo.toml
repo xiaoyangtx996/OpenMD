@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/openmd-core", "crates/openmd-markdown", "crates/openmd-app"]
+
+[workspace.dependencies]
+ropey = "1.6"
+pulldown-cmark = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Release profile (v13): strip symbols (the binary was 32.3 MB with
+# a symbol table, 25.0 MB stripped) and use thin LTO for
+# size/speed. panic stays at the default "unwind" so a
+# panic in a worker thread surfaces as a join error, not an abort.
+# Dev builds: line tables only (faster link, smaller artifacts;
+# backtraces still carry file:line). Release keeps full symbols
+# until strip.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+strip = "symbols"
+# v16 perf (memory/size track): fat LTO + one codegen unit.
+# Release builds get slower (single-threaded LTO link), dev
+# builds are unaffected. Measured on the v15 tree (same
+# sources, stripped): 32,268,160 -> 26,385,000 B (-18%),
+# gzip-6 15,432,623 -> 13,366,302 B, xz-6 10,652,620 ->
+# 10,059,772 B. Runtime memory unchanged (5 MB doc Preview
+# Anon ~118 MiB either way, Xvfb+llvmpipe).
+lto = "fat"
+codegen-units = 1
