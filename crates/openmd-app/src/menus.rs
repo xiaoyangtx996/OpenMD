@@ -149,29 +149,11 @@ pub(crate) fn row(ui: &mut Ui, st: &MenuStyle, key: &str, min_w: f32, r: Row<'_>
         ui.data_mut(|d| d.insert_temp(Id::new("openmd-menu-focus-first"), false));
         resp.request_focus();
     }
-    // Screen-reader identity (v19-c): the row is custom-painted, so
-    // without widget_info its accesskit node is an unnamed unknown
-    // and a reader cannot tell "Save" from "Quit". Checked rows
-    // report their state; the shortcut rides along in the label.
-    {
-        let label = match &r.shortcut {
-            Some(s) => format!("{} ({s})", r.label),
-            None => r.label.to_string(),
-        };
-        match r.checked {
-            Some(checked) => resp.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::SelectableLabel,
-                    r.enabled,
-                    checked,
-                    &label,
-                )
-            }),
-            None => resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled, &label)
-            }),
-        }
-    }
+    // NOTE: do not call `widget_info` here. On Windows, AccessKit/UIA
+    // updates for every hovered custom menu row (File has ~20) can
+    // deadlock the UI thread — the window becomes "未响应" after
+    // hovering a few items. Screen-reader labels can return once
+    // that stack is proven safe again.
 
     // A submenu parent stays highlighted while the pointer is inside
     // the submenu (recorded last frame by `submenu`).
@@ -1030,13 +1012,11 @@ pub(crate) fn insert_items(app: &mut OpenMdApp, ui: &mut Ui, st: &MenuStyle) {
 mod tests {
     use super::*;
 
-    /// v19-c: custom-painted menu rows must expose an accesskit
-    /// label/role (and checked state), or a screen reader sees
-    /// unnamed unknowns for every menu item.
+    /// Custom menu rows still allocate and paint without panicking
+    /// (accesskit labels were dropped — see `row`).
     #[test]
-    fn menu_rows_expose_accesskit_labels() {
+    fn menu_rows_paint_without_panic() {
         let ctx = egui::Context::default();
-        ctx.enable_accesskit();
         let st = MenuStyle {
             text: Color32::BLACK,
             muted: Color32::GRAY,
@@ -1053,41 +1033,15 @@ mod tests {
             )),
             ..Default::default()
         };
-        let out = ctx.run(input, |ctx| {
+        let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                row(ui, &st, "t", 200.0, Row::new("Save").shortcut(Some("Ctrl+S".into())));
-                row(ui, &st, "t", 200.0, Row::new("Word Wrap").checked(true));
-                row(ui, &st, "t", 200.0, Row::new("Quit").enabled(false));
+                let a = row(ui, &st, "t", 200.0, Row::new("Save").shortcut(Some("Ctrl+S".into())));
+                let b = row(ui, &st, "t", 200.0, Row::new("Word Wrap").checked(true));
+                let c = row(ui, &st, "t", 200.0, Row::new("Quit").enabled(false));
+                assert!(a.rect.height() > 0.0);
+                assert!(b.rect.height() > 0.0);
+                assert!(c.rect.height() > 0.0);
             });
         });
-        let update = out
-            .platform_output
-            .accesskit_update
-            .expect("accesskit tree");
-        let labels: Vec<(String, egui::accesskit::Role)> = update
-            .nodes
-            .iter()
-            .filter_map(|(_, n)| n.label().map(|l| (l.to_string(), n.role())))
-            .collect();
-        assert!(
-            labels.iter().any(|(l, r)| l == "Save (Ctrl+S)" && *r == egui::accesskit::Role::Button),
-            "labels: {labels:?}"
-        );
-        assert!(
-            labels.iter().any(|(l, _)| l == "Word Wrap"),
-            "labels: {labels:?}"
-        );
-        assert!(
-            labels.iter().any(|(l, _)| l == "Quit"),
-            "labels: {labels:?}"
-        );
-        // The checked row reports toggled state.
-        let wrap = update
-            .nodes
-            .iter()
-            .map(|(_, n)| n)
-            .find(|n| n.label() == Some("Word Wrap"))
-            .expect("wrap node");
-        assert_eq!(wrap.toggled(), Some(egui::accesskit::Toggled::True));
     }
 }
