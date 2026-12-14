@@ -17,7 +17,7 @@
 
 use crate::app::{FormatKind, OpenMdApp, ViewMode};
 use crate::keybindings::format_shortcut;
-use egui::containers::menu::{MenuConfig, SubMenu};
+use egui::containers::menu::MenuConfig;
 use egui::{Align2, Color32, Context, FontFamily, FontId, Id, Pos2, Response, Sense, Stroke, Ui};
 
 const ROW_H: f32 = 29.0;
@@ -217,7 +217,12 @@ pub(crate) fn sep(ui: &mut Ui, st: &MenuStyle, key: &str, min_w: f32) {
     );
 }
 
-/// A submenu row plus its popup (opens on hover, like Typora).
+/// A submenu row that expands **on click only**, inline under the
+/// row (same popup layer).
+///
+/// egui's `SubMenu` opens on hover; on Windows that nested popup
+/// freezes the UI while the pointer moves through File (hangs on
+/// the item just above the first submenu — Quick Open / 快速打开).
 pub(crate) fn submenu<R>(
     ui: &mut Ui,
     st: &MenuStyle,
@@ -229,21 +234,38 @@ pub(crate) fn submenu<R>(
     let mut r = Row::new(label);
     r.submenu = true;
     let resp = row(ui, st, key, min_w, r);
-    let inner = SubMenu::new().show(ui, &resp, content);
-    if inner.is_some() {
-        // Menu keyboard navigation (Left/Right between top-level
-        // menus) must not steal arrows from an open submenu.
+    let open_id = resp.id.with("openmd-submenu-click");
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    if resp.clicked() {
+        open = !open;
+    }
+    // Closing the parent File menu resets via frame gap: if this
+    // row is not drawn for a frame, forget open state next time.
+    let frame = ui.ctx().cumulative_frame_nr();
+    let prev = ui
+        .data(|d| d.get_temp::<u64>(open_id.with("frame")))
+        .unwrap_or(0);
+    if frame.saturating_sub(prev) > 1 {
+        open = false;
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(open_id, open);
+        d.insert_temp(open_id.with("frame"), frame);
+        d.insert_temp(resp.id.with("submenu-open"), open || resp.hovered());
+    });
+    if open {
         ui.data_mut(|d| {
             d.insert_temp(
                 Id::new("openmd-submenu-open-frame"),
                 ui.ctx().cumulative_frame_nr(),
             )
         });
+        // Keep content in the same menu popup — no nested Win32 layer.
+        let _ = ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            content(ui)
+        });
     }
-    let pointer_in_popup = inner
-        .as_ref()
-        .is_some_and(|i| ui.ctx().pointer_hover_pos().is_some_and(|p| i.response.rect.contains(p)));
-    ui.data_mut(|d| d.insert_temp(resp.id.with("submenu-open"), resp.hovered() || pointer_in_popup));
 }
 
 /// Ignore item clicks for the first frames after a top-level menu
