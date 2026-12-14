@@ -242,14 +242,9 @@ impl eframe::App for RootApp {
             // loop has cycled: the window is editable from here.
             startup_prof::mark("second_root_update");
         }
-        // eframe shows the root viewport despite
-        // `with_visible(false)` (the v8 one-frame black window);
-        // on the first frame also shrink it to 1x1 and move it
-        // off-screen, so even if the WM maps it for a frame there
-        // is effectively nothing to see. The builder in `main`
-        // already requests all of this; these commands cover
-        // platforms that ignore builder hints.
-        if !self.root_hidden {
+        // Linux/macOS: hide the root host (see NativeOptions).
+        // Windows: root IS the first document window — do not hide.
+        if !self.root_hidden && !cfg!(target_os = "windows") {
             self.root_hidden = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1.0, 1.0)));
@@ -271,35 +266,45 @@ impl eframe::App for RootApp {
                 let _ = answer.send(true);
             }
         }
-        // Drive every document window as an immediate viewport.
+        // Drive document windows. On Windows the first document
+        // paints on the root viewport (menus/dialogs work); other
+        // platforms keep every document as an immediate viewport.
         let mut windows = std::mem::take(&mut self.windows);
         let mut pending: Vec<(usize, WindowRequest)> = Vec::new();
         for (i, win) in windows.iter_mut().enumerate() {
-            let id = win.id;
-            let title = win.app.window_title();
-            // Window restore (v19-c): size/position/maximized from
-            // the persisted config (sanitised on load); extra
-            // windows cascade so they do not stack exactly.
-            let cfg = &win.app.config;
-            let mut builder = egui::ViewportBuilder::default()
-                .with_title(title)
-                .with_inner_size([
-                    cfg.window_width.unwrap_or(1100.0),
-                    cfg.window_height.unwrap_or(750.0),
-                ])
-                .with_min_inner_size([480.0, 320.0])
-                .with_maximized(cfg.window_maximized);
-            if let (Some(x), Some(y)) = (cfg.window_x, cfg.window_y) {
-                let cascade = (win.uid.min(8) as f32) * 28.0;
-                builder = builder.with_position([x + cascade, y + cascade]);
+            let host_on_root = cfg!(target_os = "windows") && i == 0;
+            if host_on_root {
+                win.app.update(ctx, frame);
+            } else {
+                let id = win.id;
+                let title = win.app.window_title();
+                // Window restore (v19-c): size/position/maximized from
+                // the persisted config (sanitised on load); extra
+                // windows cascade so they do not stack exactly.
+                let cfg = &win.app.config;
+                let mut builder = egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([
+                        cfg.window_width.unwrap_or(1100.0),
+                        cfg.window_height.unwrap_or(750.0),
+                    ])
+                    .with_min_inner_size([480.0, 320.0])
+                    .with_maximized(cfg.window_maximized);
+                if let Some(icon) = load_app_icon() {
+                    builder = builder.with_icon(icon);
+                }
+                if let (Some(x), Some(y)) = (cfg.window_x, cfg.window_y) {
+                    let cascade = (win.uid.min(8) as f32) * 28.0;
+                    builder = builder.with_position([x + cascade, y + cascade]);
+                }
+                ctx.show_viewport_immediate(
+                    id,
+                    builder,
+                    |vctx, _class| {
+                        win.app.update(vctx, frame);
+                    },
+                );
             }
-            ctx.show_viewport_immediate(
-                id,
-                builder,
-                |vctx, _class| {
-                    win.app.update(vctx, frame);
-                },
-            );
             if win.app.close_requested {
                 win.closed = true;
             }
@@ -780,6 +785,23 @@ fn check_update() -> ! {
     std::process::exit(0);
 }
 
+/// Window / taskbar icon from `packaging/openmd.png` (new brand logo).
+fn load_app_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    static ICON: std::sync::OnceLock<Option<std::sync::Arc<egui::IconData>>> =
+        std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let bytes = include_bytes!("../../../packaging/openmd.png");
+        let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+        let (width, height) = img.dimensions();
+        Some(std::sync::Arc::new(egui::IconData {
+            rgba: img.into_raw(),
+            width,
+            height,
+        }))
+    })
+    .clone()
+}
+
 fn main() -> eframe::Result<()> {
     startup_prof::init();
     startup_prof::mark("main_enter");
@@ -852,23 +874,31 @@ fn main() -> eframe::Result<()> {
     };
     let extra_files = files;
     startup_prof::mark("args_parsed");
+    // Windows: the invisible root + immediate-document viewport
+    // pattern (used on Linux to avoid a black flash and to keep
+    // multi-window after closing the first window) breaks menu
+    // popups and dialogs on Win32 — clicks look dead. Host the
+    // first document on a normal visible root instead; extra
+    // windows still use immediate viewports.
+    // Linux/macOS: keep the invisible 1x1 off-screen host.
     let options = eframe::NativeOptions {
-        // The root viewport is an invisible host for the document
-        // windows (see RootApp); it is never shown. v10 black-frame
-        // mitigation: 1x1, positioned off-screen, transparent, no
-        // decorations/taskbar entry — if the WM maps it for one
-        // frame before the first-frame hide lands, there is no
-        // 1100x750 black window to flash. Document windows are
-        // separate viewports with their own size/position, so
-        // multi-window and close-to-exit behaviour is unaffected.
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1.0, 1.0])
-            .with_position([-10000.0, -10000.0])
-            .with_title("OpenMD")
-            .with_visible(false)
-            .with_transparent(true)
-            .with_decorations(false)
-            .with_taskbar(false),
+        viewport: {
+            let mut vb = egui::ViewportBuilder::default().with_title("OpenMD");
+            if let Some(icon) = load_app_icon() {
+                vb = vb.with_icon(icon);
+            }
+            if cfg!(target_os = "windows") {
+                vb.with_inner_size([1100.0, 750.0])
+                    .with_min_inner_size([480.0, 320.0])
+            } else {
+                vb.with_inner_size([1.0, 1.0])
+                    .with_position([-10000.0, -10000.0])
+                    .with_visible(false)
+                    .with_transparent(true)
+                    .with_decorations(false)
+                    .with_taskbar(false)
+            }
+        },
         ..Default::default()
     };
     // Startup prep (v14): everything the first frame needs that
