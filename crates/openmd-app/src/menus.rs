@@ -264,6 +264,24 @@ pub(crate) fn submenu<R>(
     ui.data_mut(|d| d.insert_temp(resp.id.with("submenu-open"), resp.hovered() || pointer_in_popup));
 }
 
+/// Ignore item clicks for the first frames after a top-level menu
+/// opens so the click that opened File cannot also fire Open/Save
+/// (which used to block the UI thread inside rfd and freeze the app).
+fn menu_clicks_allowed(ui: &Ui) -> bool {
+    let id = Id::new("openmd-menu-click-guard");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (prev_frame, opened_at) = ui
+        .data(|d| d.get_temp::<(u64, u64)>(id))
+        .unwrap_or((0, frame));
+    let opened_at = if frame.saturating_sub(prev_frame) > 1 {
+        frame
+    } else {
+        opened_at
+    };
+    ui.data_mut(|d| d.insert_temp(id, (frame, opened_at)));
+    frame.saturating_sub(opened_at) >= 2
+}
+
 /// Style applied inside menu popups (and inherited by submenus).
 fn popup_config(st: MenuStyle) -> MenuConfig {
     MenuConfig::new().style(move |style: &mut egui::Style| {
@@ -336,31 +354,55 @@ pub fn show_menu_bar(app: &mut OpenMdApp, ctx: &Context, ui: &mut Ui) {
 
             top!(app.t("menu.file"), |ui: &mut Ui| {
                 let (k, w) = ("file", 300.0);
-                if row(ui, &st, k, w, Row::new(&app.t("file.new")).shortcut(sc(app, "new_document"))).clicked() {
+                let clicks = menu_clicks_allowed(ui);
+                // Prune once when the menu opens, not every frame.
+                if !clicks {
+                    app.prune_recent_files();
+                }
+                if clicks && row(ui, &st, k, w, Row::new(&app.t("file.new")).shortcut(sc(app, "new_document"))).clicked()
+                {
+                    ui.close();
                     app.new_document();
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.new")).shortcut(sc(app, "new_document")));
                 }
-                if row(ui, &st, k, w, Row::new(&app.t("file.new_window")).shortcut(sc(app, "new_window"))).clicked() {
+                if clicks
+                    && row(ui, &st, k, w, Row::new(&app.t("file.new_window")).shortcut(sc(app, "new_window"))).clicked()
+                {
+                    ui.close();
                     app.window_requests.push(crate::app::WindowRequest::NewWindow);
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.new_window")).shortcut(sc(app, "new_window")));
                 }
                 sep(ui, &st, k, w);
-                if row(ui, &st, k, w, Row::new(&app.t("file.open")).shortcut(sc(app, "open_file"))).clicked() {
+                if clicks && row(ui, &st, k, w, Row::new(&app.t("file.open")).shortcut(sc(app, "open_file"))).clicked()
+                {
+                    ui.close();
                     app.open_with_dialog();
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.open")).shortcut(sc(app, "open_file")));
                 }
-                if row(ui, &st, k, w, Row::new(&app.t("file.open_folder"))).clicked() {
-                    app.open_folder_dialog();
+                if clicks && row(ui, &st, k, w, Row::new(&app.t("file.open_folder"))).clicked() {
                     ui.close();
+                    app.open_folder_dialog();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.open_folder")));
                 }
                 sep(ui, &st, k, w);
-                if row(ui, &st, k, w, Row::new(&app.t("file.quick_open")).shortcut(sc(app, "quick_open"))).clicked() {
-                    app.qo_open();
+                if clicks
+                    && row(ui, &st, k, w, Row::new(&app.t("file.quick_open")).shortcut(sc(app, "quick_open"))).clicked()
+                {
                     ui.close();
+                    app.qo_open();
+                } else if !clicks {
+                    let _ = row(
+                        ui,
+                        &st,
+                        k,
+                        w,
+                        Row::new(&app.t("file.quick_open")).shortcut(sc(app, "quick_open")),
+                    );
                 }
-                // Recent files (persisted in config; vanished files
-                // are pruned before the list is shown).
-                app.prune_recent_files();
                 let recent = app.config.recent_files.clone();
                 submenu(ui, &st, k, w, &app.t("file.recent"), |ui| {
                     let (k, w) = ("file-recent", 240.0);
@@ -372,100 +414,158 @@ pub fn show_menu_bar(app: &mut OpenMdApp, ctx: &Context, ui: &mut Ui) {
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| path.clone());
-                        if row(ui, &st, k, w, Row::new(&label)).on_hover_text(path).clicked() {
-                            app.load_file(std::path::PathBuf::from(path));
+                        if clicks && row(ui, &st, k, w, Row::new(&label)).on_hover_text(path).clicked() {
                             ui.close();
+                            app.load_file(std::path::PathBuf::from(path));
+                        } else if !clicks {
+                            let _ = row(ui, &st, k, w, Row::new(&label)).on_hover_text(path);
                         }
                     }
                     if !recent.is_empty() {
                         sep(ui, &st, k, w);
-                        if row(ui, &st, k, w, Row::new(&app.t("file.recent_clear"))).clicked() {
-                            app.clear_recent_files();
+                        if clicks && row(ui, &st, k, w, Row::new(&app.t("file.recent_clear"))).clicked() {
                             ui.close();
+                            app.clear_recent_files();
+                        } else if !clicks {
+                            let _ = row(ui, &st, k, w, Row::new(&app.t("file.recent_clear")));
                         }
                     }
                 });
-                if row(
-                    ui,
-                    &st,
-                    k,
-                    w,
-                    Row::new(&app.t("file.reopen_closed"))
-                        .shortcut(sc(app, "reopen_closed"))
-                        .enabled(!app.closed_files.is_empty()),
-                )
-                .clicked()
+                if clicks
+                    && row(
+                        ui,
+                        &st,
+                        k,
+                        w,
+                        Row::new(&app.t("file.reopen_closed"))
+                            .shortcut(sc(app, "reopen_closed"))
+                            .enabled(!app.closed_files.is_empty()),
+                    )
+                    .clicked()
                 {
+                    ui.close();
                     app.reopen_closed_file();
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(
+                        ui,
+                        &st,
+                        k,
+                        w,
+                        Row::new(&app.t("file.reopen_closed"))
+                            .shortcut(sc(app, "reopen_closed"))
+                            .enabled(!app.closed_files.is_empty()),
+                    );
                 }
                 sep(ui, &st, k, w);
-                if row(ui, &st, k, w, Row::new(&app.t("file.save")).shortcut(sc(app, "save"))).clicked() {
+                if clicks && row(ui, &st, k, w, Row::new(&app.t("file.save")).shortcut(sc(app, "save"))).clicked() {
+                    ui.close();
                     app.save();
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.save")).shortcut(sc(app, "save")));
                 }
-                if row(ui, &st, k, w, Row::new(&app.t("file.save_as")).shortcut(sc(app, "save_as"))).clicked() {
-                    app.save_as();
+                if clicks
+                    && row(ui, &st, k, w, Row::new(&app.t("file.save_as")).shortcut(sc(app, "save_as"))).clicked()
+                {
                     ui.close();
+                    app.save_as();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.save_as")).shortcut(sc(app, "save_as")));
                 }
                 sep(ui, &st, k, w);
-                if row(ui, &st, k, w, Row::new(&app.t("file.print"))).clicked() {
+                if clicks && row(ui, &st, k, w, Row::new(&app.t("file.print"))).clicked() {
+                    ui.close();
                     app.do_print();
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.print")));
                 }
-                if row(ui, &st, k, w, Row::new(&app.t("file.export_html"))).clicked() {
+                if clicks && row(ui, &st, k, w, Row::new(&app.t("file.export_html"))).clicked() {
+                    ui.close();
                     app.do_export_html();
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.export_html")));
                 }
-                if row(ui, &st, k, w, Row::new(&app.t("file.export_html_plain"))).clicked() {
+                if clicks && row(ui, &st, k, w, Row::new(&app.t("file.export_html_plain"))).clicked() {
+                    ui.close();
                     app.do_export_html_plain();
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.export_html_plain")));
                 }
-                if row(ui, &st, k, w, Row::new(&app.t("file.export_pdf"))).clicked() {
+                if clicks && row(ui, &st, k, w, Row::new(&app.t("file.export_pdf"))).clicked() {
+                    ui.close();
                     app.do_export_pdf();
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.export_pdf")));
                 }
-                if row(ui, &st, k, w, Row::new(&app.t("file.export_png"))).clicked() {
+                if clicks && row(ui, &st, k, w, Row::new(&app.t("file.export_png"))).clicked() {
+                    ui.close();
                     app.do_export_png();
-                    ui.close();
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.export_png")));
                 }
-                if row(
-                    ui,
-                    &st,
-                    k,
-                    w,
-                    Row::new(&app.t("file.export_previous")).enabled(app.config.last_export_kind.is_some()),
-                )
-                .clicked()
+                if clicks
+                    && row(
+                        ui,
+                        &st,
+                        k,
+                        w,
+                        Row::new(&app.t("file.export_previous")).enabled(app.config.last_export_kind.is_some()),
+                    )
+                    .clicked()
                 {
-                    app.do_export_previous();
                     ui.close();
+                    app.do_export_previous();
+                } else if !clicks {
+                    let _ = row(
+                        ui,
+                        &st,
+                        k,
+                        w,
+                        Row::new(&app.t("file.export_previous")).enabled(app.config.last_export_kind.is_some()),
+                    );
                 }
                 submenu(ui, &st, k, w, &app.t("file.export_pandoc"), |ui| {
                     for (label, writer, ext) in crate::pandoc::EXPORT_FORMATS {
-                        if row(ui, &st, "file-export-pandoc", 220.0, Row::new(label)).clicked() {
-                            app.do_export_pandoc(writer, ext);
+                        if clicks && row(ui, &st, "file-export-pandoc", 220.0, Row::new(label)).clicked() {
                             ui.close();
+                            app.do_export_pandoc(writer, ext);
+                        } else if !clicks {
+                            let _ = row(ui, &st, "file-export-pandoc", 220.0, Row::new(label));
                         }
                     }
                 });
                 submenu(ui, &st, k, w, &app.t("file.import_pandoc"), |ui| {
                     for (label, exts, _reader) in crate::pandoc::IMPORT_FORMATS {
-                        if row(ui, &st, "file-import-pandoc", 220.0, Row::new(label)).clicked() {
-                            app.do_import_pandoc(exts);
+                        if clicks && row(ui, &st, "file-import-pandoc", 220.0, Row::new(label)).clicked() {
                             ui.close();
+                            app.do_import_pandoc(exts);
+                        } else if !clicks {
+                            let _ = row(ui, &st, "file-import-pandoc", 220.0, Row::new(label));
                         }
                     }
                 });
                 sep(ui, &st, k, w);
-                if row(ui, &st, k, w, Row::new(&app.t("file.settings")).shortcut(sc(app, "settings"))).clicked() {
-                    app.settings_open = true;
+                if clicks
+                    && row(ui, &st, k, w, Row::new(&app.t("file.settings")).shortcut(sc(app, "settings"))).clicked()
+                {
                     ui.close();
+                    app.settings_open = true;
+                } else if !clicks {
+                    let _ = row(ui, &st, k, w, Row::new(&app.t("file.settings")).shortcut(sc(app, "settings")));
                 }
                 sep(ui, &st, k, w);
-                if row(ui, &st, k, w, Row::new(&app.t("file.close")).shortcut(sc(app, "close_document"))).clicked() {
-                    app.close_document();
+                if clicks
+                    && row(ui, &st, k, w, Row::new(&app.t("file.close")).shortcut(sc(app, "close_document"))).clicked()
+                {
                     ui.close();
+                    app.close_document();
+                } else if !clicks {
+                    let _ = row(
+                        ui,
+                        &st,
+                        k,
+                        w,
+                        Row::new(&app.t("file.close")).shortcut(sc(app, "close_document")),
+                    );
                 }
             });
 

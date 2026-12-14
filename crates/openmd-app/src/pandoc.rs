@@ -78,9 +78,16 @@ pub fn find_pandoc() -> Option<PathBuf> {
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("pandoc");
-        if candidate.is_file() {
-            return Some(candidate);
+        // Windows looks for pandoc.exe; Unix for pandoc.
+        #[cfg(windows)]
+        let names = ["pandoc.exe", "pandoc"];
+        #[cfg(not(windows))]
+        let names = ["pandoc"];
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None

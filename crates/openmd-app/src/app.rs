@@ -53,6 +53,31 @@ pub(crate) struct PdfExportJob {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// What to do after a native file dialog returns (Windows/Linux:
+/// dialog runs off the UI thread so egui never shows "Not Responding").
+#[derive(Clone)]
+enum DialogThen {
+    OpenFile,
+    OpenFolder,
+    SaveAs,
+    ExportHtml { styled: bool },
+    ExportPng,
+    ExportPdf,
+    ExportPandoc { writer: String, ext: String },
+    ImportPandoc,
+    InsertImages,
+}
+
+enum DialogReply {
+    File(Option<PathBuf>),
+    Files(Option<Vec<PathBuf>>),
+}
+
+struct NativeDialogJob {
+    rx: std::sync::mpsc::Receiver<(DialogReply, Duration)>,
+    then: DialogThen,
+}
+
 /// A large file (>16 MiB) being read/decoded/parsed on a worker
 /// thread (v18, see `bigfile.rs`). The previous document stays
 /// in place until the load succeeds; `generation` guards against
@@ -1379,6 +1404,10 @@ pub struct OpenMdApp {
     /// Menu index to open once the (auto-hidden) menu bar has
     /// rendered and recorded its button ids.
     pub menu_pending_open: Option<usize>,
+    /// In-flight native file dialog (rfd). Kept off the UI thread
+    /// on Windows/Linux so opening File → Open cannot freeze the
+    /// window as "Not Responding".
+    native_dialog: Option<NativeDialogJob>,
     pub about_open: bool,
     /// Help → Markdown Reference cheat-sheet window.
     pub md_reference_open: bool,
@@ -2097,6 +2126,7 @@ impl OpenMdApp {
             menu_button_ids: Vec::new(),
             menu_bar_reveal: false,
             menu_pending_open: None,
+            native_dialog: None,
             about_open: false,
             md_reference_open: false,
             word_count_open: false,
@@ -6450,27 +6480,17 @@ impl OpenMdApp {
     pub fn save_as(&mut self) -> bool {
         self.flush_pending_edits_preserving();
         let default_name = self.save_as_default_name();
-        let picked = self.dialog_pick(|| {
-            rfd::FileDialog::new()
-                .set_file_name(default_name)
-                .add_filter("Markdown", &["md", "markdown", "txt"])
-                .save_file()
+        // Dialog is async on Windows/Linux; completion runs
+        // `save_as_to` / encoding prompt via `finish_native_dialog`.
+        self.run_native_dialog(DialogThen::SaveAs, move || {
+            DialogReply::File(
+                rfd::FileDialog::new()
+                    .set_file_name(default_name)
+                    .add_filter("Markdown", &["md", "markdown", "txt"])
+                    .save_file(),
+            )
         });
-        let Some(path) = picked else {
-            if self.status_msg != self.t("msg.dialog_unavailable") {
-                self.status_msg = self.t("msg.save_cancelled");
-            }
-            return false;
-        };
-        // Non-UTF-8 document: ask which encoding the new file
-        // gets instead of silently keeping the original.
-        if self.doc_encoding_suspect.is_none()
-            && self.doc_encoding != (crate::util::DocEncoding::Utf8 { bom: false })
-        {
-            self.save_as_encoding_prompt = Some(path);
-            return false;
-        }
-        self.save_as_to(path)
+        false
     }
 
     /// Save As to an already-picked path (split from the dialog so
@@ -7032,37 +7052,148 @@ impl OpenMdApp {
         }
     }
 
-    /// Run a native file dialog; a near-instant `None` means the
-    /// dialog backend is unavailable (no desktop portal), not a
-    /// user cancel — say so instead of failing silently.
-    fn dialog_pick<T>(&mut self, pick: impl FnOnce() -> Option<T>) -> Option<T> {
-        let started = std::time::Instant::now();
-        let picked = pick();
-        if picked.is_none() && started.elapsed() < Duration::from_millis(250) {
-            self.status_msg = self.t("msg.dialog_unavailable");
+    /// Run a native file dialog. On macOS rfd must stay on the UI
+    /// thread; elsewhere it runs on a worker so the egui/winit loop
+    /// keeps pumping (File menu Open/Save no longer freezes Windows
+    /// as "Not Responding").
+    fn run_native_dialog(
+        &mut self,
+        then: DialogThen,
+        run: impl FnOnce() -> DialogReply + Send + 'static,
+    ) {
+        if self.native_dialog.is_some() {
+            return;
         }
-        picked
+        #[cfg(target_os = "macos")]
+        {
+            let started = Instant::now();
+            let reply = run();
+            if matches!(
+                &reply,
+                DialogReply::File(None) | DialogReply::Files(None)
+            ) && started.elapsed() < Duration::from_millis(250)
+            {
+                self.status_msg = self.t("msg.dialog_unavailable");
+            }
+            self.finish_native_dialog(then, reply);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = Instant::now();
+            let spawn_ok = std::thread::Builder::new()
+                .name("openmd-rfd".into())
+                .spawn(move || {
+                    let reply = run();
+                    let _ = tx.send((reply, started.elapsed()));
+                })
+                .is_ok();
+            if spawn_ok {
+                self.native_dialog = Some(NativeDialogJob { rx, then });
+            } else {
+                self.status_msg = self.t("msg.dialog_unavailable");
+            }
+        }
+    }
+
+    fn poll_native_dialog(&mut self, ctx: &Context) {
+        let Some(job) = self.native_dialog.take() else {
+            return;
+        };
+        match job.rx.try_recv() {
+            Ok((reply, elapsed)) => {
+                if matches!(
+                    &reply,
+                    DialogReply::File(None) | DialogReply::Files(None)
+                ) && elapsed < Duration::from_millis(250)
+                {
+                    self.status_msg = self.t("msg.dialog_unavailable");
+                }
+                self.finish_native_dialog(job.then, reply);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.native_dialog = Some(job);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = self.t("msg.dialog_unavailable");
+            }
+        }
+    }
+
+    fn finish_native_dialog(&mut self, then: DialogThen, reply: DialogReply) {
+        match (then, reply) {
+            (DialogThen::OpenFile, DialogReply::File(Some(path))) => self.load_file(path),
+            (DialogThen::OpenFolder, DialogReply::File(Some(path))) => self.load_folder(path),
+            (DialogThen::SaveAs, DialogReply::File(Some(path))) => {
+                if self.doc_encoding_suspect.is_none()
+                    && self.doc_encoding != (crate::util::DocEncoding::Utf8 { bom: false })
+                {
+                    self.save_as_encoding_prompt = Some(path);
+                } else {
+                    let _ = self.save_as_to(path);
+                }
+            }
+            (DialogThen::SaveAs, DialogReply::File(None)) => {
+                if self.status_msg != self.t("msg.dialog_unavailable") {
+                    self.status_msg = self.t("msg.save_cancelled");
+                }
+            }
+            (DialogThen::ExportHtml { styled }, DialogReply::File(Some(path))) => {
+                self.export_html_to(&path, styled);
+            }
+            (DialogThen::ExportPng, DialogReply::File(Some(path))) => {
+                self.export_png_to(&path);
+            }
+            (DialogThen::ExportPdf, DialogReply::File(Some(path))) => {
+                self.export_pdf_to(path);
+            }
+            (
+                DialogThen::ExportPandoc { writer, ext },
+                DialogReply::File(Some(path)),
+            ) => {
+                self.export_pandoc_to(&writer, &ext, &path);
+            }
+            (
+                DialogThen::ExportHtml { .. }
+                | DialogThen::ExportPng
+                | DialogThen::ExportPdf
+                | DialogThen::ExportPandoc { .. },
+                DialogReply::File(None),
+            ) => {
+                if self.status_msg != self.t("msg.dialog_unavailable") {
+                    self.status_msg = self.t("msg.save_cancelled");
+                }
+            }
+            (DialogThen::ImportPandoc, DialogReply::File(Some(path))) => {
+                self.do_import_pandoc_path(path);
+            }
+            (DialogThen::InsertImages, DialogReply::Files(Some(paths))) => {
+                for path in paths {
+                    self.insert_image_file(path);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn open_with_dialog(&mut self) {
         if self.pending_doc_action.is_some() || self.exit_confirm_open {
             return;
         }
-        let picked = self.dialog_pick(|| {
-            rfd::FileDialog::new()
-                .add_filter("Markdown", &["md", "markdown", "mdown", "txt"])
-                .pick_file()
+        self.run_native_dialog(DialogThen::OpenFile, || {
+            DialogReply::File(
+                rfd::FileDialog::new()
+                    .add_filter("Markdown", &["md", "markdown", "mdown", "txt"])
+                    .pick_file(),
+            )
         });
-        if let Some(path) = picked {
-            self.load_file(path);
-        }
     }
 
     pub fn open_folder_dialog(&mut self) {
-        let picked = self.dialog_pick(|| rfd::FileDialog::new().pick_folder());
-        if let Some(path) = picked {
-            self.load_folder(path);
-        }
+        self.run_native_dialog(DialogThen::OpenFolder, || {
+            DialogReply::File(rfd::FileDialog::new().pick_folder())
+        });
     }
 
     // -- draft / autosave ----------------------------------------------------
@@ -8374,26 +8505,29 @@ impl OpenMdApp {
         }
     }
 
-    /// Show the save dialog for an export, starting in the export
-    /// folder (or the document's folder) with the default file name.
-    /// `None` means the user cancelled (or no dialog backend exists):
-    /// the export must abort — never fall back to writing the default
-    /// path, which silently overwrote files on cancel.
-    fn pick_export_path(&mut self, ext: &str, filter_name: &str) -> Option<PathBuf> {
+    /// Start the save dialog for an export (async on Windows/Linux).
+    fn begin_export_pick(&mut self, ext: &str, filter_name: &str, then: DialogThen) {
         let default_path = self.export_default_path(ext);
-        let mut dialog = rfd::FileDialog::new()
-            .set_file_name(
-                default_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            )
-            .add_filter(filter_name, &[ext]);
-        if let Some(dir) = default_path.parent().filter(|d| d.is_dir()) {
-            dialog = dialog.set_directory(dir);
-        }
-        self.dialog_pick(|| dialog.save_file())
+        let file_name = default_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let dir = default_path
+            .parent()
+            .filter(|d| d.is_dir())
+            .map(|d| d.to_path_buf());
+        let filter_name = filter_name.to_string();
+        let ext = ext.to_string();
+        self.run_native_dialog(then, move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_file_name(file_name)
+                .add_filter(&filter_name, &[&ext]);
+            if let Some(dir) = dir {
+                dialog = dialog.set_directory(dir);
+            }
+            DialogReply::File(dialog.save_file())
+        });
     }
 
     /// Export-target guards shared by HTML/PDF/Pandoc: never
@@ -8467,11 +8601,7 @@ impl OpenMdApp {
 
     fn do_export_html_styled(&mut self, styled: bool) {
         self.flush_pending_edits_preserving();
-        let Some(out) = self.pick_export_path("html", "HTML") else {
-            self.status_msg = self.t("msg.save_cancelled");
-            return;
-        };
-        self.export_html_to(&out, styled);
+        self.begin_export_pick("html", "HTML", DialogThen::ExportHtml { styled });
     }
 
     fn export_html_to(&mut self, out: &std::path::Path, styled: bool) {
@@ -8515,11 +8645,7 @@ impl OpenMdApp {
 
     pub fn do_export_png(&mut self) {
         self.flush_pending_edits_preserving();
-        let Some(out) = self.pick_export_path("png", "PNG") else {
-            self.status_msg = self.t("msg.save_cancelled");
-            return;
-        };
-        self.export_png_to(&out);
+        self.begin_export_pick("png", "PNG", DialogThen::ExportPng);
     }
 
     fn export_png_to(&mut self, out: &std::path::Path) {
@@ -8590,11 +8716,7 @@ impl OpenMdApp {
             return; // one export at a time; progress is in the status bar
         }
         self.flush_pending_edits_preserving();
-        let Some(out) = self.pick_export_path("pdf", "PDF") else {
-            self.status_msg = self.t("msg.save_cancelled");
-            return;
-        };
-        self.export_pdf_to(out);
+        self.begin_export_pick("pdf", "PDF", DialogThen::ExportPdf);
     }
 
     fn export_pdf_to(&mut self, out: PathBuf) {
@@ -8706,11 +8828,14 @@ impl OpenMdApp {
             self.status_msg = self.t("msg.pandoc_missing");
             return;
         }
-        let Some(out) = self.pick_export_path(ext, writer) else {
-            self.status_msg = self.t("msg.save_cancelled");
-            return;
-        };
-        self.export_pandoc_to(writer, ext, &out);
+        self.begin_export_pick(
+            ext,
+            writer,
+            DialogThen::ExportPandoc {
+                writer: writer.to_string(),
+                ext: ext.to_string(),
+            },
+        );
     }
 
     fn export_pandoc_to(&mut self, writer: &str, _ext: &str, out: &std::path::Path) {
@@ -8767,15 +8892,15 @@ impl OpenMdApp {
             self.status_msg = self.t("msg.pandoc_missing");
             return;
         }
-        let picked = self.dialog_pick(|| {
-            rfd::FileDialog::new()
-                .add_filter("Pandoc import", exts)
-                .pick_file()
+        let filter_exts: Vec<String> = exts.iter().map(|e| (*e).to_string()).collect();
+        self.run_native_dialog(DialogThen::ImportPandoc, move || {
+            let refs: Vec<&str> = filter_exts.iter().map(|s| s.as_str()).collect();
+            DialogReply::File(
+                rfd::FileDialog::new()
+                    .add_filter("Pandoc import", &refs)
+                    .pick_file(),
+            )
         });
-        let Some(path) = picked else {
-            return;
-        };
-        self.do_import_pandoc_path(path);
     }
 
     /// Import one file via Pandoc (dialog, drag-and-drop, …).
@@ -8865,17 +8990,16 @@ impl OpenMdApp {
 
     pub fn insert_image_dialog(&mut self) {
         // Multi-select: every picked image is inserted in order.
-        let picked = self.dialog_pick(|| {
-            rfd::FileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "svg", "svgz", "bmp", "avif"])
-                .pick_files()
+        self.run_native_dialog(DialogThen::InsertImages, || {
+            DialogReply::Files(
+                rfd::FileDialog::new()
+                    .add_filter(
+                        "Images",
+                        &["png", "jpg", "jpeg", "gif", "webp", "svg", "svgz", "bmp", "avif"],
+                    )
+                    .pick_files(),
+            )
         });
-        let Some(paths) = picked else {
-            return;
-        };
-        for path in paths {
-            self.insert_image_file(path);
-        }
         // Each image lands in its own paragraph (see
         // insert_image_file_inner), the last one stays in edit mode.
     }
@@ -10027,6 +10151,7 @@ impl eframe::App for OpenMdApp {
             }
         }
         self.poll_pending_load(ctx);
+        self.poll_native_dialog(ctx);
         self.poll_pdf_export(ctx);
         self.poll_picgo(ctx);
         self.poll_spell_download(ctx);
