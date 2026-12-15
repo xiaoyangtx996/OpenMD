@@ -2,22 +2,33 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-> **Status (2026-12-15): development stopped.**  
-> No more reinventing the wheel — use an existing Markdown editor instead (e.g. [Inkora](https://inkora.yomahub.com/), [Winc](https://github.com/DEEIX-AI/Winc), Typora).  
-> This repository is kept as an archive only: no further UI/feature work. The local working copy was removed; clone from GitHub if you need the code or releases.
+## Core
 
-**A fast, Typora-aligned Markdown editor in Rust — it opens `.md`
-files, edits them WYSIWYG-style, and does nothing else.**
+OpenMD aims to be the **fastest, most pleasant Markdown document
+editor**, with two north stars only:
 
-OpenMD rebuilds Typora's live-editing experience as a native Rust
-application: the block under your cursor shows its Markdown
-source, everything else shows the rendered result. Like Typora it
-is just a tool for opening and editing Markdown files — no Git, no
-terminal, no LSP, no Vim mode, no IDE features. The goal is to
-match Typora's features while beating it on performance: faster
-cold start, lower memory, faster large-file opening, lower input
-latency. **Current version: v1.0.0** — first release on this
-repository. It ships as a single self-contained binary.
+1. **UI identical to Typora** — chrome, menus, settings, and live
+   editing match Typora exactly (WYSIWYG: the block under the
+   cursor shows Markdown source; everything else is rendered). We
+   do **not** chase Inkora / Winc shell aesthetics; Typora is the
+   UI and settings reference.
+2. **Kernel & performance aligned with Winc** — outside the UI,
+   startup, open, large files, and input latency target
+   [Winc](https://github.com/DEEIX-AI/Winc): faster cold start,
+   lower memory, solid large-file handling, no keystroke lag.
+   Implemented in Rust; **no Winc code or features are copied**
+   (Winc is GPL-3.0; OpenMD is MIT).
+
+Product boundary matches Typora: open and edit `.md` only — no
+Git, no terminal, no LSP, no Vim mode, no IDE features. Math /
+diagrams follow Typora's behavior with our own implementation;
+themes and UI assets are original (no Typora CSS/icons).
+
+**Current version: v1.0.0.** Ships as a single self-contained
+binary.
+
+> Repository kept; local working copy cleaned. Clone from GitHub
+> for code or releases.
 
 ![OpenMD](image/Logo.png)
 
@@ -316,15 +327,10 @@ Release packages are built with `packaging/build-tar.sh
 
 ## Project notes
 
-[Winc](https://github.com/DEEIX-AI/Winc) is a reference for two
-things only: the choice of Rust as the implementation language,
-and the performance bar (fast startup, fast file opening, no
-input lag). It is not a feature or architecture reference —
-OpenMD does not copy any Winc features, and its math/diagram
-features follow Typora's behavior with our own implementation.
-Winc is GPL-3.0; OpenMD is MIT and contains no Winc code.
-Likewise, no Typora CSS, themes, icons or other assets are used;
-themes and UI are our own.
+See [Core](#core) above: UI → Typora; kernel / performance → Winc
+as the bar; implementation is original. Winc is GPL-3.0; OpenMD
+is MIT and contains no Winc code. No Typora CSS, themes, icons,
+or other assets are used.
 
 Version history: [`CHANGELOG.md`](CHANGELOG.md).
 

@@ -2,19 +2,18 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-> **状态（2026-12-15）：停止继续开发。**  
-> 不再造轮子：日常 Markdown 写作直接用现成编辑器（如 [Inkora](https://inkora.yomahub.com/)、[Winc](https://github.com/DEEIX-AI/Winc)、Typora 等）。  
-> 本仓库保留作历史存档，不再优化、不再跟进 UI/功能。本地工作副本已删除；需要代码或 Release 请从 GitHub 拉取。
+## 核心定位
 
-**一个用 Rust 写的、向 Typora 对齐的快速 Markdown 编辑器——只打开
-`.md` 文件、所见即所得地编辑，除此之外什么都不做。**
+OpenMD 要做**速度最快、最好用的 Markdown 文档编辑器**，北星只有两条：
 
-OpenMD 把 Typora 的 live editing 体验重建成原生 Rust 应用：光标所在
-的块显示 Markdown 源码，其余部分显示渲染结果。和 Typora 一样，它
-只是一个打开和编辑 Markdown 文件的工具——没有 Git、没有终端、没有
-LSP、没有 Vim 模式、没有 IDE 功能。目标是功能对齐 Typora，同时
-性能胜过它：冷启动更快、内存更低、大文件打开更快、输入延迟更低。
-**当前版本 v1.0.0**——本仓库首个正式版本。交付形态是单个自包含二进制。
+1. **UI 完全对齐 Typora**——界面、菜单、设置项、交互与 live editing 体验和 Typora **一模一样**（所见即所得：光标所在块显示源码，其余渲染）。不跟 Inkora / Winc 的壳去看齐；设置与操作习惯以 Typora 为准。
+2. **内核与性能对齐 Winc**——除 UI 之外，启动、打开、大文件、输入延迟等性能以 [Winc](https://github.com/DEEIX-AI/Winc) 为标杆：冷启动更快、内存更低、大文件更稳、按键无感。实现语言选 Rust；**不复制 Winc 代码或功能**（Winc GPL-3.0，OpenMD MIT）。
+
+产品边界与 Typora 相同：只打开与编辑 `.md`——没有 Git、没有终端、没有 LSP、没有 Vim 模式、没有 IDE 功能。数学 / 图表等按 Typora 行为自研；主题与界面资源均为自研，不使用 Typora 的 CSS / 图标等资产。
+
+**当前版本 v1.0.0**。交付形态是单个自包含二进制。
+
+> 仓库保留；本地工作副本已清理。需要代码或 Release 请从 GitHub 拉取。
 
 ![OpenMD](image/Logo.png)
 
@@ -257,12 +256,9 @@ Release 包用 `packaging/build-tar.sh <binary> <version> [outdir]`
 
 ## 项目说明
 
-[Winc](https://github.com/DEEIX-AI/Winc) 只作两点参照：选 Rust 作为
-实现语言，以及性能标杆（启动快、打开快、无输入延迟）。它不是功能
-或架构参照——OpenMD 不复制 Winc 的任何功能，数学/图表功能按
-Typora 的行为自研实现。Winc 是 GPL-3.0；OpenMD 是 MIT，不含任何
-Winc 代码。同样，OpenMD 不使用 Typora 的 CSS、主题、图标或任何
-资源；主题与界面均为自研。
+见上文[核心定位](#核心定位)：UI → Typora；内核 / 性能 → Winc 标杆；
+代码与功能均自研。Winc 是 GPL-3.0；OpenMD 是 MIT，不含任何 Winc
+代码。不使用 Typora 的 CSS、主题、图标或其它资源。
 
 版本历史见 [`CHANGELOG.md`](CHANGELOG.md)。
 
