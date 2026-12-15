@@ -2,6 +2,10 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+> **状态（2026-12-15）：停止继续开发。**  
+> 不再造轮子：日常 Markdown 写作直接用现成编辑器（如 [Inkora](https://inkora.yomahub.com/)、[Winc](https://github.com/DEEIX-AI/Winc)、Typora 等）。  
+> 本仓库保留作历史存档，不再优化、不再跟进 UI/功能。本地工作副本已删除；需要代码或 Release 请从 GitHub 拉取。
+
 **一个用 Rust 写的、向 Typora 对齐的快速 Markdown 编辑器——只打开
 `.md` 文件、所见即所得地编辑，除此之外什么都不做。**
 

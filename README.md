@@ -2,6 +2,10 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+> **Status (2026-12-15): development stopped.**  
+> No more reinventing the wheel — use an existing Markdown editor instead (e.g. [Inkora](https://inkora.yomahub.com/), [Winc](https://github.com/DEEIX-AI/Winc), Typora).  
+> This repository is kept as an archive only: no further UI/feature work. The local working copy was removed; clone from GitHub if you need the code or releases.
+
 **A fast, Typora-aligned Markdown editor in Rust — it opens `.md`
 files, edits them WYSIWYG-style, and does nothing else.**
 
