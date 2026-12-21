@@ -27,8 +27,9 @@ pub const VIRTUALIZE_MIN_BLOCKS: usize = 96;
 /// or a one-frame-late scroll offset never shows a blank strip.
 pub const OVERSCAN_PX: f32 = 600.0;
 
-/// Gap the renderer adds after every top-level block.
-pub const BLOCK_GAP_PX: f32 = 8.0;
+/// Nominal gap after a top-level block (the renderer varies it
+/// per block kind, 10-14px; estimates use the middle value).
+pub const BLOCK_GAP_PX: f32 = 12.0;
 
 /// Approximate line height as a multiple of the font size, calibrated
 /// against real egui layout of the perf doc in Xvfb (see the `OPENMD_-
@@ -38,7 +39,7 @@ pub const BLOCK_GAP_PX: f32 = 8.0;
 /// not shrink below their natural box); the monospace face lays
 /// out at ~1.30x and table cells (egui Grid) at ~1.43x.
 const PROP_LINE_HEIGHT_FLOOR: f32 = 1.30;
-const MONO_LINE_HEIGHT_FACTOR: f32 = 1.45;
+const MONO_LINE_HEIGHT_FACTOR: f32 = 1.6;
 const TABLE_LINE_HEIGHT_FACTOR: f32 = 1.43;
 
 /// Whether a character is full-width (CJK ideograph / Hangul / kana /
@@ -153,12 +154,13 @@ fn children_height(
     zoom: f32,
     code_line_numbers: bool,
     line_height: f32,
+    heading_scale: [f32; 6],
 ) -> f32 {
     let gaps = children.len().saturating_sub(1) as f32 * BLOCK_GAP_PX;
     children
         .iter()
         .map(|c| {
-            estimate_block_height(c, avail_w, font_size, zoom, code_line_numbers, line_height)
+            estimate_block_height(c, avail_w, font_size, zoom, code_line_numbers, line_height, heading_scale)
         })
         .sum::<f32>()
         + gaps
@@ -175,19 +177,15 @@ pub fn estimate_block_height(
     zoom: f32,
     code_line_numbers: bool,
     line_height: f32,
+    heading_scale: [f32; 6],
 ) -> f32 {
     let _ = code_line_numbers;
     match &block.kind {
         BlockKind::Heading(level) => {
-            let size = match level {
-                1 => font_size + 13.0,
-                2 => font_size + 9.0,
-                3 => font_size + 5.0,
-                4 => font_size + 2.0,
-                5 => font_size,
-                _ => font_size - 1.0,
-            } * zoom;
-            let mut h = spans_height(&block.spans, avail_w, size, line_height) + 3.0;
+            let size = font_size * heading_scale[((*level).clamp(1, 6) - 1) as usize] * zoom;
+            // Headings render at 1.3 line height plus a 10px top
+            // margin (except at the very top, ignored here).
+            let mut h = spans_height_with_factor(&block.spans, avail_w, size, 1.3) + 13.0;
             if *level <= 2 {
                 h += 9.0; // ui.separator() under H1/H2
             }
@@ -196,20 +194,21 @@ pub fn estimate_block_height(
         BlockKind::Paragraph => spans_height(&block.spans, avail_w, font_size * zoom, line_height),
         BlockKind::BlockQuote => {
             let inner = if block.children.is_empty() {
-                spans_height(&block.spans, avail_w - 16.0, font_size * zoom, line_height)
+                spans_height(&block.spans, avail_w - 20.0, font_size * zoom, line_height)
             } else {
                 children_height(
                     &block.children,
-                    avail_w - 16.0,
+                    avail_w - 20.0,
                     font_size,
                     zoom,
                     code_line_numbers,
                     line_height,
+            heading_scale,
                 )
             };
             inner + 4.0 // Quote frame margins (left 16, top/bottom 2)
         }
-        BlockKind::List { .. } => estimate_list_height(block, avail_w, font_size, zoom, code_line_numbers, line_height, 0),
+        BlockKind::List { .. } => estimate_list_height(block, avail_w, font_size, zoom, code_line_numbers, line_height, heading_scale, 0),
         BlockKind::DefinitionList => block
             .items
             .iter()
@@ -222,6 +221,7 @@ pub fn estimate_block_height(
                         zoom,
                         code_line_numbers,
                         line_height,
+            heading_scale,
                     )
             })
             .sum::<f32>()
@@ -230,7 +230,7 @@ pub fn estimate_block_height(
             // Each source line is one `ui.horizontal` row in the
             // renderer at the code pitch (1.45); long lines wrap
             // to extra visual rows.
-            let mono = (font_size - 1.0) * zoom;
+            let mono = font_size * 0.875 * zoom;
             let lh = mono_line_height(mono);
             let mut rows = 0.0f32;
             let content = openmd_markdown::code_block_content(block);
@@ -239,13 +239,13 @@ pub fn estimate_block_height(
                     (text_width_est_mono(line, mono, true) / avail_w.max(40.0)).ceil().max(1.0);
                 rows += visual;
             }
-            rows.max(1.0) * lh + 16.0 + 24.0 // frame padding + reserved floating-bar margin
+            rows.max(1.0) * lh + 24.0 + 10.0 // frame padding + reserved floating-bar margin
         }
         BlockKind::Table => {
             // Mirror the renderer: columns distributed over the
             // full content width, cells padded 10px a side and
             // 8px top/bottom (~38px single-line rows).
-            let cell_size = (font_size - 1.0) * zoom;
+            let cell_size = font_size * zoom;
             let ncols = block
                 .rows
                 .first()
@@ -272,22 +272,23 @@ pub fn estimate_block_height(
                     *w = (*w * scale).max(48.0);
                 }
             }
-            let mut h = 22.0 + 8.0; // toolbar row + grip row
+            let mut h = 2.0; // grip row (toolbar floats, no strip)
             for row in &block.rows {
                 let mut row_h = cell_size * TABLE_LINE_HEIGHT_FACTOR;
                 for (ci, cell) in row.iter().enumerate() {
                     let w = widths.get(ci).copied().unwrap_or(64.0);
                     row_h = row_h.max(spans_height_cell(cell, (w - 20.0).max(8.0), cell_size));
                 }
-                h += row_h + 16.0; // cell vertical padding
+                h += row_h + 14.0; // cell vertical padding
             }
             h
         }
         BlockKind::Hr => 9.0,
-        // Definitions render once in the end-of-document footnote
-        // section (estimated separately), not at their source
-        // position: only the block gap remains.
-        BlockKind::FootnoteDef { .. } => 0.0,
+        // Definitions render in place (R3 D-49): one small
+        // line plus the block gap, wrapping like prose.
+        BlockKind::FootnoteDef { .. } => {
+            spans_height(&block.spans, avail_w, font_size * zoom * 0.875, line_height) + 12.0
+        }
         BlockKind::Html if !block.children.is_empty() => children_height(
             &block.children,
             avail_w,
@@ -295,10 +296,11 @@ pub fn estimate_block_height(
             zoom,
             code_line_numbers,
             line_height,
+            heading_scale,
         ),
         BlockKind::Yaml | BlockKind::Html => {
             let lines = block.source.lines().count().max(1) as f32;
-            lines * mono_line_height((font_size - 1.0) * zoom) + 16.0
+            lines * mono_line_height(font_size * 0.875 * zoom) + 24.0
         }
         BlockKind::Toc => {
             // "Contents" label + one line per heading is over-counted
@@ -319,18 +321,19 @@ pub fn estimate_block_height(
         }
         BlockKind::Callout { .. } => {
             let inner = if block.children.is_empty() {
-                spans_height(&block.spans, avail_w - 16.0, font_size * zoom, line_height)
+                spans_height(&block.spans, avail_w - 20.0, font_size * zoom, line_height)
             } else {
                 children_height(
                     &block.children,
-                    avail_w - 16.0,
+                    avail_w - 20.0,
                     font_size,
                     zoom,
                     code_line_numbers,
                     line_height,
+            heading_scale,
                 )
             };
-            font_size * zoom * line_height.max(PROP_LINE_HEIGHT_FLOOR) + inner + 16.0
+            font_size * zoom * line_height.max(PROP_LINE_HEIGHT_FLOOR) + inner + 4.0
             // label line + frame padding
         }
     }
@@ -343,9 +346,10 @@ fn estimate_list_height(
     zoom: f32,
     code_line_numbers: bool,
     line_height: f32,
+    heading_scale: [f32; 6],
     depth: usize,
 ) -> f32 {
-    let indent = depth as f32 * 18.0 + 24.0;
+    let indent = depth as f32 * 30.0 + 31.0;
     let mut h = 0.0f32;
     for item in &block.items {
         h += estimate_item_height(
@@ -355,13 +359,13 @@ fn estimate_list_height(
             zoom,
             code_line_numbers,
             line_height,
+            heading_scale,
             depth,
         );
         // Per-item row spacing in the renderer: egui's default
-        // item_spacing.y (3 px) between item rows. Calibrated on
-        // perf-big (v9 probe): the old 8 px overestimated the
-        // 8-item nested list by 7.2% (712 vs 664 measured).
-        h += 5.0;
+        // item_spacing.y (3 px) + the 5px item gap (Typora item
+        // pitch ~34px at 16px body).
+        h += 8.0;
     }
     h
 }
@@ -373,6 +377,7 @@ fn estimate_item_height(
     zoom: f32,
     code_line_numbers: bool,
     line_height: f32,
+    heading_scale: [f32; 6],
     depth: usize,
 ) -> f32 {
     let size = font_size * zoom;
@@ -392,6 +397,7 @@ fn estimate_item_height(
                 zoom,
                 code_line_numbers,
                 line_height,
+                heading_scale,
                 depth + 1,
             ),
             _ => estimate_block_height(
@@ -401,6 +407,7 @@ fn estimate_item_height(
                 zoom,
                 code_line_numbers,
                 line_height,
+                heading_scale,
             ),
         };
     }
@@ -487,11 +494,11 @@ mod tests {
     fn paragraph_height_grows_with_wrapping() {
         let short = para("hello world");
         let long = para(&"hello world ".repeat(200));
-        let hs = estimate_block_height(&short, 1000.0, 15.0, 1.0, false, 1.6);
-        let hl = estimate_block_height(&long, 1000.0, 15.0, 1.0, false, 1.6);
+        let hs = estimate_block_height(&short, 1000.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]);
+        let hl = estimate_block_height(&long, 1000.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]);
         assert!(hl > hs * 4.0, "short {hs} long {hl}");
         // Narrower viewport wraps more.
-        let narrow = estimate_block_height(&long, 200.0, 15.0, 1.0, false, 1.6);
+        let narrow = estimate_block_height(&long, 200.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]);
         assert!(narrow > hl);
     }
 
@@ -505,8 +512,8 @@ mod tests {
             BlockKind::CodeBlock { lang: Some("rust".into()) },
             0, 20, format!("```rust\n{}\n```", "fn a() {}\n".repeat(20)),
         );
-        let h1 = estimate_block_height(&one, 1000.0, 15.0, 1.0, false, 1.6);
-        let h2 = estimate_block_height(&many, 1000.0, 15.0, 1.0, false, 1.6);
+        let h1 = estimate_block_height(&one, 1000.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]);
+        let h2 = estimate_block_height(&many, 1000.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]);
         assert!(h2 > h1 * 3.0, "one {h1} many {h2}");
     }
 
@@ -534,7 +541,7 @@ mod tests {
             src.len(),
             src,
         );
-        let h = estimate_block_height(&b, 1060.0, 15.0, 1.0, false, 1.6);
+        let h = estimate_block_height(&b, 1060.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]);
         assert!(
             (h - 284.0).abs() < 40.0,
             "code block estimate {h} vs measured 284"
@@ -572,7 +579,7 @@ mod tests {
             ]);
         }
         b.rows = rows;
-        let h = estimate_block_height(&b, 1060.0, 15.0, 1.0, false, 1.6);
+        let h = estimate_block_height(&b, 1060.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]);
         assert!(
             (h - 426.0).abs() < 65.0,
             "table estimate {h} vs measured ~426"
@@ -583,8 +590,8 @@ mod tests {
     fn heading_bigger_than_paragraph() {
         let mut h = Block::new(BlockKind::Heading(1), 0, 5, "# Hi".to_string());
         h.spans = vec![InlineSpan::plain("Hi", 0, 2)];
-        let hh = estimate_block_height(&h, 1000.0, 15.0, 1.0, false, 1.6);
-        let ph = estimate_block_height(&para("Hi"), 1000.0, 15.0, 1.0, false, 1.6);
+        let hh = estimate_block_height(&h, 1000.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]);
+        let ph = estimate_block_height(&para("Hi"), 1000.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]);
         assert!(hh > ph);
     }
 
@@ -622,6 +629,8 @@ mod tests {
         // 8 px block gap in the v9 Xvfb probe (avail ~1060 px).
         // v15 adds a 2px item gap after each of the 16 items
         // (8 + 8 nested), so the measurement becomes ~696px.
+        // UI-D (Typora list pitch) adds 3px more per item and a
+        // 12px block gap: ~748px.
         // Item text width must wrap to exactly 2 lines: ~130 CJK
         // chars at 15 px = 1950 px over ~1036 px available.
         let item_text = "列".repeat(130);
@@ -653,10 +662,10 @@ mod tests {
                 source_end: 100,
             });
         }
-        let h = estimate_block_height(&b, 1060.0, 15.0, 1.0, false, 1.6) + BLOCK_GAP_PX;
+        let h = estimate_block_height(&b, 1060.0, 15.0, 1.0, false, 1.6, [2.25, 1.75, 1.5, 1.25, 1.0, 0.875]) + BLOCK_GAP_PX;
         assert!(
-            (h / 696.0 - 1.0).abs() < 0.03,
-            "list estimate {h} vs measured 696"
+            (h / 748.0 - 1.0).abs() < 0.03,
+            "list estimate {h} vs measured 748"
         );
     }
 }

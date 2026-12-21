@@ -109,11 +109,98 @@ pub const DOWNLOADABLE_DICTIONARIES: &[(&str, &str)] = &[
     ("fa_IR", "fa_IR/fa_IR"),
     ("hi_IN", "hi_IN/hi_IN"),
     ("th_TH", "th_TH/th_TH"),
+    // In Typora's spell list (D-69) but not previously
+    // offered; the generic candidate paths in
+    // `dictionary_download_candidates` are tried too, and a
+    // failed download leaves the honest missing-dictionary
+    // state rather than a dead control.
+    ("ms_MY", "ms_MY/ms_MY"),
+    ("ko_KR", "ko_KR/ko_KR"),
+    ("zh_CN", "zh_CN/zh_CN"),
+    ("ja_JP", "ja_JP/ja_JP"),
 ];
 
 /// Stems offered for download (Settings language list).
 pub fn downloadable_languages() -> Vec<&'static str> {
     DOWNLOADABLE_DICTIONARIES.iter().map(|(s, _)| *s).collect()
+}
+
+/// Typora's spell-check language list, in Typora's order
+/// (D-69, measured R8 from the open dropdown, top and
+/// scrolled-to-bottom): English (US)/(UK) first, then its
+/// own sequence — not alphabetical (Limba Română before
+/// Nederlands before Magyar; فارسی before العربية;
+/// 한국어/中文/日本語/עברית last). The Settings picker
+/// shows exactly these after 自动检测语言 / 不使用拼写检查 /
+/// separator; installed dictionaries outside the list are
+/// appended after it.
+pub const TYPORA_SPELL_LANGUAGES: &[&str] = &[
+    "en_US", "en_GB", "cs_CZ", "da_DK", "de_DE", "es_ES", "el_GR", "fr_FR", "gl_ES",
+    "hr_HR", "it_IT", "ro_RO", "nl_NL", "hu_HU", "ms_MY", "pl_PL", "pt_BR", "pt_PT",
+    "ru_RU", "de_CH", "sk_SK", "sl_SI", "sv_SE", "vi_VN", "tr_TR", "uk_UA", "fa_IR",
+    "ar_EG", "ko_KR", "zh_CN", "ja_JP", "he_IL",
+];
+
+/// Human language name for a dictionary stem (D-69):
+/// Typora's spell picker lists language names ("English
+/// (US)", "Čeština", …), not locale codes. Unknown stems
+/// (a user-dropped dictionary) fall back to the stem
+/// itself so they stay identifiable.
+pub fn language_display_name(code: &str) -> String {
+    let name = match code {
+        "en_US" => "English (US)",
+        "en_GB" => "English (UK)",
+        "en_CA" => "English (Canada)",
+        "en_AU" => "English (Australia)",
+        "af_ZA" => "Afrikaans",
+        "ar_EG" => "العربية",
+        "bg_BG" => "Български",
+        "ca_ES" => "Català",
+        "cs_CZ" => "Čeština",
+        "da_DK" => "Dansk",
+        "de_DE" => "Deutsch",
+        "de_AT" => "Deutsch (Österreich)",
+        "de_CH" => "Schweizerdeutsch",
+        "el_GR" => "Ελληνικά",
+        "es_ES" => "Español",
+        "es_MX" => "Español (México)",
+        "et_EE" => "Eesti",
+        "fa_IR" => "فارسی",
+        "fi_FI" => "Suomi",
+        "fr_FR" => "Français",
+        "gl_ES" => "Galego",
+        "he_IL" => "עברית",
+        "hi_IN" => "हिन्दी",
+        "hr_HR" => "Hrvatski",
+        "hu_HU" => "Magyar",
+        "id_ID" => "Bahasa Indonesia",
+        "it_IT" => "Italiano",
+        "lt_LT" => "Lietuvių",
+        "lv_LV" => "Latviešu",
+        "nb_NO" => "Bokmål",
+        "nl_NL" => "Nederlands",
+        "nn_NO" => "Nynorsk",
+        "pl_PL" => "Polski",
+        "pt_BR" => "Português (Brasil)",
+        "pt_PT" => "Português (Portugal)",
+        "ro_RO" => "Limba Română",
+        "ms_MY" => "Orang Melayu",
+        "ko_KR" => "한국어",
+        "zh_CN" => "中文",
+        "ja_JP" => "日本語",
+        // Typora's spell list says Русский (its UI-language
+        // list says Русский Язык; D-69).
+        "ru_RU" => "Русский",
+        "sk_SK" => "Slovenčina",
+        "sl_SI" => "Slovenščina",
+        "sv_SE" => "Svenska",
+        "th_TH" => "ภาษาไทย",
+        "tr_TR" => "Türkçe",
+        "uk_UA" => "Українська мова",
+        "vi_VN" => "Tiếng Việt",
+        _ => return code.to_string(),
+    };
+    name.to_string()
 }
 
 /// Candidate remote `dir/stem` paths for `language`, best first:
@@ -141,6 +228,80 @@ pub fn dictionary_download_candidates(language: &str) -> Vec<String> {
     push(format!("{base}/{language}"));
     push(format!("{language}/{base}"));
     out
+}
+
+
+/// CLD-style language detection (D-69): script first, then
+/// stopword scoring for Latin/Cyrillic languages. Returns a
+/// Hunspell stem; CJK text maps to zh_CN (no Hunspell checking
+/// needed, the caller keeps en_US for embedded Latin words).
+/// Deterministic and offline — no network, no model download.
+pub fn detect_language(text: &str) -> &'static str {
+    let sample: String = text.chars().take(8000).collect();
+    let mut cjk = 0usize; let mut kana = 0usize; let mut hangul = 0usize;
+    let mut cyrillic = 0usize; let mut arabic = 0usize; let mut hebrew = 0usize;
+    let mut greek = 0usize; let mut thai = 0usize; let mut devanagari = 0usize;
+    for c in sample.chars() {
+        match c {
+            '\u{4e00}'..='\u{9fff}' => cjk += 1,
+            '\u{3040}'..='\u{30ff}' => kana += 1,
+            '\u{ac00}'..='\u{d7af}' => hangul += 1,
+            '\u{0400}'..='\u{04ff}' => cyrillic += 1,
+            '\u{0600}'..='\u{06ff}' => arabic += 1,
+            '\u{0590}'..='\u{05ff}' => hebrew += 1,
+            '\u{0370}'..='\u{03ff}' => greek += 1,
+            '\u{0e00}'..='\u{0e7f}' => thai += 1,
+            '\u{0900}'..='\u{097f}' => devanagari += 1,
+            _ => {}
+        }
+    }
+    let script_max = [cjk, kana, hangul, arabic, hebrew, greek, thai, devanagari]
+        .into_iter().max().unwrap_or(0);
+    if script_max >= 8 {
+        if kana >= script_max { return "ja_JP"; }
+        if hangul >= script_max { return "ko_KR"; }
+        if arabic >= script_max { return "ar_EG"; }
+        if hebrew >= script_max { return "he_IL"; }
+        if greek >= script_max { return "el_GR"; }
+        if thai >= script_max { return "th_TH"; }
+        if devanagari >= script_max { return "hi_IN"; }
+        if cjk >= script_max { return "zh_CN"; }
+    }
+    // Stopword profiles (function words are the strongest signal).
+    const PROFILES: &[(&str, &[&str])] = &[
+        ("en_US", &["the","and","of","to","in","is","you","that","it","with","for","on","are","this","be","have","not","but","they","from"]),
+        ("de_DE", &["der","die","und","ist","den","von","zu","mit","sich","des","auf","für","ist","im","dem","nicht","ein","eine","als","auch"]),
+        ("fr_FR", &["le","la","les","de","des","et","est","à","un","une","dans","que","qui","pour","pas","sur","plus","par","au","aux"]),
+        ("es_ES", &["el","la","los","las","de","y","en","un","una","es","por","con","para","que","del","se","las","su","al","lo"]),
+        ("pt_BR", &["o","a","os","as","de","e","em","um","uma","é","por","com","para","que","do","da","se","não","ao","mais"]),
+        ("it_IT", &["il","lo","la","i","gli","le","di","e","in","un","una","che","per","con","del","sono","non","si","più","anche"]),
+        ("nl_NL", &["de","het","een","van","ik","te","dat","die","in","een","hij","het","niet","zijn","is","op","aan","met","als","voor"]),
+        ("pl_PL", &["i","w","nie","to","się","na","z","do","jest","jak","ale","po","co","tak","za","od","dla","przez","czy","tylko"]),
+        ("tr_TR", &["bir","ve","de","da","bu","ne","çok","için","gibi","daha","en","hiç","kadar","sonra","önce","ile","ama","çünkü","hem","ya"]),
+        ("id_ID", &["yang","dan","di","ke","dari","ini","itu","dengan","untuk","tidak","ada","akan","pada","juga","saya","atau","dalam","bisa","lebih","sudah"]),
+        ("vi_VN", &["và","của","là","trong","có","được","cho","với","không","một","các","người","này","đã","để","từ","khi","như","về","theo"]),
+        ("sv_SE", &["och","det","att","i","en","jag","hon","som","han","på","den","med","var","sig","för","så","till","är","men","ett"]),
+        ("da_DK", &["og","det","at","i","en","jeg","hun","som","han","på","den","med","var","sig","for","så","til","er","men","et"]),
+        ("cs_CZ", &["a","se","na","je","v","to","že","s","z","do","si","i","o","po","pro","jak","ale","k","u","za"]),
+        ("ro_RO", &["și","în","de","la","un","o","pe","este","cu","nu","a","din","care","pentru","mai","prin","după","sub","între","până"]),
+        ("hu_HU", &["a","az","és","hogy","nem","van","volt","meg","el","is","azt","ezt","de","mint","csak","igen","nagyon","már","még","kell"]),
+        ("ru_RU", &["в","и","не","на","я","быть","он","с","что","а","по","это","она","этот","к","но","они","мы","как","из"]),
+        ("uk_UA", &["в","і","не","на","я","бути","він","з","що","а","по","це","вона","цей","до","але","вони","ми","як","із"]),
+        ("bg_BG", &["в","и","не","на","аз","да","той","с","че","а","по","това","тя","този","към","но","те","ние","как","от"]),
+    ];
+    let words: Vec<String> = sample.to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty()).map(|w| w.to_string()).collect();
+    if words.is_empty() { return DEFAULT_SPELL_LANGUAGE; }
+    let mut best = (DEFAULT_SPELL_LANGUAGE, 0usize);
+    for (lang, stops) in PROFILES {
+        // Cyrillic profiles only compete on Cyrillic text and vice versa.
+        let cyr_profile = matches!(*lang, "ru_RU" | "uk_UA" | "bg_BG");
+        if cyr_profile != (cyrillic >= 8) { continue; }
+        let score = words.iter().filter(|w| stops.contains(&w.as_str())).count();
+        if score > best.1 { best = (lang, score); }
+    }
+    best.0
 }
 
 /// One discovered Hunspell dictionary: `<language>.aff` + `.dic`.
@@ -784,7 +945,7 @@ impl SpellChecker {
     /// unavailable checker with `error` set — never a panic, and
     /// `check_word` then flags nothing.
     pub fn with_language(language: &str) -> Self {
-        let language = if language.trim().is_empty() {
+        let language = if language.trim().is_empty() || language.trim() == "auto" {
             DEFAULT_SPELL_LANGUAGE
         } else {
             language.trim()
@@ -894,7 +1055,7 @@ impl SpellChecker {
     /// after the first frame when the setting is on, and any real
     /// use initialises it on demand.
     pub fn lazy(language: &str) -> Self {
-        let language = if language.trim().is_empty() {
+        let language = if language.trim().is_empty() || language.trim() == "auto" {
             DEFAULT_SPELL_LANGUAGE
         } else {
             language.trim()
@@ -1139,6 +1300,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detect_language_cld_style() {
+        assert_eq!(detect_language("The quick brown fox and the dog are in the house with you"), "en_US");
+        assert_eq!(detect_language("Der Hund und die Katze sind in dem Haus und nicht auf der Straße"), "de_DE");
+        assert_eq!(detect_language("Le chat et le chien sont dans la maison pour les enfants"), "fr_FR");
+        assert_eq!(detect_language("这是中文文本用于语言检测功能测试的内容"), "zh_CN");
+        assert_eq!(detect_language("これは日本語のテキストです言語検出のテスト"), "ja_JP");
+        assert_eq!(detect_language(""), "en_US");
+    }
+
+    #[test]
     fn vendored_dictionary_checks_words() {
         let mut checker = SpellChecker::new();
         assert!(checker.available(), "no dictionary found (vendored or system)");
@@ -1220,6 +1391,19 @@ mod tests {
         for (s, e, w) in word_tokens(text) {
             assert_eq!(&text[s..e], w);
         }
+    }
+
+    #[test]
+    fn misspellings_finds_every_error_in_sentence() {
+        // F-39: only the first misspelling got a wavy
+        // underline; the checker itself must report all four.
+        let mut checker = SpellChecker::new();
+        let found = misspellings(
+            &mut checker,
+            "Thiss is a tset of speling erors here.",
+        );
+        let words: Vec<&str> = found.iter().map(|(_, _, w)| w.as_str()).collect();
+        assert_eq!(words, vec!["Thiss", "tset", "speling", "erors"]);
     }
 
     #[test]
@@ -1343,6 +1527,42 @@ mod tests {
         assert!(checker.error.is_some(), "corrupt dic must report an error");
         assert!(checker.check_word("anything"), "paused checker flags nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_display_names_are_names_not_codes() {
+        // D-69: Typora lists "English (US)", "Čeština", …
+        assert_eq!(language_display_name("en_US"), "English (US)");
+        assert_eq!(language_display_name("en_GB"), "English (UK)");
+        assert_eq!(language_display_name("cs_CZ"), "Čeština");
+        assert_eq!(language_display_name("pt_BR"), "Português (Brasil)");
+        // Every downloadable stem has a real name.
+        for code in downloadable_languages() {
+            assert_ne!(language_display_name(code), code, "{code} named");
+        }
+        // D-69 (R8): Typora's spell list order and names,
+        // incl. its non-alphabetical tail.
+        assert_eq!(TYPORA_SPELL_LANGUAGES.len(), 32);
+        assert_eq!(
+            &TYPORA_SPELL_LANGUAGES[..4],
+            ["en_US", "en_GB", "cs_CZ", "da_DK"]
+        );
+        assert_eq!(
+            &TYPORA_SPELL_LANGUAGES[11..16],
+            ["ro_RO", "nl_NL", "hu_HU", "ms_MY", "pl_PL"]
+        );
+        assert_eq!(
+            &TYPORA_SPELL_LANGUAGES[26..],
+            ["fa_IR", "ar_EG", "ko_KR", "zh_CN", "ja_JP", "he_IL"]
+        );
+        for code in TYPORA_SPELL_LANGUAGES {
+            assert_ne!(language_display_name(code), *code, "{code} named");
+        }
+        assert_eq!(language_display_name("ru_RU"), "Русский");
+        assert_eq!(language_display_name("ms_MY"), "Orang Melayu");
+        assert_eq!(language_display_name("zh_CN"), "中文");
+        // Unknown user dictionaries stay identifiable.
+        assert_eq!(language_display_name("xx_YY"), "xx_YY");
     }
 
     #[test]

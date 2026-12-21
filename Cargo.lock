@@ -2196,6 +2196,7 @@ dependencies = [
  "eframe",
  "egui",
  "encoding_rs",
+ "fancy-regex",
  "flate2",
  "image",
  "lopdf",

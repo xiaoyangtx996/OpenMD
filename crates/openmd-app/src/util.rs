@@ -494,6 +494,211 @@ pub fn find_matches_ex(
         .collect()
 }
 
+
+/// Build the find/replace regex (Typora `(.*)` toggle):
+/// case-insensitive unless `case_sensitive`, whole-word
+/// wraps the pattern in `\b(?:…)\b`. Err on invalid syntax.
+pub fn build_search_regex(
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Result<fancy_regex::Regex, ()> {
+    let pattern = if whole_word {
+        format!(r"\b(?:{query})\b")
+    } else {
+        query.to_string()
+    };
+    fancy_regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(true)
+        .build()
+        .map_err(|_| ())
+}
+
+/// Regex matches of `query` in `text` (byte ranges,
+/// non-overlapping, zero-width matches skipped). Err on
+/// invalid syntax so the find bar can flag it.
+pub fn find_matches_regex(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Result<Vec<(usize, usize)>, ()> {
+    if query.is_empty() || text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let re = build_search_regex(query, case_sensitive, whole_word)?;
+    let mut out = Vec::new();
+    for m in re.find_iter(text) {
+        let m = m.map_err(|_| ())?;
+        if m.start() < m.end() {
+            out.push((m.start(), m.end()));
+        }
+    }
+    Ok(out)
+}
+
+/// Expand a regex replacement with Typora/JavaScript
+/// substitution semantics (F-31): `$$` is a literal `$`,
+/// `$&` the whole match, `` $` `` / `$'` the text before /
+/// after the match, `$1`…`$99` capture groups (the two-digit
+/// form only when that group exists, so `c$1g` is group 1
+/// followed by `g` — fancy-regex's own expansion reads `$1g`
+/// as a capture *name* and silently drops it), and
+/// `$<name>` named groups. A `$` that starts no valid
+/// substitution stays literal, as in JS.
+pub fn expand_regex_replacement(
+    replacement: &str,
+    caps: &fancy_regex::Captures<'_>,
+    text: &str,
+    match_range: std::ops::Range<usize>,
+    capture_names: &[Option<&str>],
+) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let bytes = replacement.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'$' || i + 1 >= bytes.len() {
+            // Copy one whole char (replacement may be UTF-8).
+            let ch_len = replacement[i..].chars().next().unwrap().len_utf8();
+            out.push_str(&replacement[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        let next = bytes[i + 1];
+        match next {
+            b'$' => {
+                out.push('$');
+                i += 2;
+            }
+            b'&' => {
+                out.push_str(&text[match_range.clone()]);
+                i += 2;
+            }
+            b'`' => {
+                out.push_str(&text[..match_range.start]);
+                i += 2;
+            }
+            b'\'' => {
+                out.push_str(&text[match_range.end..]);
+                i += 2;
+            }
+            b'<' => {
+                let named: Vec<&str> =
+                    capture_names.iter().filter_map(|n| *n).collect();
+                match replacement[i + 2..].find('>') {
+                    Some(rel) if !named.is_empty() => {
+                        let name = &replacement[i + 2..i + 2 + rel];
+                        if named.contains(&name) {
+                            if let Some(m) = caps.name(name) {
+                                out.push_str(m.as_str());
+                            }
+                            i += 2 + rel + 1;
+                        } else {
+                            out.push('$');
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        out.push('$');
+                        i += 1;
+                    }
+                }
+            }
+            b'0'..=b'9' => {
+                let d1 = (next - b'0') as usize;
+                let two = if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                    Some(d1 * 10 + (bytes[i + 2] - b'0') as usize)
+                } else {
+                    None
+                };
+                // JS: prefer the two-digit group when it
+                // exists, else the one-digit group (the second
+                // digit stays literal), else literal `$n`.
+                let (group, consumed) = match two {
+                    Some(nn) if nn >= 1 && nn < caps.len() => (Some(nn), 3),
+                    _ if d1 >= 1 && d1 < caps.len() => (Some(d1), 2),
+                    _ => (None, 0),
+                };
+                match group {
+                    Some(g) => {
+                        if let Some(m) = caps.get(g) {
+                            out.push_str(m.as_str());
+                        }
+                        i += consumed;
+                    }
+                    None => {
+                        out.push('$');
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Replace every (non-zero-width) regex match in `text`,
+/// expanding `replacement` per match with
+/// [`expand_regex_replacement`]. Zero-width matches are
+/// skipped, matching the find bar's match list (F-31).
+pub fn regex_replace_all(
+    re: &fancy_regex::Regex,
+    text: &str,
+    replacement: &str,
+) -> Result<String, ()> {
+    let names: Vec<Option<&str>> = re.capture_names().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for caps in re.captures_iter(text) {
+        let caps = caps.map_err(|_| ())?;
+        let Some(m) = caps.get(0) else { continue };
+        if m.start() >= m.end() || m.start() < cursor {
+            continue;
+        }
+        out.push_str(&text[cursor..m.start()]);
+        out.push_str(&expand_regex_replacement(
+            replacement,
+            &caps,
+            text,
+            m.start()..m.end(),
+            &names,
+        ));
+        cursor = m.end();
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out)
+}
+
+/// Expand `replacement` for the single match at `range` in
+/// `text` (replace-current), with full-text context for
+/// `` $` `` / `$'` and lookaround (F-31).
+pub fn regex_expand_at(
+    re: &fancy_regex::Regex,
+    text: &str,
+    range: std::ops::Range<usize>,
+    replacement: &str,
+) -> Option<String> {
+    let names: Vec<Option<&str>> = re.capture_names().collect();
+    for caps in re.captures_iter(text) {
+        let caps = caps.ok()?;
+        let m = caps.get(0)?;
+        if m.start() == range.start && m.end() == range.end {
+            return Some(expand_regex_replacement(
+                replacement, &caps, text, range, &names,
+            ));
+        }
+        if m.start() > range.start {
+            break;
+        }
+    }
+    None
+}
+
 /// Convert a char-index range to a byte range in `text`.
 /// Single pass with early exit (v15): the old form scanned the
 /// whole text twice (`char_indices` plus a `chars().count()`)
@@ -584,6 +789,7 @@ fn split_source_table(source: &str) -> (Vec<Vec<String>>, Vec<String>, Vec<Strin
 
 /// Table source edits. Each returns the new table source (or the input
 /// unchanged when the operation does not apply).
+#[allow(dead_code)] // table ops kept for tests/menu parity
 pub fn table_add_row(source: &str) -> String {
     let (mut rows, aligns, _) = split_source_table(source);
     if rows.is_empty() {
@@ -594,6 +800,7 @@ pub fn table_add_row(source: &str) -> String {
     join_table_rows(&rows, &aligns)
 }
 
+#[allow(dead_code)] // table ops kept for tests/menu parity
 pub fn table_del_row(source: &str) -> String {
     let (mut rows, aligns, _) = split_source_table(source);
     if rows.len() <= 2 {
@@ -603,6 +810,7 @@ pub fn table_del_row(source: &str) -> String {
     join_table_rows(&rows, &aligns)
 }
 
+#[allow(dead_code)] // table ops kept for tests/menu parity
 pub fn table_add_col(source: &str) -> String {
     let (mut rows, aligns, _) = split_source_table(source);
     if rows.is_empty() {
@@ -616,6 +824,7 @@ pub fn table_add_col(source: &str) -> String {
     join_table_rows(&rows, &aligns)
 }
 
+#[allow(dead_code)] // table ops kept for tests/menu parity
 pub fn table_del_col(source: &str) -> String {
     let (mut rows, aligns, _) = split_source_table(source);
     if rows.is_empty() || rows[0].len() <= 1 {
@@ -1069,6 +1278,203 @@ pub fn in_fenced_code(text: &str, byte_pos: usize) -> bool {
     fence.is_some()
 }
 
+/// Tab / Shift+Tab inside a fenced code block's edit buffer
+/// (F-38). Returns `(new_buf, sel_start, sel_end)`, or `None`
+/// when there is nothing to indent (no content lines).
+///
+/// * No selection, Tab: insert `width` spaces at the cursor
+///   (Typora code indent). On a fence line — where Typora
+///   shows no editable fence at all — indent the nearest
+///   content line instead and land after its indent.
+/// * Selection, Tab: indent every selected *content* line;
+///   the fence lines are never indented (select-all + Tab
+///   used to push the fences in too, breaking the block).
+/// * Shift+Tab: dedent the selected content lines (or the
+///   cursor's content line) by up to `width` spaces.
+pub fn code_tab_edit(
+    buf: &str,
+    s: usize,
+    e: usize,
+    width: usize,
+    shift: bool,
+) -> Option<(String, usize, usize)> {
+    let width = width.max(1);
+    let (s, e) = (s.min(buf.len()), e.min(buf.len()));
+    let (s, e) = (s.min(e), s.max(e));
+    // Line starts and whether each line is a fence line.
+    let mut lines: Vec<(usize, bool)> = Vec::new(); // (start, is_fence)
+    let mut offset = 0usize;
+    loop {
+        let line_end = buf[offset..]
+            .find('\n')
+            .map(|i| offset + i)
+            .unwrap_or(buf.len());
+        let content = &buf[offset..line_end];
+        let trimmed = content.trim_start_matches(' ');
+        let is_fence = content.len() - trimmed.len() <= 3
+            && (trimmed.starts_with("```") || trimmed.starts_with("~~~"));
+        lines.push((offset, is_fence));
+        if line_end >= buf.len() {
+            break;
+        }
+        offset = line_end + 1;
+        if offset > buf.len() {
+            break;
+        }
+        if offset == buf.len() {
+            lines.push((offset, false));
+            break;
+        }
+    }
+    // Content lines: between the opening and closing fences
+    // when both are present; a lone opening fence still
+    // protects its own line.
+    let first_fence = lines.first().is_some_and(|&(_, f)| f);
+    let last_fence = lines.len() > 1 && lines.last().is_some_and(|&(_, f)| f);
+    let lo = usize::from(first_fence);
+    let hi = lines.len() - usize::from(last_fence);
+    let content: Vec<usize> = lines[lo..hi.max(lo)]
+        .iter()
+        .map(|&(start, _)| start)
+        .collect();
+    if content.is_empty() {
+        return None;
+    }
+    let line_start_of = |pos: usize| -> usize {
+        buf[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0)
+    };
+    if !shift && s == e {
+        let ls = line_start_of(s);
+        if content.contains(&ls) {
+            let mut out = buf.to_string();
+            out.insert_str(s, &" ".repeat(width));
+            return Some((out, s + width, s + width));
+        }
+        // Cursor on a fence line: indent the nearest content
+        // line (first for the opener, last for the closer).
+        let target = if ls == 0 { content[0] } else { *content.last().unwrap() };
+        let mut out = buf.to_string();
+        out.insert_str(target, &" ".repeat(width));
+        return Some((out, target + width, target + width));
+    }
+    // Selected (or cursor) content lines.
+    let first_ls = line_start_of(s);
+    let mut starts: Vec<usize> = content
+        .iter()
+        .copied()
+        .filter(|&ls| {
+            if s == e {
+                ls == first_ls
+            } else {
+                ls >= first_ls && ls < e
+            }
+        })
+        .collect();
+    if starts.is_empty() {
+        // Selection covers only fence line(s): indent the
+        // nearest content line rather than the fence.
+        starts.push(if first_ls == 0 {
+            content[0]
+        } else {
+            *content.last().unwrap()
+        });
+    }
+    // Per-line deltas first, so selection mapping can tell a
+    // selection starting on the fence (before the first
+    // indented line: unmoved) from one inside the content.
+    let deltas: Vec<(usize, isize)> = starts
+        .iter()
+        .map(|&ls| {
+            if shift {
+                let strip = buf[ls..]
+                    .bytes()
+                    .take_while(|b| *b == b' ')
+                    .count()
+                    .min(width);
+                (ls, -(strip as isize))
+            } else {
+                (ls, width as isize)
+            }
+        })
+        .collect();
+    let mut out = buf.to_string();
+    for &(ls, delta) in deltas.iter().rev() {
+        if delta > 0 {
+            out.insert_str(ls, &" ".repeat(delta as usize));
+        } else if delta < 0 {
+            out.replace_range(ls..ls + (-delta) as usize, "");
+        }
+    }
+    let map_pos = |pos: usize| -> usize {
+        let mut mapped = pos as isize;
+        for &(ls, delta) in &deltas {
+            if ls < pos {
+                mapped += delta;
+                // Dedent: a position inside the stripped
+                // indent clamps to the (shifted) line start.
+                if delta < 0 && pos < ls + (-delta) as usize {
+                    mapped = mapped.max(ls as isize + deltas
+                        .iter()
+                        .filter(|&&(l2, _)| l2 < ls)
+                        .map(|&(_, d)| d)
+                        .sum::<isize>());
+                }
+            }
+        }
+        mapped.max(0) as usize
+    };
+    let ns = map_pos(s);
+    let ne = map_pos(e).max(ns).min(out.len());
+    Some((out, ns, ne))
+}
+
+/// Move a byte position by `delta` source lines, keeping the
+/// character column (clamped to the target line's length).
+/// PageUp/PageDown in the source editor and inside one huge
+/// Preview block (F-32).
+pub fn move_by_lines(text: &str, pos: usize, delta: isize) -> usize {
+    let mut pos = pos.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    let line_start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let col = text[line_start..pos].chars().count();
+    let mut start = line_start;
+    if delta > 0 {
+        for _ in 0..delta {
+            match text[start..].find('\n') {
+                Some(i) => start += i + 1,
+                None => break,
+            }
+        }
+    } else {
+        for _ in 0..(-delta) {
+            if start == 0 {
+                break;
+            }
+            start = text[..start - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        }
+    }
+    let line_end = text[start..]
+        .find('\n')
+        .map(|i| start + i)
+        .unwrap_or(text.len());
+    let mut at = start;
+    for (n, (b, _)) in text[start..line_end].char_indices().enumerate() {
+        if n == col {
+            at = start + b;
+            return at;
+        }
+        at = start + b;
+    }
+    // Column past the line end (or empty line): land at end.
+    if text[start..line_end].chars().count() > col {
+        at
+    } else {
+        line_end
+    }
+}
+
 /// Enter at the end of (or inside) a list item / quote line:
 /// continue the marker on the new line (Typora behaviour).
 /// `before` is the buffer up to the insertion point (the newline
@@ -1082,9 +1488,9 @@ pub fn in_fenced_code(text: &str, byte_pos: usize) -> bool {
 ///   full prefix (with the ordered number incremented).
 /// * Enter on an *empty* item/quote exits it: the marker is
 ///   removed instead of endlessly continuing.
-fn enter_continuation(before: &str, after: &str) -> Option<(String, usize)> {
+fn enter_continuation(before: &str, after: &str, preview: bool) -> Option<(String, usize)> {
     let (delete_before, insert, cursor_from_edit_start) =
-        enter_continuation_edit(before, after)?;
+        enter_continuation_edit(before, after, preview)?;
     let edit_start = before.len() - delete_before;
     let text = format!("{}{}{}", &before[..edit_start], insert, after);
     let cursor = before[..edit_start].chars().count()
@@ -1101,6 +1507,7 @@ fn enter_continuation(before: &str, after: &str) -> Option<(String, usize)> {
 pub fn enter_continuation_edit(
     before: &str,
     after: &str,
+    preview: bool,
 ) -> Option<(usize, String, usize)> {
     let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let line = &before[line_start..];
@@ -1183,7 +1590,21 @@ pub fn enter_continuation_edit(
         // (quote markers normalize to `> `, so the kept text
         // is not always a prefix of the typed line: `>>`
         // exits to `> `).
-        let _ = head;
+        // Exiting to column 0 after a list/quote needs a blank
+        // line before whatever is typed next, or the new
+        // paragraph is a lazy continuation of the last item
+        // (`- a\npara` is still the item). Nested exits keep
+        // their indent/quote container and stay inside.
+        let keep = if preview
+            && keep.is_empty()
+            && !head.is_empty()
+            && !head.ends_with("\n\n")
+            && !after.starts_with('\n')
+        {
+            "\n".to_string()
+        } else {
+            keep
+        };
         let cursor = keep.len();
         return Some((before.len() - line_start, keep, cursor));
     }
@@ -1191,7 +1612,10 @@ pub fn enter_continuation_edit(
         Some(m) => {
             let bytes = m.as_bytes();
             if matches!(bytes[0], b'-' | b'*' | b'+') {
-                if m.len() > 2 {
+                if m.ends_with("[] ") {
+                    // Typora's compact task form stays compact.
+                    format!("{} [] ", bytes[0] as char)
+                } else if m.len() > 2 {
                     // Task item: fresh unchecked box.
                     format!("{} [ ] ", bytes[0] as char)
                 } else {
@@ -1204,7 +1628,9 @@ pub fn enter_continuation_edit(
                 let num: u64 = m[..digits].parse().unwrap_or(u64::MAX);
                 let num = num.saturating_add(1);
                 let delim = bytes[digits] as char;
-                if m.len() > digits + 2 {
+                if m.ends_with("[] ") {
+                    format!("{}{} [] ", num, delim)
+                } else if m.len() > digits + 2 {
                     format!("{}{} [ ] ", num, delim)
                 } else {
                     format!("{}{} ", num, delim)
@@ -1216,6 +1642,248 @@ pub fn enter_continuation_edit(
     let inserted = format!("\n{prefix}{next_marker}");
     let cursor = inserted.len();
     Some((0, inserted, cursor))
+}
+
+/// Enter in the Preview (WYSIWYG) block editor, Typora-style:
+/// a heading / hr / `[toc]` line ends the block and starts a
+/// new paragraph below; a `| A | B |` line becomes a table
+/// (delimiter row + one empty row, cursor in its first cell);
+/// a code/math fence opens with its closing fence already in
+/// place and the cursor on the empty line between; a plain
+/// paragraph line breaks into a new paragraph (`\n\n`, where
+/// Shift+Enter keeps the soft break — the caller suppresses
+/// this transform then). `before`/`after` split the buffer at
+/// the Enter insertion point (newline excluded). Returns the
+/// rewritten buffer and cursor char index.
+/// A default code-block language safe to write into a fence
+/// info string, or `None` when the configured value is
+/// malformed (R7 review P1-3): whitespace, backticks,
+/// tildes, braces, quotes or any other punctuation would
+/// corrupt the fence (` ```rust x `, ` ```ru`st `), so the
+/// injection is refused instead of writing a broken info
+/// string. Real language names (`rust`, `c++`, `c#`,
+/// `objective-c`, `asp.net`, `shell-session`) pass.
+pub fn sanitized_code_language(raw: &str) -> Option<&str> {
+    let lang = raw.trim();
+    (!lang.is_empty()
+        && lang.len() <= 32
+        && lang
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '#' | '.' | '-' | '_')))
+    .then_some(lang)
+}
+
+fn enter_preview_transform(
+    before: &str,
+    after: &str,
+    default_code_lang: Option<&str>,
+) -> Option<(String, usize)> {
+    // Enter inside a link/image destination (the Ctrl+K flow:
+    // `[word](https://…|` + Enter) confirms the link: the
+    // cursor jumps out of the closing paren and the rest of
+    // the line stays in the same paragraph (F-07 — the old
+    // form started a new paragraph and dragged ` here` into
+    // it, so typing landed as `AFTERhere` below). Only when
+    // nothing but whitespace follows the link does Enter
+    // also open the new paragraph, like Enter at a line end.
+    if let Some(rest) = after.strip_prefix(')') {
+        if let Some(open) = before.rfind("](") {
+            let dest = &before[open + 2..];
+            if !dest.contains([')', '\n'])
+                && !dest.trim().is_empty()
+            {
+                if rest.trim().is_empty() {
+                    let text = format!("{before})\n\n{rest}");
+                    let cursor = before.chars().count() + 3;
+                    return Some((text, cursor));
+                }
+                // F-07: exit the link with a space on each
+                // side of the cursor, so typing continues as
+                // `) AFTER here` — not `)AFTER here` (cursor
+                // before the existing space) and not
+                // `) AFTERhere` (cursor past it). With one
+                // existing space, insert a second and land
+                // between them; with none, insert both.
+                // Punctuation tails stay glued.
+                let spaces = rest.bytes().take_while(|b| *b == b' ').count();
+                let tail = &rest[spaces..];
+                if tail.starts_with(|c: char| c.is_alphanumeric()) {
+                    let text = format!("{before})  {tail}");
+                    let cursor = before.chars().count() + 2;
+                    return Some((text, cursor));
+                }
+                let text = format!("{before}){rest}");
+                let cursor = before.chars().count() + 1;
+                return Some((text, cursor));
+            }
+        }
+    }
+    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line = &before[line_start..];
+    let trimmed = line.trim();
+    let at = before.chars().count();
+    let after_line = after.split('\n').next().unwrap_or("");
+    // Heading: Enter at the end starts a new paragraph below;
+    // Enter in the middle splits into two headings of the same
+    // level (Typora, F-29 — the tail used to demote to a plain
+    // paragraph). An empty heading converts back to a paragraph.
+    let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+    if (1..=6).contains(&hashes)
+        && line.trim_start().starts_with('#')
+        && (trimmed.len() == hashes || trimmed[hashes..].starts_with(' '))
+    {
+        if trimmed[hashes..].trim().is_empty() && after_line.trim().is_empty() {
+            let text = format!("{}{}", &before[..line_start], after);
+            return Some((text, before[..line_start].chars().count()));
+        }
+        if !after_line.trim().is_empty() {
+            if trimmed[hashes..].trim().is_empty() {
+                // Enter at the heading's content start: an empty
+                // paragraph above, the heading stays intact below.
+                let text = format!("{}\n\n{}{}", &before[..line_start], line, after);
+                let cursor = before[..line_start].chars().count()
+                    + 2
+                    + line.chars().count();
+                return Some((text, cursor));
+            }
+            // Mid-heading split: the tail keeps the heading level.
+            // A space the split left at the tail's head is the word
+            // separator, not content (`# Hello| World`).
+            let tail = after.strip_prefix(' ').unwrap_or(after);
+            let marker = format!("{} ", "#".repeat(hashes));
+            let text = format!("{before}\n\n{marker}{tail}");
+            return Some((text, at + 2 + marker.chars().count()));
+        }
+        return Some((format!("{before}\n\n{after}"), at + 2));
+    }
+    // Thematic break / [toc]: block ends, new paragraph below.
+    let is_hr = trimmed.len() >= 3
+        && (trimmed.bytes().all(|b| b == b'-')
+            || trimmed.bytes().all(|b| b == b'*')
+            || trimmed.bytes().all(|b| b == b'_'));
+    if (is_hr || trimmed.eq_ignore_ascii_case("[toc]"))
+        && after_line.trim().is_empty()
+    {
+        return Some((format!("{before}\n\n{after}"), at + 2));
+    }
+    // Code fence opener with no closing fence below: insert
+    // the empty code line and the closing fence, cursor
+    // between them (typing the fence by hand afterwards used
+    // to leave a stray auto-paired backtick line).
+    for fence in ["```", "~~~"] {
+        if trimmed.starts_with(fence)
+            && !trimmed[fence.len()..].contains(fence.chars().next().unwrap())
+            && after_line.trim().is_empty()
+            && !after.lines().any(|l| l.trim_start().starts_with(fence))
+            && !in_fenced_code(&before[..line_start], line_start)
+        {
+            let close = &trimmed[..fence.len()];
+            // Default code language (R7 review P1-3): Typora's
+            // "Inserting a code block via Markdown" option
+            // applies here — a bare hand-typed fence completed
+            // with Enter gains the configured language. A
+            // fence the user already gave a language keeps it.
+            if trimmed == fence {
+                if let Some(lang) = default_code_lang {
+                    let fence_end = line_start + line.find(fence).unwrap_or(0) + fence.len();
+                    let head = &before[..fence_end];
+                    return Some((
+                        format!("{head}{lang}\n\n{close}{after}"),
+                        head.chars().count() + lang.chars().count() + 1,
+                    ));
+                }
+            }
+            return Some((
+                format!("{before}\n\n{close}{after}"),
+                at + 1,
+            ));
+        }
+    }
+    if trimmed == "$$" && after_line.trim().is_empty() {
+        return Some((format!("{before}\n\n$${after}"), at + 1));
+    }
+    // Table header row: `| A | B |` becomes a table with a
+    // delimiter row and one empty row. Outer pipes are
+    // required: prose like `a | b` must not turn into a table
+    // on Enter.
+    if after_line.trim().is_empty()
+        && trimmed.starts_with('|')
+        && trimmed.ends_with('|')
+        && trimmed.matches('|').count() >= 3
+        && !trimmed.starts_with('>')
+        && list_marker_len(trimmed).is_none()
+    {
+        let inner = trimmed
+            .strip_prefix('|')
+            .unwrap_or(trimmed)
+            .strip_suffix('|')
+            .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
+        let cells: Vec<&str> = inner.split('|').collect();
+        let is_delim = cells.iter().all(|c| {
+            let c = c.trim();
+            !c.is_empty()
+                && c.bytes().all(|b| matches!(b, b'-' | b':' | b' '))
+                && c.contains('-')
+        });
+        let next_is_delim = after
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains("---") && l.contains('|'));
+        if cells.len() >= 2
+            && cells.iter().all(|c| !c.trim().is_empty())
+            && !is_delim
+            && !next_is_delim
+        {
+            let delim = format!("|{}|", vec![" --- "; cells.len()].join("|"));
+            let empty = format!("|{}|", vec!["  "; cells.len()].join("|"));
+            let text = format!("{before}\n{delim}\n{empty}{after}");
+            // Cursor inside the first empty cell, after "| ".
+            let cursor = at + 1 + delim.chars().count() + 1 + 2;
+            return Some((text, cursor));
+        }
+        // A lone pipe row that is not a header stays literal.
+        if trimmed.starts_with('|') {
+            return None;
+        }
+    }
+    // Plain paragraph: Enter starts a new paragraph. Lines
+    // that are structure (table row, indented code, HTML,
+    // footnote/link definition, setext underline, definition
+    // list) and empty lines keep the single newline; list and
+    // quote lines never reach here (continuation ran first).
+    if trimmed.is_empty()
+        || line.starts_with("    ")
+        || line.starts_with('\t')
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('<')
+        || trimmed.starts_with("[^")
+        || trimmed.starts_with(": ")
+        || trimmed.bytes().all(|b| b == b'=')
+        || (trimmed.starts_with('[') && trimmed.contains("]:"))
+    {
+        return None;
+    }
+    Some((format!("{before}\n\n{after}"), at + 2))
+}
+
+/// Smart-punctuation switches, independently gated (F-35):
+/// Typora's Smart Quotes and Smart Dashes checkboxes each
+/// control only their own conversion (dashes also covers the
+/// ellipsis, as in the document-wide conversion). The master
+/// "Convert while typing" mode gates both at the call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SmartPunct {
+    pub quotes: bool,
+    pub dashes: bool,
+}
+
+impl SmartPunct {
+    pub fn both(on: bool) -> Self {
+        Self { quotes: on, dashes: on }
+    }
+    pub fn any(self) -> bool {
+        self.quotes || self.dashes
+    }
 }
 
 /// Typing transforms for the editors (settings: auto-pair brackets,
@@ -1241,12 +1909,22 @@ pub fn typing_transform(
     smart: bool,
     tab_width: Option<u8>,
 ) -> Option<(String, usize)> {
-    typing_transform_ex(prev, new, auto_pair, smart, tab_width, true)
+    typing_transform_ex(prev, new, auto_pair, smart, tab_width, true, false, None)
 }
 
 /// `typing_transform` (test helper) plus Enter continuation of lists/quotes
 /// (`continue_lists` is false inside fenced code, where Enter must
 /// stay literal even when auto-pair/smart punctuation are off).
+/// `preview_breaks` enables the WYSIWYG Enter semantics
+/// (paragraph break, heading/table/fence generation); Source
+/// mode passes false so Enter stays a literal newline there.
+/// `cursor_char` is the editor cursor after the edit: the
+/// diff alone cannot tell typing `)` before an auto-paired
+/// `)` from typing it after one (both diff to an insertion
+/// at the end of the run), so skip-over needs the real
+/// insertion point.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn typing_transform_ex(
     prev: &str,
     new: &str,
@@ -1254,6 +1932,30 @@ pub fn typing_transform_ex(
     smart: bool,
     tab_width: Option<u8>,
     continue_lists: bool,
+    preview_breaks: bool,
+    cursor_char: Option<usize>,
+) -> Option<(String, usize)> {
+    typing_transform_full(
+        prev, new, auto_pair, SmartPunct::both(smart), tab_width,
+        continue_lists, preview_breaks, cursor_char, false, None,
+    )
+}
+
+/// `typing_transform_ex` plus Typora's "Match Markdown
+/// characters": typing `* _ ~ = $` inserts the closing partner
+/// (a second same char builds the double form `**…**` etc.).
+#[allow(clippy::too_many_arguments)]
+pub fn typing_transform_full(
+    prev: &str,
+    new: &str,
+    auto_pair: bool,
+    smart: SmartPunct,
+    tab_width: Option<u8>,
+    continue_lists: bool,
+    preview_breaks: bool,
+    cursor_char: Option<usize>,
+    match_md: bool,
+    default_code_lang: Option<&str>,
 ) -> Option<(String, usize)> {
     // Find the single inserted character via common byte
     // prefix/suffix. The old form collected Vec<char> of both
@@ -1266,12 +1968,35 @@ pub fn typing_transform_ex(
     if nb.len() <= pb.len() || nb.len() - pb.len() > 4 {
         return None;
     }
-    let p = common_prefix_len(pb, nb);
-    let suffix = common_suffix_len(&pb[p..], &nb[p..]);
-    if pb.len() - p - suffix != 0 {
-        return None; // not a pure insertion
-    }
-    let ins_end = nb.len() - suffix;
+    let ins_len = nb.len() - pb.len();
+    // Prefer the cursor-anchored insertion point (see
+    // `cursor_char` above); fall back to the diff when the
+    // cursor does not describe a pure insertion (programmatic
+    // edits, stale cursor).
+    let cursor_anchored = cursor_char.and_then(|cc| {
+        let end = new
+            .char_indices()
+            .nth(cc)
+            .map(|(b, _)| b)
+            .unwrap_or(new.len());
+        let start = end.checked_sub(ins_len)?;
+        (new.is_char_boundary(start)
+            && prev[..start.min(prev.len())] == new[..start]
+            && prev[start.min(prev.len())..] == new[end..])
+            .then_some(start)
+    });
+    let p = match cursor_anchored {
+        Some(p) => p,
+        None => {
+            let p = common_prefix_len(pb, nb);
+            let suffix = common_suffix_len(&pb[p..], &nb[p..]);
+            if pb.len() - p - suffix != 0 {
+                return None; // not a pure insertion
+            }
+            p
+        }
+    };
+    let ins_end = p + ins_len;
     if !new.is_char_boundary(p) || !new.is_char_boundary(ins_end) {
         // The inserted bytes share a prefix/suffix byte with a
         // neighbouring multibyte char; the inserted char is then
@@ -1339,14 +2064,17 @@ pub fn typing_transform_ex(
                     continue;
                 }
             }
-            if let Some(r) = enter_continuation(b, a) {
+            if let Some(r) = enter_continuation(b, a, preview_breaks) {
                 return Some(r);
             }
+        }
+        if preview_breaks {
+            return enter_preview_transform(before, after, default_code_lang);
         }
         return None;
     }
 
-    if smart {
+    if smart.dashes {
         // Dashes and ellipsis: the just-typed char completes a run.
         if inserted == '-' && prev_char == Some('-') {
             // "--" -> en dash; a third "-" upgrades it to em dash.
@@ -1367,6 +2095,45 @@ pub fn typing_transform_ex(
         }
     }
 
+    if match_md && matches!(inserted, '*' | '_' | '~' | '=' | '$') {
+        // Not at line start (list marker / fence / setext), and
+        // not intraword for `_` (snake_case).
+        let line_before = before.rsplit('\n').next().unwrap_or("");
+        let at_line_start = line_before.trim().is_empty();
+        let intraword = inserted == '_'
+            && prev_char.is_some_and(|c| c.is_alphanumeric());
+        if !intraword && !(at_line_start && inserted != '$') {
+            if next_char == Some(inserted) && prev_char == Some(inserted) {
+                // Second char of a pair: build the double form.
+                return Some((
+                    format!("{before}{inserted}{inserted}{after}"),
+                    at() + 1,
+                ));
+            }
+            if next_char == Some(inserted) {
+                // Typing the closer over the auto-inserted one.
+                return Some((format!("{before}{after}"), at() + 1));
+            }
+            return Some((
+                format!("{before}{inserted}{inserted}{after}"),
+                at() + 1,
+            ));
+        }
+    }
+
+    // Smart-quote skip-over (F-35): typing the closing quote
+    // over the auto-paired curly closer steps past it, exactly
+    // like the straight-quote skip below. Without this the
+    // closer branch inserted a second “” pair and
+    // `"hello"` came out as `“hello“”`.
+    if smart.quotes
+        && ((inserted == '"' && next_char == Some('\u{201d}'))
+            || (inserted == '\'' && next_char == Some('\u{2019}')))
+        && prev_char.is_some_and(|c| !c.is_whitespace())
+    {
+        return Some((format!("{before}{after}"), at() + 1));
+    }
+
     if auto_pair {
         // Typing a closer over the auto-inserted one skips over it.
         if matches!(inserted, ')' | ']' | '}' | '"' | '\'' | '`')
@@ -1379,7 +2146,16 @@ pub fn typing_transform_ex(
             '[' => Some(']'),
             '{' => Some('}'),
             '"' => Some('"'),
-            '`' => Some('`'),
+            // A backtick right after a backtick is building a
+            // ``` fence (or a double-backtick span): pairing it
+            // left a stray closing backtick on its own line.
+            '`' => {
+                if prev_char == Some('`') {
+                    None
+                } else {
+                    Some('`')
+                }
+            }
             '\'' => {
                 // Don't pair an apostrophe inside a word.
                 if prev_char.is_some_and(|c| c.is_alphanumeric()) {
@@ -1391,17 +2167,17 @@ pub fn typing_transform_ex(
             _ => None,
         };
         if let Some(close) = closer {
-            if smart && inserted == '"' {
+            if smart.quotes && inserted == '"' {
                 return Some((format!("{before}\u{201c}\u{201d}{after}"), at() + 1));
             }
-            if smart && inserted == '\'' {
+            if smart.quotes && inserted == '\'' {
                 return Some((format!("{before}\u{2018}\u{2019}{after}"), at() + 1));
             }
             return Some((format!("{before}{inserted}{close}{after}"), at() + 1));
         }
     }
 
-    if smart && (inserted == '"' || inserted == '\'') {
+    if smart.quotes && (inserted == '"' || inserted == '\'') {
         // Curly quote: opening after whitespace/start/opening punct,
         // closing otherwise; apostrophe in a word is a right quote.
         let opening = match prev_char {
@@ -1419,6 +2195,127 @@ pub fn typing_transform_ex(
     None
 }
 
+
+/// Batched-typing variant: several characters landed in one
+/// frame (fast typing / synthetic input), so the buffer diff
+/// is a multi-char pure insertion that the single-char
+/// transform would decline — losing auto-pair skip-over and
+/// Enter continuation for that frame. Simulate the run
+/// character by character. Callers must only use this for
+/// real typing, never for paste (paste stays literal).
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub fn typing_transform_batched(
+    prev: &str,
+    new: &str,
+    auto_pair: bool,
+    smart: bool,
+    tab_width: Option<u8>,
+    continue_lists: bool,
+    preview_breaks: bool,
+    cursor_char: Option<usize>,
+) -> Option<(String, usize)> {
+    typing_transform_batched_full(
+        prev, new, auto_pair, SmartPunct::both(smart), tab_width,
+        continue_lists, preview_breaks, cursor_char, false, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn typing_transform_batched_full(
+    prev: &str,
+    new: &str,
+    auto_pair: bool,
+    smart: SmartPunct,
+    tab_width: Option<u8>,
+    continue_lists: bool,
+    preview_breaks: bool,
+    cursor_char: Option<usize>,
+    match_md: bool,
+    default_code_lang: Option<&str>,
+) -> Option<(String, usize)> {
+    if new.len() <= prev.len() {
+        return None;
+    }
+    let ins_len = new.len() - prev.len();
+    // Locate the inserted run, cursor-anchored when possible.
+    let start = cursor_char
+        .and_then(|cc| {
+            let end = new
+                .char_indices()
+                .nth(cc)
+                .map(|(b, _)| b)
+                .unwrap_or(new.len());
+            let start = end.checked_sub(ins_len)?;
+            (new.is_char_boundary(start)
+                && prev[..start.min(prev.len())] == new[..start]
+                && prev[start.min(prev.len())..] == new[end..])
+                .then_some(start)
+        })
+        .or_else(|| {
+            let p = common_prefix_len(prev.as_bytes(), new.as_bytes());
+            let suffix =
+                common_suffix_len(&prev.as_bytes()[p..], &new.as_bytes()[p..]);
+            (prev.len() - p - suffix == 0).then_some(p)
+        })?;
+    let inserted = &new[start..start + ins_len];
+    if inserted.chars().count() <= 1 {
+        return typing_transform_full(
+            prev,
+            new,
+            auto_pair,
+            smart,
+            tab_width,
+            continue_lists,
+            preview_breaks,
+            cursor_char,
+            match_md,
+            default_code_lang,
+        );
+    }
+    if inserted.chars().count() > 64 {
+        return None;
+    }
+    let mut text = prev.to_string();
+    let mut cursor_byte = start;
+    let mut changed = false;
+    for ch in inserted.chars() {
+        let mut next = text.clone();
+        next.insert(cursor_byte, ch);
+        let cursor_char_now =
+            text[..cursor_byte].chars().count() + 1;
+        match typing_transform_full(
+            &text,
+            &next,
+            auto_pair,
+            smart,
+            tab_width,
+            continue_lists,
+            preview_breaks,
+            Some(cursor_char_now),
+            match_md,
+            default_code_lang,
+        ) {
+            Some((transformed, cursor)) => {
+                changed = true;
+                cursor_byte = transformed
+                    .char_indices()
+                    .nth(cursor)
+                    .map(|(b, _)| b)
+                    .unwrap_or(transformed.len());
+                text = transformed;
+            }
+            None => {
+                cursor_byte += ch.len_utf8();
+                text = next;
+            }
+        }
+    }
+    if !changed && text == new {
+        return None;
+    }
+    Some((text.clone(), text[..cursor_byte].chars().count()))
+}
 
 /// Split a source line into (prefix, content): heading hashes, quote
 /// markers, list markers (incl. task checkboxes) and indentation are
@@ -1480,7 +2377,8 @@ pub fn list_marker_len(s: &str) -> Option<usize> {
             return None;
         }
     };
-    // Task checkbox: `[ ] ` / `[x] `.
+    // Task checkbox: `[ ] ` / `[x] `, plus Typora's compact
+    // `[] ` form (typing `- [] task` makes a task in Typora).
     let rest = &s[n..];
     if rest.len() >= 4
         && rest.starts_with('[')
@@ -1488,6 +2386,8 @@ pub fn list_marker_len(s: &str) -> Option<usize> {
         && rest[2..].starts_with("] ")
     {
         n += 4;
+    } else if rest.starts_with("[] ") {
+        n += 3;
     }
     Some(n)
 }
@@ -1542,6 +2442,50 @@ pub fn toggle_list_source(src: &str, ordered: bool) -> String {
     out.join("\n")
 }
 
+
+
+/// Toggle a list inside a block quote (F-13, Typora): when
+/// every non-empty line is quoted, the list toggle applies
+/// to the quoted content and the quote container is kept
+/// (`> text` -> `> - text` -> `> text`), instead of
+/// converting the block out of the quote. Nested quotes
+/// toggle at the innermost level. `None` when not all
+/// quoted.
+pub fn toggle_list_in_quote(src: &str, ordered: bool) -> Option<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut inner: Vec<String> = Vec::new();
+    let mut any = false;
+    for line in &lines {
+        if line.trim().is_empty() {
+            inner.push(String::new());
+            continue;
+        }
+        let t = line.trim_start();
+        let rest = t.strip_prefix('>')?;
+        inner.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    // Recurse for nested quotes so `> > text` toggles inside.
+    let inner_src = inner.join("\n");
+    let toggled = toggle_list_in_quote(&inner_src, ordered)
+        .unwrap_or_else(|| toggle_list_source(&inner_src, ordered));
+    Some(
+        toggled
+            .lines()
+            .map(|l| {
+                if l.trim().is_empty() {
+                    ">".to_string()
+                } else {
+                    format!("> {l}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
 
 /// How one source line participates in per-line format wrapping.
 enum WrapLine {
@@ -1844,6 +2788,46 @@ pub fn wrap_block_source(src: &str, open: &str, close: &str) -> String {
 /// Strip inline formatting markers from `text`: bold/italic/strike/
 /// highlight/code/underline markers and link syntax (keeping the
 /// link text). Code-span content is kept as plain text.
+/// Escape clipboard text so it renders literally when pasted as
+/// plain text (Typora Paste as Plain Text): Markdown syntax in
+/// the clipboard (`**bold**`, `# head`, `- item`, `[x](y)`) must
+/// show as typed, not take effect. Inline markers are escaped
+/// everywhere; block markers only where they would start a block
+/// (line start).
+pub fn plain_text_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for (li, line) in text.split('\n').enumerate() {
+        if li > 0 {
+            out.push('\n');
+        }
+        let indent_len = line.len() - line.trim_start_matches(' ').len();
+        let (indent, rest) = line.split_at(indent_len.min(3));
+        out.push_str(indent);
+        // Ordered-list marker `1.` / `1)` at line start.
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let ordered = digits > 0
+            && rest[digits..].starts_with(['.', ')'])
+            && rest[digits + 1..].starts_with([' ', '\t']);
+        let mut chars = rest.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            let escape = match c {
+                '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '|' => true,
+                '<' => chars.peek().is_some_and(|(_, n)| {
+                    n.is_ascii_alphabetic() || matches!(n, '!' | '/' | '?')
+                }),
+                '#' | '>' | '-' | '+' | '=' if i == 0 => true,
+                '.' | ')' if ordered && i == digits => true,
+                _ => false,
+            };
+            if escape {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn clear_inline_format(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
@@ -1871,7 +2855,7 @@ pub fn clear_inline_format(text: &str) -> String {
             }
         }
         let mut matched = false;
-        for marker in ["**", "__", "~~", "==", "<u>", "</u>"] {
+        for marker in ["<!-- ", " -->", "<!--", "-->", "**", "__", "~~", "==", "<u>", "</u>"] {
             if rest.starts_with(marker) {
                 i += marker.len();
                 matched = true;
@@ -1882,7 +2866,7 @@ pub fn clear_inline_format(text: &str) -> String {
             continue;
         }
         let c = rest.chars().next().unwrap();
-        if matches!(c, '*' | '_' | '`') {
+        if matches!(c, '*' | '_' | '`' | '~' | '^') {
             if let Some(pos) = open_markers.iter().position(|&m| m == c) {
                 open_markers.remove(pos);
                 i += c.len_utf8();
@@ -2007,6 +2991,27 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
         .filter(|&&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C)) || b == 0x7F)
         .count();
     controls >= 8 && controls * 10 > sample.len()
+}
+
+/// Decode bytes as a *chosen* encoding (File → Reopen with
+/// Encoding, D-24), ignoring BOM sniffing. A leading BOM of the
+/// chosen encoding is stripped.
+pub fn decode_as(bytes: &[u8], enc: DocEncoding) -> String {
+    match enc {
+        DocEncoding::Utf8 { .. } => {
+            let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            encoding_rs::UTF_8.decode(rest).0.into_owned()
+        }
+        DocEncoding::Utf16Le => decode_utf16(
+            bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes), true),
+        DocEncoding::Utf16Be => decode_utf16(
+            bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes), false),
+        DocEncoding::Utf32Le => decode_utf32(
+            bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]).unwrap_or(bytes), true).0,
+        DocEncoding::Utf32Be => decode_utf32(
+            bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]).unwrap_or(bytes), false).0,
+        DocEncoding::Gbk => encoding_rs::GB18030.decode(bytes).0.into_owned(),
+    }
 }
 
 pub fn decode_document(bytes: &[u8]) -> (String, DocEncoding) {
@@ -2767,9 +3772,25 @@ pub fn set_heading_level(source: &str, level: u8) -> Option<String> {
 /// code block are never touched. Line endings (LF / CRLF) and a
 /// trailing newline are preserved verbatim. Returns `None` when
 /// nothing changed (e.g. outdenting a top-level list).
+#[cfg(test)]
 pub fn indent_list_lines(source: &str, outdent: bool) -> Option<String> {
+    indent_list_lines_ex(source, outdent, 2, false)
+}
+
+/// Indent/outdent list lines by `width` (Typora default indent).
+/// With `align`, the indent step aligns the item under the
+/// previous item's text (its marker width: `1. ` -> 3) instead
+/// of the fixed width.
+pub fn indent_list_lines_ex(
+    source: &str,
+    outdent: bool,
+    width: usize,
+    align: bool,
+) -> Option<String> {
     let mut changed = false;
     let mut in_fence: Option<u8> = None;
+    // (indent, marker_len) of the previous list line, for align.
+    let mut prev_marker: Option<(usize, usize)> = None;
     let mut out = String::with_capacity(source.len() + 16);
     for raw in source.split_inclusive('\n') {
         let (line, ending) = match raw.strip_suffix('\n') {
@@ -2828,26 +3849,40 @@ pub fn indent_list_lines(source: &str, outdent: bool) -> Option<String> {
             out.push_str(ending);
             continue;
         }
+        let marker_len = list_marker_len(inner_trimmed).unwrap_or(2);
         if outdent {
             if indent == 0 {
                 out.push_str(line);
             } else {
                 changed = true;
-                // Remove up to two spaces, or one tab.
+                // Remove up to `width` spaces, or one tab.
                 let remove = if rest.starts_with('\t') {
                     1
                 } else {
-                    indent.min(2)
+                    indent.min(width.max(1))
                 };
                 out.push_str(&quote_prefix);
                 out.push_str(&rest[remove..]);
             }
         } else {
             changed = true;
+            // Align: step = previous item's marker width when
+            // this line sits at or above its level.
+            let step = if align {
+                match prev_marker {
+                    Some((p_indent, p_marker)) if indent <= p_indent => {
+                        p_marker.max(1)
+                    }
+                    _ => width.max(1),
+                }
+            } else {
+                width.max(1)
+            };
             out.push_str(&quote_prefix);
-            out.push_str("  ");
+            out.push_str(&" ".repeat(step));
             out.push_str(rest);
         }
+        prev_marker = Some((indent, marker_len));
         out.push_str(ending);
     }
     if changed {
@@ -2942,13 +3977,244 @@ pub fn word_range_at(text: &str, byte_pos: usize) -> Option<std::ops::Range<usiz
     (range.start < range.end).then_some(range)
 }
 
-/// Plain-text form of Markdown for word counting, Typora口径
-/// (sampled v18): HTML tags, heading/list/quote/table markers and
-/// emphasis markers are dropped, but link/image destinations and
-/// alt text count, like the visible text.
-/// Fenced-code content counts, and so does the fence info string:
-/// Typora counts the language name (` ```rust ` adds one word,
-/// sampled v18), so the opening fence emits its info text.
+/// Word-count source, Typora-calibrated (D-79; re-measured
+/// 2026-12-15 against Typora 1.14.9 with single-construct probe
+/// documents plus the four compare fixtures, all exact):
+/// words are counted over the raw Markdown source — link/image
+/// destinations and titles, HTML tag names, YAML, fence info
+/// strings and table cells all count — with these sampled
+/// exceptions:
+/// - ordered-list markers (`1.` / `2)`) and the task checkbox
+///   `[x]` do not count (CSS counters / checkbox inputs);
+/// - an emoji shortcode (`:smile:`) adds two words on top of
+///   its name (the rendered astral glyph);
+/// - a footnote reference whose definition exists adds one;
+/// - a paragraph holding both a footnote reference and a link
+///   adds one more;
+/// - a multi-line blockquote group (callouts included)
+///   containing `**bold**` adds one;
+/// - each mermaid flowchart edge label (`-->|Yes|`) adds one.
+/// The additions are emitted as dummy words at the end.
+/// Chars and lines are the raw source's UTF-16 length and
+/// `\n + 1` (see `compute_doc_stats`).
+pub fn stats_word_source(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut extra = 0usize;
+    let mut in_fence = false;
+    let mut fence_mermaid = false;
+    // Footnote labels defined anywhere in the document.
+    let mut defs: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("[^") {
+            if let Some(end) = rest.find("]:") {
+                defs.push(&rest[..end]);
+            }
+        }
+    }
+    // Blockquote-group state (consecutive `>` lines).
+    let mut quote_lines = 0usize;
+    let mut quote_bold = false;
+    // Paragraph state (blank-line separated, outside fences).
+    let mut para_footnote = false;
+    let mut para_link = false;
+    let flush_quote = |lines: &mut usize, bold: &mut bool, extra: &mut usize| {
+        if *lines >= 2 && *bold {
+            *extra += 1;
+        }
+        *lines = 0;
+        *bold = false;
+    };
+    let flush_para = |foot: &mut bool, link: &mut bool, extra: &mut usize| {
+        if *foot && *link {
+            *extra += 1;
+        }
+        *foot = false;
+        *link = false;
+    };
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let trimmed = content.trim_start();
+        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+        if is_fence {
+            flush_quote(&mut quote_lines, &mut quote_bold, &mut extra);
+            flush_para(&mut para_footnote, &mut para_link, &mut extra);
+            if !in_fence {
+                let info = trimmed.trim_start_matches(['`', '~']).trim();
+                fence_mermaid = info == "mermaid";
+            }
+            in_fence = !in_fence;
+            out.push_str(line);
+            continue;
+        }
+        if in_fence {
+            if fence_mermaid {
+                // Edge labels: `-->|Yes|` / `--- |Yes|`.
+                let mut rest = content;
+                while let Some(pos) = rest.find("--") {
+                    rest = &rest[pos + 2..];
+                    let r = rest.trim_start_matches(['-', '>', '.', '=']);
+                    if let Some(r) = r.strip_prefix('|') {
+                        if let Some(end) = r.find('|') {
+                            if end > 0 {
+                                extra += 1;
+                            }
+                            rest = &r[end + 1..];
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(line);
+            continue;
+        }
+        if content.trim().is_empty() {
+            flush_quote(&mut quote_lines, &mut quote_bold, &mut extra);
+            flush_para(&mut para_footnote, &mut para_link, &mut extra);
+            out.push_str(line);
+            continue;
+        }
+        // Blockquote group tracking.
+        let after_indent = content.trim_start_matches(' ');
+        if let Some(q) = after_indent.strip_prefix('>') {
+            if !q.trim().trim_start_matches('>').trim().is_empty() {
+                quote_lines += 1;
+            }
+            if content.contains("**") {
+                quote_bold = true;
+            }
+        } else {
+            flush_quote(&mut quote_lines, &mut quote_bold, &mut extra);
+        }
+        // Emoji shortcodes: `:name:` (name starts with a letter
+        // or underscore, then word chars / `+` / `-`).
+        {
+            let bytes = content.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b':'
+                    && i + 1 < bytes.len()
+                    && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+                {
+                    let mut j = i + 1;
+                    while j < bytes.len()
+                        && (bytes[j].is_ascii_alphanumeric()
+                            || matches!(bytes[j], b'_' | b'+' | b'-'))
+                    {
+                        j += 1;
+                    }
+                    if j > i + 2 && j < bytes.len() && bytes[j] == b':' {
+                        extra += 2;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+        // Footnote references (not the definition line itself).
+        {
+            let is_def = trimmed.starts_with("[^") && trimmed.contains("]:");
+            if !is_def {
+                let mut rest = content;
+                while let Some(pos) = rest.find("[^") {
+                    rest = &rest[pos + 2..];
+                    if let Some(end) = rest.find(']') {
+                        if defs.contains(&&rest[..end]) {
+                            extra += 1;
+                            para_footnote = true;
+                        }
+                        rest = &rest[end + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if content.contains("](") {
+                para_link = true;
+            }
+        }
+        // Strip the ordered-list marker and task checkbox so
+        // they do not count; keep everything else verbatim.
+        out.push_str(&strip_list_marker(content));
+        out.push_str(&line[content.len()..]);
+    }
+    flush_quote(&mut quote_lines, &mut quote_bold, &mut extra);
+    flush_para(&mut para_footnote, &mut para_link, &mut extra);
+    for _ in 0..extra {
+        out.push_str(" x");
+    }
+    out
+}
+
+/// Remove a leading ordered-list marker (`1.` / `2)`) and/or a
+/// task checkbox `[x]` after a list marker, preserving indent
+/// and any blockquote prefixes. Other lines pass through.
+fn strip_list_marker(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    // Indent and blockquote prefixes.
+    loop {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let mut remove: Vec<(usize, usize)> = Vec::new();
+    // Ordered marker: digits then `.` or `)` then space.
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let ordered = i > digit_start
+        && i < bytes.len()
+        && matches!(bytes[i], b'.' | b')')
+        && bytes.get(i + 1).is_some_and(|b| *b == b' ');
+    if ordered {
+        remove.push((digit_start, i));
+        i += 2;
+    } else {
+        i = digit_start;
+        // Unordered marker.
+        if i < bytes.len()
+            && matches!(bytes[i], b'-' | b'*' | b'+')
+            && bytes.get(i + 1).is_some_and(|b| *b == b' ')
+        {
+            i += 2;
+        } else {
+            return line.to_string();
+        }
+    }
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    // Task checkbox `[x]` / `[X]` followed by space or EOL.
+    if i + 2 < bytes.len()
+        && bytes[i] == b'['
+        && matches!(bytes[i + 1], b'x' | b'X')
+        && bytes[i + 2] == b']'
+        && bytes.get(i + 3).is_none_or(|b| *b == b' ')
+    {
+        remove.push((i + 1, i + 2));
+    }
+    if remove.is_empty() {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut last = 0;
+    for (s, e) in remove {
+        out.push_str(&line[last..s]);
+        out.push(' ');
+        last = e;
+    }
+    out.push_str(&line[last..]);
+    out
+}
+
 pub fn strip_markdown_for_stats(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_fence = false;
@@ -3448,19 +4714,407 @@ mod tests {
             Some(("".to_string(), 0))
         );
         assert_eq!(
-            typing_transform("a\n> ", "a\n> \n", false, false, None),
-            Some(("a\n".to_string(), 2))
+            typing_transform_ex("a\n> ", "a\n> \n", false, false, None, true, true, None),
+            Some(("a\n\n".to_string(), 3)),
+            "exiting a quote leaves a blank line before the next paragraph"
         );
         // Plain paragraph and fenced code: literal newline.
         assert_eq!(typing_transform("para", "para\n", false, false, None), None);
         assert_eq!(
-            typing_transform_ex("- item", "- item\n", false, false, None, false),
+            typing_transform_ex("- item", "- item\n", false, false, None, false, false, None),
             None
         );
         // Mid-item Enter splits with a fresh marker.
         assert_eq!(
             typing_transform("- ab", "- a\nb", false, false, None),
             Some(("- a\n- b".to_string(), 6))
+        );
+    }
+
+    #[test]
+    fn preview_enter_generates_blocks() {
+        let preview = |prev: &str, new: &str| {
+            typing_transform_ex(prev, new, true, false, Some(4), true, true, None)
+        };
+        // Heading Enter starts a new paragraph; list Enter
+        // still continues the list (F-01/F-02).
+        assert_eq!(
+            preview("# Head", "# Head\n"),
+            Some(("# Head\n\n".to_string(), 8))
+        );
+        // Mid-heading Enter: the tail stays a heading of the same
+        // level (Typora, F-29), cursor at its content start.
+        assert_eq!(
+            preview("# HeadingWord", "# He\nadingWord"),
+            Some(("# He\n\n# adingWord".to_string(), 8))
+        );
+        assert_eq!(
+            preview("## Hello World", "## Hello\n World"),
+            Some(("## Hello\n\n## World".to_string(), 13))
+        );
+        // Enter at the content start: empty paragraph above, the
+        // heading itself intact below.
+        assert_eq!(
+            preview("# Head", "# \nHead"),
+            Some(("\n\n# Head".to_string(), 4))
+        );
+        assert_eq!(
+            preview("- item one", "- item one\n"),
+            Some(("- item one\n- ".to_string(), 13))
+        );
+        // Compact task form continues as a task.
+        assert_eq!(
+            preview("- [] task one", "- [] task one\n"),
+            Some(("- [] task one\n- [] ".to_string(), 19))
+        );
+        assert_eq!(
+            preview("1. ordered one", "1. ordered one\n"),
+            Some(("1. ordered one\n2. ".to_string(), 18))
+        );
+        // Paragraph Enter breaks the paragraph; Source mode
+        // (preview off) keeps the literal newline.
+        assert_eq!(
+            preview("para", "para\n"),
+            Some(("para\n\n".to_string(), 6))
+        );
+        assert_eq!(typing_transform("para", "para\n", false, false, None), None);
+        // Table header row generates delimiter + empty row,
+        // cursor in the first empty cell.
+        let (text, cursor) = preview("| A | B |", "| A | B |\n").unwrap();
+        assert_eq!(text, "| A | B |\n| --- | --- |\n|  |  |");
+        assert_eq!(&text[..cursor], "| A | B |\n| --- | --- |\n| ");
+        // Prose with a pipe is not a table header.
+        assert_eq!(
+            preview("a | b", "a | b\n"),
+            Some(("a | b\n\n".to_string(), 7))
+        );
+        // Code fence opens with closing fence in place.
+        assert_eq!(
+            preview("```rust", "```rust\n"),
+            Some(("```rust\n\n```".to_string(), 8))
+        );
+        // hr / [toc] end the block with a new paragraph.
+        assert_eq!(
+            preview("---", "---\n"),
+            Some(("---\n\n".to_string(), 5))
+        );
+        assert_eq!(
+            preview("[toc]", "[toc]\n"),
+            Some(("[toc]\n\n".to_string(), 7))
+        );
+        // Empty list item exits with a blank line separator.
+        assert_eq!(
+            preview("- a\n- ", "- a\n- \n"),
+            Some(("- a\n\n".to_string(), 5))
+        );
+    }
+
+    #[test]
+    fn default_code_language_sanitized_and_injected_on_typed_fence() {
+        // R7 review P1-3: malformed languages are refused,
+        // real ones pass.
+        for bad in ["", "  ", "rust x", "ru`st", "```rust", "rust}", "a/b", "x\ny", "~rust"] {
+            assert_eq!(sanitized_code_language(bad), None, "{bad:?}");
+        }
+        for good in ["rust", "c++", "c#", "objective-c", "asp.net", "shell-session", " python "] {
+            assert_eq!(sanitized_code_language(good), Some(good.trim()), "{good:?}");
+        }
+        // Hand-typed bare fence + Enter gains the language,
+        // cursor on the empty code line.
+        let typed = |prev: &str, new: &str, lang: Option<&str>| {
+            typing_transform_full(
+                prev, new, false, SmartPunct::both(false), None, true, true, None, false, lang,
+            )
+        };
+        assert_eq!(
+            typed("```", "```\n", Some("rust")),
+            Some(("```rust\n\n```".to_string(), 8))
+        );
+        // No default configured / "never": bare fence stays bare.
+        assert_eq!(
+            typed("```", "```\n", None),
+            Some(("```\n\n```".to_string(), 4))
+        );
+        // A language the user typed is never overwritten.
+        assert_eq!(
+            typed("```go", "```go\n", Some("rust")),
+            Some(("```go\n\n```".to_string(), 6))
+        );
+    }
+
+    #[test]
+    fn auto_pair_skip_over_uses_cursor() {
+        // Typing `)` before the auto-paired `)` skips over it;
+        // the diff alone attributes the insertion to the end
+        // of the run and used to duplicate the closer (stray
+        // `)` / `]` lines).
+        assert_eq!(
+            typing_transform_ex(
+                "(paren)",
+                "(paren))",
+                true,
+                false,
+                None,
+                true,
+                true,
+                Some(7)
+            ),
+            Some(("(paren)".to_string(), 7))
+        );
+        assert_eq!(
+            typing_transform_ex(
+                "[toc]",
+                "[toc]]",
+                true,
+                false,
+                None,
+                true,
+                true,
+                Some(5)
+            ),
+            Some(("[toc]".to_string(), 5))
+        );
+        // Backtick after backtick builds a fence, no pairing.
+        assert_eq!(
+            typing_transform_ex(
+                "``",
+                "```",
+                true,
+                false,
+                None,
+                true,
+                true,
+                Some(3)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn batched_typing_simulates_each_char() {
+        // "(paren)" typed in one frame: pair + skip-over.
+        let (text, cursor) = typing_transform_batched(
+            "",
+            "(paren)",
+            true,
+            false,
+            Some(4),
+            true,
+            true,
+            Some(7),
+        )
+        .unwrap();
+        assert_eq!(text, "(paren)");
+        assert_eq!(cursor, 7);
+        // Enter + text in one frame still continues the list.
+        let (text, _) = typing_transform_batched(
+            "- item one",
+            "- item one\nitem two",
+            true,
+            false,
+            Some(4),
+            true,
+            true,
+            Some(19),
+        )
+        .unwrap();
+        assert_eq!(text, "- item one\n- item two");
+    }
+
+
+    #[test]
+    fn toggle_list_inside_quote() {
+        // F-13: list toggle inside a quote keeps the quote.
+        assert_eq!(
+            toggle_list_in_quote("> headtext", false).as_deref(),
+            Some("> - headtext")
+        );
+        assert_eq!(
+            toggle_list_in_quote("> - headtext", false).as_deref(),
+            Some("> headtext")
+        );
+        assert_eq!(
+            toggle_list_in_quote("> one\n> two", true).as_deref(),
+            Some("> 1. one\n> 2. two")
+        );
+        assert_eq!(
+            toggle_list_in_quote("> > deep", false).as_deref(),
+            Some("> > - deep")
+        );
+        assert_eq!(toggle_list_in_quote("plain", false), None);
+        assert_eq!(toggle_list_in_quote("> a\nplain", false), None);
+    }
+
+    #[test]
+    fn code_tab_indents_content_not_fences() {
+        // F-38.
+        let buf = "```rust\nlet x = 1;\nlet y = 2;\n```";
+        // Cursor at content line start / end: insert indent.
+        let at = buf.find("let x").unwrap();
+        let (out, s, e) = code_tab_edit(buf, at, at, 4, false).unwrap();
+        assert_eq!(out, "```rust\n    let x = 1;\nlet y = 2;\n```");
+        assert_eq!((s, e), (at + 4, at + 4));
+        let end = buf.find(";\nlet y").unwrap() + 1;
+        let (out, _, _) = code_tab_edit(buf, end, end, 2, false).unwrap();
+        assert_eq!(out, "```rust\nlet x = 1;  \nlet y = 2;\n```");
+        // Cursor on the fence line indents the first content line.
+        let (out, s, _) = code_tab_edit(buf, 3, 3, 4, false).unwrap();
+        assert_eq!(out, "```rust\n    let x = 1;\nlet y = 2;\n```");
+        assert_eq!(s, at + 4);
+        // Select-all + Tab: content lines only, fences stay put.
+        let (out, s, e) = code_tab_edit(buf, 0, buf.len(), 4, false).unwrap();
+        assert_eq!(out, "```rust\n    let x = 1;\n    let y = 2;\n```");
+        assert_eq!((s, e), (0, buf.len() + 8));
+        // Shift+Tab dedents content, not fences.
+        let buf2 = "```rust\n    let x = 1;\n  let y = 2;\n```";
+        let (out, _, _) = code_tab_edit(buf2, 0, buf2.len(), 4, true).unwrap();
+        assert_eq!(out, "```rust\nlet x = 1;\nlet y = 2;\n```");
+    }
+
+    #[test]
+    fn smart_punct_subswitches_are_independent() {
+        // F-35: quotes-only must not convert dashes/ellipsis,
+        // dashes-only must not convert quotes, and the full
+        // typed sequence must not corrupt the closing quote.
+        let type_all = |smart: SmartPunct, text: &str| -> String {
+            let mut buf = String::new();
+            let mut cursor = 0usize; // char index
+            for ch in text.chars() {
+                let byte = buf
+                    .char_indices()
+                    .nth(cursor)
+                    .map(|(b, _)| b)
+                    .unwrap_or(buf.len());
+                let mut next = buf.clone();
+                next.insert(byte, ch);
+                match typing_transform_full(
+                    &buf,
+                    &next,
+                    true,
+                    smart,
+                    None,
+                    true,
+                    true,
+                    Some(cursor + 1),
+                    false,
+                    None,
+                ) {
+                    Some((t, c)) => {
+                        buf = t;
+                        cursor = c;
+                    }
+                    None => {
+                        buf = next;
+                        cursor += 1;
+                    }
+                }
+            }
+            buf
+        };
+        let quotes_only = SmartPunct { quotes: true, dashes: false };
+        let dashes_only = SmartPunct { quotes: false, dashes: true };
+        let both = SmartPunct::both(true);
+        assert_eq!(
+            type_all(both, "\"hello\" -- world..."),
+            "\u{201c}hello\u{201d} \u{2013} world\u{2026}"
+        );
+        assert_eq!(
+            type_all(quotes_only, "\"hello\" -- world..."),
+            "\u{201c}hello\u{201d} -- world..."
+        );
+        // Dashes-only: straight quotes still auto-pair, dashes
+        // and ellipsis convert.
+        assert_eq!(
+            type_all(dashes_only, "\"hello\" -- world..."),
+            "\"hello\" \u{2013} world\u{2026}"
+        );
+        assert_eq!(
+            type_all(SmartPunct::default(), "\"hello\" -- world..."),
+            "\"hello\" -- world..."
+        );
+        // Single quotes pair and close cleanly too.
+        assert_eq!(type_all(both, "'hi' there"), "\u{2018}hi\u{2019} there");
+    }
+
+    #[test]
+    fn enter_inside_link_destination_jumps_out() {
+        // F-07: Ctrl+K URL + Enter confirms the link.
+        let prev = "[word](https://example.com)";
+        let new = "[word](https://example.com\n)";
+        let (text, cursor) = typing_transform_ex(
+            prev, new, true, false, None, true, true, Some(27),
+        )
+        .unwrap();
+        assert_eq!(text, "[word](https://example.com)\n\n");
+        assert_eq!(cursor, text.chars().count());
+        // With text after the link, Enter only jumps out of
+        // the paren: the tail stays in the same paragraph
+        // (F-07 residual — it used to move below as
+        // `AFTERhere`).
+        let prev = "[word](https://example.com) here";
+        let new = "[word](https://example.com\n) here";
+        let (text, cursor) = typing_transform_ex(
+            prev, new, true, false, None, true, true, Some(27),
+        )
+        .unwrap();
+        // F-07: a space on each side of the cursor, so
+        // typing AFTER yields `) AFTER here`.
+        assert_eq!(text, "[word](https://example.com)  here");
+        assert_eq!(cursor, 28, "cursor between the two spaces");
+        // Glued tail: both separator spaces are inserted.
+        let prev = "[word](https://example.com)here";
+        let new = "[word](https://example.com\n)here";
+        let (text, cursor) = typing_transform_ex(
+            prev, new, true, false, None, true, true, Some(27),
+        )
+        .unwrap();
+        assert_eq!(text, "[word](https://example.com)  here");
+        assert_eq!(cursor, 28);
+        // Punctuation tail stays glued, cursor right after `)`.
+        let prev = "[word](https://example.com). Next";
+        let new = "[word](https://example.com\n). Next";
+        let (text, cursor) = typing_transform_ex(
+            prev, new, true, false, None, true, true, Some(27),
+        )
+        .unwrap();
+        assert_eq!(text, "[word](https://example.com). Next");
+        assert_eq!(cursor, 27);
+    }
+
+    #[test]
+    fn regex_replace_expands_groups_js_style() {
+        // F-31: `c(.)t` -> `c$1g` over `cat cot cut` used to
+        // yield `c c c` (fancy-regex read `$1g` as a capture
+        // name). Typora/JS semantics:
+        let re = build_search_regex(r"c(.)t", true, false).unwrap();
+        assert_eq!(
+            regex_replace_all(&re, "cat cot cut", "c$1g").unwrap(),
+            "cag cog cug"
+        );
+        // $$, $&, $`, $', named groups, invalid refs stay literal.
+        let re = build_search_regex(r"(?<w>c)(.)t", true, false).unwrap();
+        assert_eq!(
+            regex_replace_all(&re, "x cat y", "$$$&|$<w>$2|$`|$'|$9|$x").unwrap(),
+            "x $cat|ca|x | y|$9|$x y"
+        );
+        // Two-digit group only when it exists; else one digit
+        // plus a literal second digit.
+        let re = build_search_regex(r"(c)(a)(t)", true, false).unwrap();
+        assert_eq!(
+            regex_replace_all(&re, "cat", "$12-$3").unwrap(),
+            "c2-t"
+        );
+        // Unmatched optional group expands to empty.
+        let re = build_search_regex(r"c(a)?t", true, false).unwrap();
+        assert_eq!(
+            regex_replace_all(&re, "cat ct", "[$1]").unwrap(),
+            "[a] []"
+        );
+        // Replace-current expansion with full-text context.
+        let re = build_search_regex(r"c(.)t", true, false).unwrap();
+        assert_eq!(
+            regex_expand_at(&re, "cat cot", 4..7, "c$1g").as_deref(),
+            Some("cog")
         );
     }
 
@@ -3969,6 +5623,48 @@ mod tests {
         assert_eq!(indent_list_lines(src, false).unwrap(), "  - a\n  - b\ntext");
         assert_eq!(indent_list_lines("  - a\n    1. b", true).unwrap(), "- a\n  1. b");
         assert_eq!(indent_list_lines("- a", true), None);
+        // Default indent width + align-under-text step.
+        assert_eq!(
+            indent_list_lines_ex("- a", false, 4, false).unwrap(),
+            "    - a"
+        );
+        assert_eq!(
+            indent_list_lines_ex("1. a\n- b", false, 2, true).unwrap(),
+            "  1. a\n   - b"
+        );
+    }
+
+    #[test]
+    fn match_markdown_chars_pairs() {
+        let t = |prev: &str, new: &str| {
+            typing_transform_full(
+                prev, new, false, SmartPunct::both(false), None, true, false, None, true, None,
+            )
+        };
+        assert_eq!(t("a ", "a *").unwrap(), ("a **".to_string(), 3));
+        // Second * typed between the auto pair builds **…**.
+        assert_eq!(
+            typing_transform_full(
+                "a **", "a ***", false, SmartPunct::both(false), None, true, false,
+                Some(4), true, None,
+            )
+            .unwrap(),
+            ("a ****".to_string(), 4)
+        );
+        // Typing the closer over the auto-inserted one skips it.
+        assert_eq!(
+            typing_transform_full(
+                "a *x*", "a *x**", false, SmartPunct::both(false), None, true, false,
+                Some(5), true, None,
+            )
+            .unwrap(),
+            ("a *x*".to_string(), 5)
+        );
+        // Line-start * is a list marker, not emphasis.
+        assert_eq!(t("", "*"), None);
+        // Intraword underscore stays literal.
+        assert_eq!(t("snake", "snake_"), None);
+        assert_eq!(t("a ", "a $").unwrap(), ("a $$".to_string(), 3));
     }
 
     #[test]

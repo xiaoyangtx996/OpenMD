@@ -1441,17 +1441,15 @@ fn callout_accent(kind: CalloutKind, dark: bool) -> Rgb {
 /// `<span style="color:…">` runs. Unknown languages and plain
 /// blocks stay untouched; the code text is escaped exactly as
 /// before, so highlighting cannot inject markup.
-fn highlight_html_code_blocks(html: &str, dark: bool) -> String {
+fn highlight_html_code_blocks(html: &str, tokens: &ThemeTokens) -> String {
     // v15: the process-wide syntect sets shared with the editor
     // renderer (render.rs) — export used to load duplicate
     // OnceLock copies and recompile every language's regexes.
+    // Code colours come from the theme tokens, exactly as in
+    // the preview (no stock InspiredGitHub/base16 palette).
     let syntaxes = crate::render::syntax_set();
-    let themes = crate::render::theme_set();
-    let theme = &themes.themes[if dark {
-        "base16-ocean.dark"
-    } else {
-        "InspiredGitHub"
-    }];
+    let theme_owned = crate::render::code_theme_for(tokens);
+    let theme = &theme_owned;
 
     fn unescape_html(text: &str) -> std::borrow::Cow<'_, str> {
         if !text.contains('&') {
@@ -1716,7 +1714,7 @@ fn highlight_html_code_blocks(html: &str, dark: bool) -> String {
 
 /// Export a single-file HTML document via the markdown library,
 /// with syntect syntax highlighting on fenced code blocks (the
-/// same engine/themes as the editor; `dark` picks the theme).
+/// same engine and token colours as the editor).
 /// `parsed` is accepted for API stability and currently unused.
 #[allow(dead_code)]
 pub fn export_html_doc(
@@ -1725,10 +1723,10 @@ pub fn export_html_doc(
     ext: &Extensions,
     css: &str,
     _parsed: &ParsedDoc,
-    dark: bool,
+    tokens: &ThemeTokens,
 ) -> String {
     let html = openmd_markdown::export_html(title, text, ext, css);
-    highlight_html_code_blocks(&html, dark)
+    highlight_html_code_blocks(&html, tokens)
 }
 
 pub fn export_html_doc_with_options(
@@ -1737,14 +1735,14 @@ pub fn export_html_doc_with_options(
     ext: &Extensions,
     css: &str,
     opts: &openmd_markdown::HtmlExportOptions,
-    dark: bool,
+    tokens: &ThemeTokens,
     highlight: bool,
 ) -> String {
     let html = openmd_markdown::export_html_with_options(title, text, ext, css, opts);
     // "HTML (without styles)" must not inject inline highlight
     // spans either — plain means plain.
     let html = if highlight {
-        highlight_html_code_blocks(&html, dark)
+        highlight_html_code_blocks(&html, tokens)
     } else {
         html
     };
@@ -1762,11 +1760,10 @@ pub fn export_html_doc_with_options(
 /// `export_html_doc_with_options` turns it into line spans.
 const CODE_LINE_NUMBERS_MARKER: &str = "/*openmd-code-line-numbers*/";
 
-/// Styled-export CSS: the theme stylesheet plus the user's
-/// typography settings (font size, line height, default font
-/// family, first-line indent, code line numbers), which the theme
-/// CSS alone hard-coded (16px / 1.6 / sans). Changing any of those
-/// settings changes the exported file.
+/// Styled-export CSS: the theme stylesheet plus the effective
+/// typography (theme token first, user setting as fallback —
+/// the preview's definition), first-line indent and code line
+/// numbers.
 pub fn html_export_css(
     tokens: &ThemeTokens,
     config: &crate::config::Config,
@@ -1775,9 +1772,16 @@ pub fn html_export_css(
         let s = format!("{v:.2}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
-    let font_size = num(config.font_size.clamp(8.0, 48.0));
-    let line_height = num(config.line_height.clamp(1.0, 2.5));
-    let family = match config.default_font_family.as_str() {
+    // Theme first, config fallback — the same definition the
+    // preview uses (ThemeTokens::effective_*), so exported
+    // typography matches what is on screen.
+    let font_size = num(tokens.effective_font_size(config.font_size).clamp(8.0, 48.0));
+    let line_height = num(
+        tokens
+            .effective_line_height(config.line_height)
+            .clamp(1.0, 2.5),
+    );
+    let family = match tokens.effective_font_family(config.default_font_family.as_str()) {
         "serif" => "Georgia, \"Times New Roman\", \"Songti SC\", \"SimSun\", serif",
         "sansSerif" => "Helvetica, Arial, \"PingFang SC\", \"Microsoft YaHei\", sans-serif",
         "monospace" => "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
@@ -2198,10 +2202,10 @@ pub fn export_html_file(
     out_path: &Path,
     mode: HtmlImageMode,
     opts: &openmd_markdown::HtmlExportOptions,
-    dark: bool,
+    tokens: &ThemeTokens,
     highlight: bool,
 ) -> Result<Vec<String>, String> {
-    let html = export_html_doc_with_options(title, text, ext, css, opts, dark, highlight);
+    let html = export_html_doc_with_options(title, text, ext, css, opts, tokens, highlight);
     let (html, warnings) = rewrite_html_images(
         &html, doc_dir, parsed.front_matter.root_url.as_deref(), out_path, mode,
     );
@@ -4788,6 +4792,13 @@ impl<'a> Writer<'a> {
                     highlight: true,
                     diagrams: false,
                     callouts: false,
+                    autolink: true,
+                    strict: true,
+                    unicode_punct: false,
+                    latex_delimiters: true,
+                    code_block_math: true,
+                    physics: false,
+                    legacy_inline_math: false,
                 },
             )
             .into_iter()
@@ -6362,7 +6373,7 @@ const PNG_LINK: Rgb8 = [0x09, 0x65, 0xd6];
 const PNG_BORDER: Rgb8 = [0xd0, 0xd7, 0xde];
 const PNG_CODE_BG: Rgb8 = [0xf6, 0xf8, 0xfa];
 const PNG_QUOTE_BG: Rgb8 = [0xf6, 0xf8, 0xfa];
-const PNG_HIGHLIGHT: Rgb8 = [0xff, 0xf3, 0xb0];
+const PNG_HIGHLIGHT: Rgb8 = [0xff, 0xff, 0x00];
 const PNG_TABLE_HEAD_BG: Rgb8 = [0xf6, 0xf8, 0xfa];
 const PNG_TABLE_ZEBRA: Rgb8 = [0xf6, 0xf8, 0xfa];
 
@@ -6742,9 +6753,13 @@ fn png_push_spans(
 }
 
 /// Syntax-highlight code for PNG export: per-line colored runs
-/// (syntect, light theme — the PNG background is light). `None`
+/// (syntect, theme token palette). `None`
 /// for unknown/no language, so callers fall back to plain code.
-fn png_highlight_code(content: &str, lang: Option<&str>) -> Option<Vec<Vec<PngRun>>> {
+fn png_highlight_code(
+    content: &str,
+    lang: Option<&str>,
+    tokens: &ThemeTokens,
+) -> Option<Vec<Vec<PngRun>>> {
     use syntect::easy::HighlightLines;
     let lang = lang?.trim();
     if lang.is_empty() {
@@ -6754,8 +6769,16 @@ fn png_highlight_code(content: &str, lang: Option<&str>) -> Option<Vec<Vec<PngRu
     let syntax = set
         .find_syntax_by_token(lang)
         .or_else(|| set.find_syntax_by_extension(lang))?;
-    let theme = &crate::render::theme_set().themes["InspiredGitHub"];
-    let mut hl = HighlightLines::new(syntax, theme);
+    // Same token palette as the preview / HTML export. The
+    // PNG page itself is always white, so a dark theme's
+    // light-on-dark code palette would be unreadable there;
+    // fall back to the Github (light) token palette then.
+    let theme = if tokens.dark {
+        crate::render::code_theme_for(&github_theme())
+    } else {
+        crate::render::code_theme_for(tokens)
+    };
+    let mut hl = HighlightLines::new(syntax, &theme);
     let mut out = Vec::new();
     for line in content.lines() {
         let with_nl = format!("{line}\n");
@@ -6809,6 +6832,7 @@ fn png_collect(
     root_url: Option<&str>,
     indent: f32,
     deco: &PngDeco,
+    tokens: &ThemeTokens,
     out: &mut Vec<PngItem>,
 ) {
     for block in blocks {
@@ -6856,7 +6880,7 @@ fn png_collect(
                         Align::Left, false, None, doc_dir, root_url, out,
                     );
                 } else {
-                    png_collect(&block.children, parsed, doc_dir, root_url, indent + 24.0, &inner_deco, out);
+                    png_collect(&block.children, parsed, doc_dir, root_url, indent + 24.0, &inner_deco, tokens, out);
                 }
                 out.push(PngItem::spacer(6.0, &inner_deco));
                 out.push(PngItem::spacer(8.0, deco));
@@ -6889,7 +6913,7 @@ fn png_collect(
                         Align::Left, false, None, doc_dir, root_url, out,
                     );
                 } else {
-                    png_collect(&block.children, parsed, doc_dir, root_url, indent + 24.0, &inner_deco, out);
+                    png_collect(&block.children, parsed, doc_dir, root_url, indent + 24.0, &inner_deco, tokens, out);
                 }
                 out.push(PngItem::spacer(8.0, &inner_deco));
                 out.push(PngItem::spacer(8.0, deco));
@@ -6914,7 +6938,7 @@ fn png_collect(
                         Some(PngRun::text(&marker, marker_style)),
                         doc_dir, root_url, out,
                     );
-                    png_collect(&item.children, parsed, doc_dir, root_url, indent + 32.0, deco, out);
+                    png_collect(&item.children, parsed, doc_dir, root_url, indent + 32.0, deco, tokens, out);
                 }
                 out.push(PngItem::spacer(12.0, deco));
             }
@@ -6968,7 +6992,7 @@ fn png_collect(
                     BlockKind::CodeBlock { lang } => lang.as_deref(),
                     _ => None,
                 };
-                let highlighted = png_highlight_code(&content, lang);
+                let highlighted = png_highlight_code(&content, lang, tokens);
                 for (idx, line) in content.lines().enumerate() {
                     let runs = match highlighted.as_ref().and_then(|h| h.get(idx)) {
                         Some(runs) if !runs.is_empty() => runs.clone(),
@@ -7037,7 +7061,7 @@ fn png_collect(
             }
             BlockKind::Html => {
                 if !block.children.is_empty() {
-                    png_collect(&block.children, parsed, doc_dir, root_url, indent, deco, out);
+                    png_collect(&block.children, parsed, doc_dir, root_url, indent, deco, tokens, out);
                 } else if !block.spans.is_empty() {
                     png_push_spans(
                         &block.spans, 24.0, indent, deco,
@@ -7052,7 +7076,7 @@ fn png_collect(
                         &item.spans, 24.0, indent, deco,
                         Align::Left, true, None, doc_dir, root_url, out,
                     );
-                    png_collect(&item.children, parsed, doc_dir, root_url, indent + 32.0, deco, out);
+                    png_collect(&item.children, parsed, doc_dir, root_url, indent + 32.0, deco, tokens, out);
                 }
                 out.push(PngItem::spacer(12.0, deco));
             }
@@ -8467,6 +8491,7 @@ pub fn export_png_doc(
     parsed: &ParsedDoc,
     out_path: &Path,
     doc_dir: Option<&Path>,
+    tokens: &ThemeTokens,
 ) -> Result<(), String> {
     const W: u32 = 1240;
     const MARGIN_PX: f32 = 100.0;
@@ -8485,45 +8510,9 @@ pub fn export_png_doc(
         PNG_PREFETCHED.with(|m| *m.borrow_mut() = map);
     }
     let mut items = Vec::new();
-    // YAML title/author header (was silently dropped from PNG).
-    if let Some(title) = &parsed.front_matter.title {
-        if !title.trim().is_empty() {
-            items.push(PngItem::Text {
-                runs: vec![PngRun::text(
-                    title.trim(),
-                    PngStyle { bold: true, ..Default::default() },
-                )],
-                size: 44.0,
-                indent: 0.0,
-                deco: PngDeco::default(),
-                align: Align::Left,
-            });
-            items.push(PngItem::Rule { indent: 0.0, deco: PngDeco::default() });
-            items.push(PngItem::spacer(10.0, &PngDeco::default()));
-        }
-    }
-    let byline: Vec<&str> = [
-        parsed.front_matter.author.as_deref(),
-        parsed.front_matter.date.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|s| s.trim())
-    .filter(|s| !s.is_empty())
-    .collect();
-    if !byline.is_empty() {
-        items.push(PngItem::Text {
-            runs: vec![PngRun::text(
-                &byline.join(" · "),
-                PngStyle { color: Some(PNG_MUTED), ..Default::default() },
-            )],
-            size: 20.0,
-            indent: 0.0,
-            deco: PngDeco::default(),
-            align: Align::Left,
-        });
-        items.push(PngItem::spacer(12.0, &PngDeco::default()));
-    }
+    // YAML front matter is metadata, not body content: Typora
+    // exports do not print its title/author atop the page
+    // (R3 F-21; HTML keeps it in <title>/meta only).
     png_collect(
         &parsed.blocks,
         parsed,
@@ -8531,6 +8520,7 @@ pub fn export_png_doc(
         parsed.front_matter.root_url.as_deref(),
         0.0,
         &PngDeco::default(),
+        tokens,
         &mut items,
     );
     if !parsed.footnotes.is_empty() {
@@ -8786,6 +8776,13 @@ mod tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         };
         let parsed = openmd_markdown::parse(text, &ext);
         let out = test_dir().join(name);
@@ -8885,7 +8882,7 @@ mod tests {
     #[test]
     fn html_export_uses_library() {
         let parsed = openmd_markdown::parse("# Hi\n\ntext\n", &Extensions::default());
-        let html = export_html_doc("T", "# Hi\n\ntext\n", &Extensions::default(), "body{}", &parsed, false);
+        let html = export_html_doc("T", "# Hi\n\ntext\n", &Extensions::default(), "body{}", &parsed, &github_theme());
         assert!(html.contains("<h1 id=\"hi\">Hi</h1>"));
         assert!(html.contains("body{}"));
     }
@@ -8933,11 +8930,11 @@ mod tests {
         let text = "```rust\nfn a() {}\nfn b() {}\n```\n";
         let opts = openmd_markdown::HtmlExportOptions::default();
         let html = export_html_doc_with_options(
-            "T", text, &Extensions::default(), &with_lines, &opts, false, true,
+            "T", text, &Extensions::default(), &with_lines, &opts, &github_theme(), true,
         );
         assert_eq!(html.matches("class=\"code-line\"").count(), 2, "{html}");
         let html = export_html_doc_with_options(
-            "T", text, &Extensions::default(), &no_lines, &opts, false, true,
+            "T", text, &Extensions::default(), &no_lines, &opts, &github_theme(), true,
         );
         assert!(!html.contains("code-line"), "{html}");
     }
@@ -9813,7 +9810,7 @@ mod tests {
             let out = out_dir.join("doc.html");
             let warnings = export_html_file(
                 "doc", text, &Extensions::default(), "", &parsed,
-                Some(&dir), &out, mode, &openmd_markdown::HtmlExportOptions::default(), false, true,
+                Some(&dir), &out, mode, &openmd_markdown::HtmlExportOptions::default(), &github_theme(), true,
             ).unwrap();
             assert!(warnings.is_empty(), "{mode:?}: {warnings:?}");
             let html = std::fs::read_to_string(&out).unwrap();
@@ -9880,7 +9877,7 @@ mod tests {
             &Extensions::default(),
         );
         let out = dir.join("doc.png");
-        export_png_doc(&parsed, &out, Some(&dir)).unwrap();
+        export_png_doc(&parsed, &out, Some(&dir), &github_theme()).unwrap();
         let img = image::open(&out).unwrap().to_rgba8();
         assert_eq!(img.width(), 1240);
         assert!(img.height() > 300, "height {}", img.height());
@@ -9894,21 +9891,23 @@ mod tests {
     #[test]
     fn png_code_highlight_and_yaml_title() {
         // Syntax colors: keyword/string runs get non-default colors.
-        let hl = png_highlight_code("fn main() { let s = \"hi\"; }", Some("rust"))
+        let hl = png_highlight_code("fn main() { let s = \"hi\"; }", Some("rust"), &github_theme())
             .expect("rust highlights");
         let colors: std::collections::HashSet<_> =
             hl[0].iter().filter_map(|r| r.style.color).collect();
         assert!(colors.len() >= 2, "{colors:?}");
-        assert!(png_highlight_code("x", None).is_none());
-        assert!(png_highlight_code("x", Some("no-such-lang-xyz")).is_none());
-        // YAML title/author header adds height vs the same body.
+        assert!(png_highlight_code("x", None, &github_theme()).is_none());
+        assert!(png_highlight_code("x", Some("no-such-lang-xyz"), &github_theme()).is_none());
+        // YAML title/author must not print atop the PNG (F-21):
+        // same height as the same body without front matter.
         let plain = png_test_img("Hello body.\n", "png-plain");
         let titled = png_test_img(
             "---\ntitle: My Doc\nauthor: Ann\ndate: 2026-01-01\n---\n\nHello body.\n",
             "png-titled",
         );
-        assert!(
-            titled.height() > plain.height() + 40,
+        assert_eq!(
+            titled.height(),
+            plain.height(),
             "titled {} vs plain {}",
             titled.height(),
             plain.height()
@@ -9924,10 +9923,17 @@ mod tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         };
         let parsed = openmd_markdown::parse(text, &ext);
         let out = dir.join("doc.png");
-        export_png_doc(&parsed, &out, Some(&dir)).unwrap();
+        export_png_doc(&parsed, &out, Some(&dir), &github_theme()).unwrap();
         let img = image::open(&out).unwrap().to_rgba8();
         let _ = std::fs::remove_dir_all(&dir);
         img
@@ -9952,7 +9958,7 @@ mod tests {
         );
         // Highlight background is actually painted.
         assert!(
-            count_pixels(&img, |p| p[0] == 255 && p[1] == 243 && p[2] == 176) > 200,
+            count_pixels(&img, |p| p[0] == 255 && p[1] == 255 && p[2] == 0) > 200,
             "highlight pixels missing"
         );
         // Link blue text.
@@ -10009,7 +10015,7 @@ mod tests {
         let ext = Extensions::default();
         let parsed = openmd_markdown::parse("#### h4\n\n##### h5\n\n###### h6\n", &ext);
         let mut items = Vec::new();
-        png_collect(&parsed.blocks, &parsed, None, None, 0.0, &PngDeco::default(), &mut items);
+        png_collect(&parsed.blocks, &parsed, None, None, 0.0, &PngDeco::default(), &github_theme(), &mut items);
         let sizes: Vec<f32> = items
             .iter()
             .filter_map(|i| match i {
@@ -10121,7 +10127,7 @@ mod v13f_tests {
             &Extensions::default(),
         );
         let text = "```rust\nfn main() { let x = 1; }\n```\n\n```unknownlang\nplain <code>\n```\n";
-        let html = export_html_doc("T", text, &Extensions::default(), "", &parsed, false);
+        let html = export_html_doc("T", text, &Extensions::default(), "", &parsed, &github_theme());
         assert!(html.contains("<span style=\"color:#"), "highlighted: {html}");
         assert!(html.contains("language-rust"), "{html}");
         // Code text survives (possibly split across spans) and the
@@ -10391,13 +10397,13 @@ mod v13f_tests {
         let parsed = openmd_markdown::parse(text, &Extensions::default());
         let plain = export_html_doc_with_options(
             "T", text, &Extensions::default(), "",
-            &openmd_markdown::HtmlExportOptions::default(), false, false,
+            &openmd_markdown::HtmlExportOptions::default(), &github_theme(), false,
         );
         assert!(!plain.contains("<span style=\"color:#"), "{plain}");
         let _ = parsed;
         let highlighted = highlight_html_code_blocks(
             "<pre><code class=\"language-rust\">let a = \"\u{0}\u{1b}[31m\";</code></pre>",
-            false,
+            &github_theme(),
         );
         assert!(!highlighted.contains('\u{0}'), "{highlighted:?}");
         assert!(!highlighted.contains('\u{1b}'), "{highlighted:?}");
@@ -10420,7 +10426,7 @@ mod v13f_tests {
         html.push_str(
             "<pre><code class=\"language-nosuchlang\">keep &lt;me&gt;</code></pre>",
         );
-        let out = highlight_html_code_blocks(&html, false);
+        let out = highlight_html_code_blocks(&html, &github_theme());
         assert!(out.starts_with("<p>intro</p>"));
         let mut pos = 0usize;
         for i in 0..40 {
@@ -10541,6 +10547,13 @@ mod v13f_tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         };
         let parsed = openmd_markdown::parse("公式 $x_1 + y^2$ 正文\n", &ext);
         let needs = scan_face_needs(&parsed, "", "", "");
@@ -10571,6 +10584,13 @@ mod v13f_tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         };
         let parsed = openmd_markdown::parse(
             "plain **BoldWord** *ItalicWord* ~~StrikeWord~~ 中文**粗体**\n",
@@ -10764,6 +10784,13 @@ mod v13f_tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         };
         let parsed = openmd_markdown::parse("MARK مرحبا END\n", &ext);
         let mut opts = default_opts();
@@ -10794,6 +10821,13 @@ mod v13f_tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         };
         let parsed = openmd_markdown::parse(
             "Plain ASCII prose.\n\n```python\n# مرحبا שלום 靐\nx = 1\n```\n",
@@ -10923,6 +10957,13 @@ mod v13f_tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         };
         let theme = PdfTheme::from_tokens(&github_theme(), true);
         let parsed = openmd_markdown::parse("١٢٣ hello world\n", &ext);
@@ -10947,6 +10988,13 @@ mod v13f_tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         };
         let text = "# CodeOnly\n\nPlain ASCII prose.\n\n```python\n# مرحبا بالعالم שלום עולם 靐\nx = 1\n```\n";
         let parsed = openmd_markdown::parse(text, &ext);

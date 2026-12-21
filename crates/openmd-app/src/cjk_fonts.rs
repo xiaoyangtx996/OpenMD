@@ -351,7 +351,7 @@ fn store_font_cache(
         }
     }
     let record = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "env_dirs": std::env::var("OPENMD_CJK_FONT_DIRS").unwrap_or_default(),
         "home": font_home().map(|h| h.to_string_lossy().into_owned()),
         "dirs": dirs,
@@ -422,7 +422,7 @@ fn load_font_cache() -> Option<ScannedFonts> {
 }
 
 fn load_font_cache_record(rec: &serde_json::Value) -> Option<ScannedFonts> {
-    if rec.get("version")?.as_u64()? != 1 {
+    if rec.get("version")?.as_u64()? != 2 {
         return None;
     }
     if rec.get("env_dirs")?.as_str()?
@@ -1161,10 +1161,16 @@ fn scan_serif_font(budget: &ScanBudget) -> Option<(PathBuf, egui::FontData)> {
     if budget.expired() {
         return None;
     }
+    // Order matters for look: Typora's serif themes use
+    // PT Serif / Merriweather / Vollkorn-class faces.
+    // Liberation Serif's narrower advances match Typora's
+    // heading ink widths far better than Noto Serif (R4
+    // D-71: Whitey H1 572px vs Typora 483px with Noto);
+    // DejaVu Serif is the wide, heavy last fallback.
     const CANDIDATES: &[&str] = &[
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
         "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
         "/System/Library/Fonts/Supplemental/Georgia.ttf",
         "C:\\Windows\\Fonts\\georgia.ttf",
@@ -2021,13 +2027,24 @@ fn extra_fonts_from(budget: &ScanBudget, collected: &[PathBuf]) -> ExtraFonts {
     );
     extra.serif_bold = pick_face(
         &candidates_for(&by_bold, |f| {
+            // Must actually be a serif face: the old pattern
+            // list matched DejaVuSans-Bold ("dejavu") and
+            // registered it as the serif bold, so serif-theme
+            // headings rendered in sans bold.
             f.is_bold
                 && !f.is_cjk
                 && !f.is_script
                 && !f.norm.contains("italic")
+                && !f.norm.contains("condensed")
+                && (f.is_serif
+                    || [
+                        "georgia", "times", "cambria", "garamond", "charter",
+                    ]
+                    .iter()
+                    .any(|p| f.norm.contains(p)))
                 && [
-                    "dejavu", "liberation", "notoserif", "georgia", "times", "cambria",
-                    "garamond", "charter",
+                    "dejavuserif", "liberationserif", "notoserif", "georgia",
+                    "times", "cambria", "garamond", "charter",
                 ]
                 .iter()
                 .any(|p| f.norm.contains(p))
@@ -2143,7 +2160,7 @@ mod tests {
             is_serif: false,
         }];
         let record = serde_json::json!({
-            "version": 1,
+            "version": 2,
             "env_dirs": std::env::var("OPENMD_CJK_FONT_DIRS").unwrap_or_default(),
             "home": font_home().map(|h| h.to_string_lossy().into_owned()),
             "dirs": [{

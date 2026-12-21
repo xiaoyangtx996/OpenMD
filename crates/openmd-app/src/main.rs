@@ -15,6 +15,7 @@ mod cjk_fonts;
 mod cliphtml;
 mod config;
 mod docsel;
+mod emoji;
 mod diagram_draw;
 mod export;
 mod fileindex;
@@ -22,6 +23,7 @@ mod i18n;
 mod images;
 mod inline_edit;
 mod keybindings;
+mod menu_ops;
 mod menus;
 mod pandoc;
 mod pdf_svg;
@@ -219,6 +221,13 @@ impl RootApp {
                 self.open_window();
                 if let Some(win) = self.windows.last_mut() {
                     win.app.do_import_pandoc_path(path);
+                }
+            }
+            WindowRequest::SaveAll => {
+                for win in &mut self.windows {
+                    if win.app.path.is_some() && win.app.effective_modified() {
+                        win.app.save();
+                    }
                 }
             }
             WindowRequest::FocusNext => {
@@ -1176,8 +1185,34 @@ fn main() -> eframe::Result<()> {
             move || prepare(arg, extra_files, true)
         })
         .ok();
+    // D-70: on Linux/X11, winit loads libxkbcommon-x11 via
+    // xkbcommon-dl and panics when it is missing. Detect that
+    // up front and exit with a readable message instead.
+    // Wayland sessions do not need the X11 library.
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY")
+            .is_some_and(|v| !v.is_empty());
+        let x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        if x11 && !wayland {
+            let loadable = ["libxkbcommon-x11.so.0", "libxkbcommon-x11.so"]
+                .iter()
+                .any(|name| spell::dlopen_library(name).is_some());
+            if !loadable {
+                eprintln!(
+                    "openmd: cannot start: libxkbcommon-x11.so.0 was not found.\n\
+                     OpenMD needs it for keyboard handling on X11.\n\
+                     Install it (Debian/Ubuntu: sudo apt install libxkbcommon-x11-0; \
+                     Fedora: sudo dnf install libxkbcommon-x11; \
+                     Arch: sudo pacman -S libxkbcommon-x11), \
+                     or run under Wayland."
+                );
+                std::process::exit(1);
+            }
+        }
+    }
     startup_prof::mark("before_run_native");
-    eframe::run_native(
+    let result = eframe::run_native(
         "OpenMD",
         options,
         Box::new(move |cc| {
@@ -1226,7 +1261,14 @@ fn main() -> eframe::Result<()> {
             );
             Ok(Box::new(root) as Box<dyn eframe::App>)
         }),
-    )
+    );
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("openmd: cannot start the GUI: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// True when an export target is stdout (`-`).
@@ -1359,10 +1401,14 @@ fn run_headless_export(
             w.suspected
         );
     }
-    // Headless export honours the saved config (theme + extension
-    // switches), so a user who enabled math/diagrams gets them in exports.
+    // Headless export honours the saved theme. Extension syntax
+    // always renders (R3 F-34): the editor's new-install default
+    // is all six on (D-01), and a legacy config file that omits
+    // the switches deserializes them off, which made CLI exports
+    // print ==highlight== / H~2~O / E=mc^2^ literally while the
+    // editor rendered them.
     let config = config::load_config();
-    let ext = config.extensions;
+    let ext = openmd_markdown::Extensions::all_enabled();
     let parsed = openmd_markdown::parse(&text, &ext);
     let title = if stdin_input {
         // No file name: the first H1 names the document, like the
@@ -1469,11 +1515,15 @@ fn run_headless_export(
             sanitize_html: config.html_sanitize,
             lang: config.language.clone(),
             viewport: true,
+            // CLI export is the styled path: MathML, with
+            // auto-numbering per the Math setting.
+            math_svg: false,
+            math_auto_number: config.math_auto_number == "auto",
         };
         let css = export::html_export_css(&tokens, &config);
         if is_stdout(&out) {
             let html = export::export_html_doc_with_options(
-                &title, &text, &ext, &css, &opts, tokens.dark, true,
+                &title, &text, &ext, &css, &opts, &tokens, true,
             );
             // Nominal output path for image rewriting (assets /
             // relative srcs resolve against the working directory).
@@ -1502,7 +1552,7 @@ fn run_headless_export(
             match export::export_html_file(
                 &title, &text, &ext, &css, &parsed,
                 doc_dir.as_deref(), &out,
-                export::HtmlImageMode::from_config(&config.html_image_mode), &opts, tokens.dark, true,
+                export::HtmlImageMode::from_config(&config.html_image_mode), &opts, &tokens, true,
             ) {
                 Ok(warnings) => {
                     for w in warnings {
@@ -1544,7 +1594,7 @@ fn run_headless_export(
     if let Some(out_path) = export_png {
         check_target(&out_path);
         emit_file(&out_path, "PNG", &|target| {
-            export::export_png_doc(&parsed, target, doc_dir.as_deref()).map(|_| Vec::new())
+            export::export_png_doc(&parsed, target, doc_dir.as_deref(), &tokens).map(|_| Vec::new())
         });
     }
     for (writer, ext_name, out_path) in &export_pandoc {

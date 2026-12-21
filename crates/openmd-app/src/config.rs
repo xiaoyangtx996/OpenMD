@@ -17,6 +17,20 @@
 
 use openmd_markdown::Extensions;
 use serde::{Deserialize, Serialize};
+
+/// A user-added export profile (Settings → Export, + button):
+/// a named copy of a built-in format with its own extra args.
+/// Built-in formats themselves are not stored; `export_order`
+/// only records the list order once the user reorders it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExportProfile {
+    pub id: String,
+    pub label: String,
+    /// Built-in format id this profile exports as.
+    pub base: String,
+    #[serde(default)]
+    pub args: String,
+}
 use std::path::PathBuf;
 
 /// User configuration, persisted as JSON.
@@ -82,8 +96,11 @@ pub struct Config {
     #[serde(default)]
     pub auto_hide_menu_bar: bool,
     /// Confirm before quitting with unsaved changes (Save / Don't
-    /// save / Cancel dialog).
-    #[serde(default)]
+    /// save / Cancel dialog). Default ON (Typora): closing a
+    /// window/document with unsaved edits must never silently
+    /// discard them (F-25). Only an explicit opt-out in
+    /// Settings turns the prompt off.
+    #[serde(default = "default_true")]
     pub confirm_on_exit: bool,
     /// Default font family: "standard" | "serif" | "sansSerif" |
     /// "monospace" (Typora `defaultFontFamily`). Applies to document
@@ -104,11 +121,15 @@ pub struct Config {
     #[serde(default)]
     pub smart_punctuation: bool,
     /// Spell checking (Hunspell; built-in en_US plus any system /
-    /// user dictionaries discovered by `crate::spell`).
-    #[serde(default)]
+    /// user dictionaries discovered by `crate::spell`). On by
+    /// default, as in Typora (D-69): a config without the field
+    /// has never turned it off.
+    #[serde(default = "default_true")]
     pub spellcheck: bool,
-    /// Spellcheck dictionary language (Hunspell stem, e.g. "en_US",
-    /// "de_DE"). Old config files without this field load as en_US.
+    /// Spellcheck dictionary language: "auto" (Typora's
+    /// default, auto-detect, D-69), "off" is `spellcheck: false`,
+    /// or a Hunspell stem (e.g. "en_US", "de_DE"). Config files
+    /// without this field load as "auto".
     #[serde(default = "default_spell_language")]
     pub spell_language: String,
     /// First-line indent (2 em) for paragraphs.
@@ -124,6 +145,9 @@ pub struct Config {
     /// Show the floating format toolbar when text is selected.
     #[serde(default = "default_true")]
     pub floating_toolbar: bool,
+    /// Show the status bar (View → Status Bar in Typora).
+    #[serde(default = "default_true")]
+    pub show_status_bar: bool,
     /// Editor zoom factor (0.5–3.0), persisted across restarts.
     #[serde(default = "default_zoom")]
     pub zoom: f32,
@@ -156,9 +180,18 @@ pub struct Config {
     /// (page numbers still print when enabled).
     #[serde(default)]
     pub pdf_footer: String,
-    /// Image uploader: "picgo" or "custom".
+    /// Image uploader: "picgo", "ipic", "github" or "custom".
     #[serde(default = "default_image_uploader")]
     pub image_uploader: String,
+    /// GitHub uploader target repository ("owner/repo"); the
+    /// token comes from the GITHUB_TOKEN environment variable
+    /// and is never stored in config.
+    #[serde(default)]
+    pub image_github_repo: String,
+    /// Diagram (Mermaid) theme: "auto" (follow the app theme),
+    /// "light" or "dark" (Settings → Markdown → Diagram Options).
+    #[serde(default = "default_diagram_theme")]
+    pub diagram_theme: String,
     /// Custom uploader command; `{path}` is replaced by the image
     /// path (appended when absent). Stdout's first http(s) URL wins.
     #[serde(default)]
@@ -193,6 +226,186 @@ pub struct Config {
     pub sidebar_open: bool,
     #[serde(default)]
     pub sidebar_width: Option<f32>,
+    // -- r2-c: Typora Preferences parity fields -------------------
+    /// Startup option: "restore" | "new_file" | "blank". New
+    /// installs keep "restore" (user decision D-05); Typora's own
+    /// default is "new_file".
+    #[serde(default = "default_startup_option")]
+    pub startup_option: String,
+    #[serde(default)]
+    pub outline_collapsible: bool,
+    /// Default extension for new/saved files (without dot).
+    #[serde(default = "default_file_extension")]
+    pub default_file_extension: String,
+    /// Autosave interval remembered while the File-page checkbox
+    /// is off (`autosave_minutes == 0`).
+    #[serde(default = "default_autosave_minutes")]
+    pub autosave_interval_minutes: u64,
+    #[serde(default)]
+    pub autosave_on_switch: bool,
+    #[serde(default = "default_true")]
+    pub record_history: bool,
+    /// Drop behaviour: "open" | "import" | "ignore".
+    #[serde(default = "default_drop_open")]
+    pub drop_folder_action: String,
+    #[serde(default = "default_drop_open")]
+    pub drop_markdown_action: String,
+    #[serde(default = "default_drop_import")]
+    pub drop_importable_action: String,
+    /// Sidebar filters: "supported" | "markdown" | "all".
+    #[serde(default = "default_supported_filter")]
+    pub file_tree_filter: String,
+    #[serde(default = "default_supported_filter")]
+    pub articles_filter: String,
+    /// Editor default indent (Typora: 2) + align-indent toggle.
+    #[serde(default = "default_indent")]
+    pub default_indent: u8,
+    #[serde(default)]
+    pub align_indent: bool,
+    #[serde(default)]
+    pub match_markdown_chars: bool,
+    #[serde(default = "default_true")]
+    pub emoji_completion: bool,
+    #[serde(default)]
+    pub instant_render: bool,
+    /// Default copy behaviour (Typora Editor page).
+    #[serde(default = "default_true")]
+    pub copy_plain_as_markdown: bool,
+    #[serde(default)]
+    pub copy_cut_whole_line: bool,
+    /// "lf" | "crlf" for new files.
+    #[serde(default = "default_line_ending")]
+    pub default_line_ending: String,
+    #[serde(default = "default_true")]
+    pub typewriter_center: bool,
+    /// Image insert rule: "none" | "copy_folder" | "upload" |
+    /// "copy_assets" (see settings Image page).
+    #[serde(default = "default_image_rule")]
+    pub image_insert_rule: String,
+    #[serde(default = "default_true")]
+    pub image_apply_local: bool,
+    #[serde(default)]
+    pub image_apply_network: bool,
+    #[serde(default)]
+    pub image_yaml_upload: bool,
+    #[serde(default)]
+    pub image_relative_prefix: bool,
+    #[serde(default)]
+    pub image_escape_url: bool,
+    /// Markdown syntax preferences.
+    #[serde(default = "default_true")]
+    pub markdown_strict: bool,
+    #[serde(default = "default_heading_style")]
+    pub heading_style: String,
+    #[serde(default = "default_unordered_marker")]
+    pub unordered_marker: String,
+    #[serde(default = "default_ordered_style")]
+    pub ordered_list_style: String,
+    #[serde(default = "default_true")]
+    pub autolink: bool,
+    #[serde(default = "default_true")]
+    pub smart_quotes: bool,
+    #[serde(default = "default_true")]
+    pub smart_dashes: bool,
+    #[serde(default)]
+    pub unicode_punctuation: bool,
+    #[serde(default = "default_true")]
+    pub code_wrap: bool,
+    #[serde(default)]
+    pub code_shift_tab_indent: bool,
+    #[serde(default = "default_tab_width")]
+    pub code_indent: u8,
+    /// Markdown page below the fold in Typora (R7 D-23):
+    /// default language for new code blocks (empty = none)
+    /// and when it is auto-added ("markdown" = a hand-typed
+    /// bare fence completed with Enter gains it, "never" =
+    /// never auto-add; menu/shortcut insertion is not
+    /// governed by either option — R7 review P1-3).
+    #[serde(default)]
+    pub code_default_language: String,
+    #[serde(default = "default_code_auto_language")]
+    pub code_auto_language: String,
+    /// Math section: LaTeX delimiters and ```math blocks
+    /// (on in Typora), physics macros and legacy inline
+    /// parser (off), auto-numbering ("none"|"auto") and
+    /// plain-HTML math output ("svg"|"mathml").
+    #[serde(default = "default_true")]
+    pub math_latex_delimiters: bool,
+    /// Two-layer default (R7 review P1-1): new installs start
+    /// with ```math on (`Config::default`), but an existing
+    /// config that omits this field keeps it off — the field
+    /// did not exist before R7, so defaulting it on flipped
+    /// every existing user's ```math code blocks (even with
+    /// all extensions off) into formulas. LaTeX delimiters
+    /// above keep their pre-existing on behaviour.
+    #[serde(default)]
+    pub math_code_block: bool,
+    #[serde(default)]
+    pub math_physics: bool,
+    #[serde(default)]
+    pub math_legacy_inline: bool,
+    #[serde(default = "default_math_auto_number")]
+    pub math_auto_number: String,
+    #[serde(default = "default_math_plain_html")]
+    pub math_plain_html: String,
+    /// Spaces & line breaks: show <br> while editing (on
+    /// in Typora), whitespace mode ("preserve"|"collapse")
+    /// for editing, and the same choice for export & print
+    /// (D-23: Typora has both dropdowns, both defaulting to
+    /// preserve). Both persist to config.json; export/print
+    /// rendering does not yet consume `spaces_export_mode`
+    /// (no Typora behaviour evidence for it, R8).
+    #[serde(default = "default_true")]
+    pub spaces_show_br: bool,
+    #[serde(default = "default_spaces_mode")]
+    pub spaces_mode: String,
+    #[serde(default = "default_spaces_mode")]
+    pub spaces_export_mode: String,
+    /// Export page.
+    #[serde(default)]
+    pub pandoc_path: String,
+    #[serde(default)]
+    pub export_open_folder_after: bool,
+    #[serde(default)]
+    pub export_extra_args: std::collections::HashMap<String, String>,
+    /// Custom export profiles added with + (D-56 toolbar).
+    #[serde(default)]
+    pub export_profiles: Vec<ExportProfile>,
+    /// Export list order (built-in + custom ids); empty = default.
+    #[serde(default)]
+    pub export_order: Vec<String>,
+    /// Appearance page.
+    #[serde(default)]
+    pub font_size_auto: bool,
+    #[serde(default)]
+    pub ctrl_wheel_zoom: bool,
+    #[serde(default = "default_reading_speed")]
+    pub reading_speed_wpm: u32,
+    #[serde(default)]
+    pub dark_theme_separate: bool,
+    #[serde(default = "default_dark_theme")]
+    pub dark_theme: String,
+    /// General page.
+    #[serde(default)]
+    pub debug_mode: bool,
+    #[serde(default)]
+    pub anonymous_usage_data: bool,
+    #[serde(default)]
+    pub china_server: bool,
+    /// Advanced (Typora conf.user.json) keys.
+    #[serde(default = "default_search_service")]
+    pub search_service: String,
+    #[serde(default)]
+    pub monocolor_emoji: bool,
+    #[serde(default = "default_max_fetch")]
+    pub max_fetch_count: u32,
+    #[serde(default)]
+    pub advanced_flags: String,
+    /// Last Preferences page (D-77: reopen where you left off).
+    #[serde(default = "default_settings_tab")]
+    pub last_settings_tab: String,
+    #[serde(default)]
+    pub always_on_top: bool,
 }
 
 fn default_theme() -> String {
@@ -233,6 +446,14 @@ where
         diagrams: Option<bool>,
         #[serde(default)]
         callouts: Option<bool>,
+        #[serde(default)]
+        latex_delimiters: Option<bool>,
+        #[serde(default)]
+        code_block_math: Option<bool>,
+        #[serde(default)]
+        physics: Option<bool>,
+        #[serde(default)]
+        legacy_inline_math: Option<bool>,
     }
     // `null` for the whole object or one switch (hand-edited
     // config) means "not set", i.e. the legacy off — not a
@@ -245,6 +466,16 @@ where
         highlight: p.highlight.unwrap_or(false),
         diagrams: p.diagrams.unwrap_or(false),
         callouts: p.callouts.unwrap_or(false),
+        autolink: true,
+        strict: true,
+        unicode_punct: false,
+        latex_delimiters: p.latex_delimiters.unwrap_or(true),
+        // Same two-layer rule as `math_code_block`: a partial
+        // extensions object from before the switch existed
+        // keeps ```math off (R7 review P1-1).
+        code_block_math: p.code_block_math.unwrap_or(false),
+        physics: p.physics.unwrap_or(false),
+        legacy_inline_math: p.legacy_inline_math.unwrap_or(false),
     })
 }
 
@@ -253,13 +484,15 @@ fn default_language() -> String {
 }
 
 fn default_spell_language() -> String {
-    crate::spell::DEFAULT_SPELL_LANGUAGE.to_string()
+    // Typora's default: auto-detect language (D-69).
+    "auto".to_string()
 }
 
 fn default_html_image_mode() -> String { "embed".to_string() }
 fn default_pdf_page_size() -> String { "A4".to_string() }
 fn default_pdf_margin_mm() -> f32 { 20.0 }
 fn default_image_uploader() -> String { "picgo".to_string() }
+fn default_diagram_theme() -> String { "auto".to_string() }
 
 fn default_true() -> bool {
     true
@@ -277,6 +510,28 @@ fn default_zoom() -> f32 {
     1.0
 }
 
+
+fn default_startup_option() -> String { "restore".to_string() }
+fn default_file_extension() -> String { "md".to_string() }
+fn default_drop_open() -> String { "open".to_string() }
+fn default_drop_import() -> String { "import".to_string() }
+fn default_supported_filter() -> String { "supported".to_string() }
+fn default_indent() -> u8 { 2 }
+fn default_line_ending() -> String { "lf".to_string() }
+fn default_image_rule() -> String { "none".to_string() }
+fn default_heading_style() -> String { "atx".to_string() }
+fn default_unordered_marker() -> String { "-".to_string() }
+fn default_ordered_style() -> String { "sequential".to_string() }
+fn default_reading_speed() -> u32 { 382 }
+fn default_dark_theme() -> String { "Night".to_string() }
+fn default_search_service() -> String { "google".to_string() }
+fn default_max_fetch() -> u32 { 500 }
+fn default_settings_tab() -> String { "file".to_string() }
+
+fn default_code_auto_language() -> String { "markdown".to_string() }
+fn default_math_auto_number() -> String { "none".to_string() }
+fn default_math_plain_html() -> String { "svg".to_string() }
+fn default_spaces_mode() -> String { "preserve".to_string() }
 fn default_tab_width() -> u8 {
     4
 }
@@ -301,6 +556,11 @@ impl Config {
         self.zoom = clamp_finite(self.zoom, 0.5, 3.0, default_zoom());
         self.pdf_margin_mm = clamp_finite(self.pdf_margin_mm, 5.0, 50.0, default_pdf_margin_mm());
         self.tab_width = self.tab_width.clamp(1, 16);
+        self.default_indent = self.default_indent.clamp(1, 8);
+        self.code_indent = self.code_indent.clamp(1, 16);
+        self.reading_speed_wpm = self.reading_speed_wpm.clamp(1, 10000);
+        self.max_fetch_count = self.max_fetch_count.clamp(10, 100000);
+        self.autosave_interval_minutes = self.autosave_interval_minutes.clamp(1, 60 * 24 * 30);
         // An absurd autosave interval overflowed `minutes * 60`.
         self.autosave_minutes = self.autosave_minutes.min(60 * 24 * 30);
         self.recent_files.truncate(RECENT_FILES_CAP);
@@ -315,7 +575,7 @@ impl Config {
         self.window_height = sane(self.window_height, 320.0, 4320.0);
         self.window_x = sane(self.window_x, -20000.0, 20000.0);
         self.window_y = sane(self.window_y, -20000.0, 20000.0);
-        self.sidebar_width = sane(self.sidebar_width, 180.0, 360.0);
+        self.sidebar_width = sane(self.sidebar_width, 180.0, 480.0);
     }
 }
 
@@ -401,12 +661,19 @@ fn merge_value(
 
 impl Config {
     /// Pre-v18 defaults, for an existing user whose config file
-    /// could not be read at all. Identical to what an empty
-    /// (all-fields-omitted) config file deserializes to, so the
-    /// corrupt-file path and the partial-file serde fallbacks
-    /// can never drift apart.
+    /// could not be read at all. The all-fields-omitted serde
+    /// deserialization, except the D-69 spellcheck flip: the
+    /// serde fallbacks now load a partial file as spellcheck
+    /// on / auto-detect (Typora's default, and a file missing
+    /// those fields never turned it off), but the corrupt-file
+    /// layer is the "do not flip an existing user" layer, so
+    /// it pins the pre-D-69 values (off / en_US). New installs
+    /// (`Config::default`) still start on / auto.
     pub fn legacy_default() -> Self {
-        serde_json::from_str("{}").unwrap_or_default()
+        let mut cfg: Config = serde_json::from_str("{}").unwrap_or_default();
+        cfg.spellcheck = false;
+        cfg.spell_language = "en_US".to_string();
+        cfg
     }
 }
 
@@ -415,7 +682,7 @@ impl Default for Config {
         Self {
             theme: "Github".to_string(),
             font_size: DEFAULT_FONT_SIZE,
-            autosave_minutes: 5,
+            autosave_minutes: 0,
             extensions: Extensions::all_enabled(),
             code_line_numbers: false,
             welcome_shown: false,
@@ -427,18 +694,19 @@ impl Default for Config {
             last_file: None,
             recent_files: Vec::new(),
             auto_hide_menu_bar: false,
-            confirm_on_exit: false,
+            confirm_on_exit: true,
             default_font_family: default_font_family(),
             line_height: default_line_height(),
-            tab_width: default_tab_width(),
+            tab_width: 2,
             auto_pair_brackets: true,
-            smart_punctuation: false,
-            spellcheck: false,
-            spell_language: default_spell_language(),
+            smart_punctuation: true,
+            spellcheck: true,
+            spell_language: "auto".to_string(),
             first_line_indent: false,
             export_folder: None,
             pdf_include_styles: true,
-            floating_toolbar: true,
+            floating_toolbar: false,
+            show_status_bar: true,
             zoom: default_zoom(),
             show_hidden_files: false,
             html_image_mode: default_html_image_mode(),
@@ -449,6 +717,8 @@ impl Default for Config {
             pdf_header: String::new(),
             pdf_footer: String::new(),
             image_uploader: default_image_uploader(),
+            image_github_repo: String::new(),
+            diagram_theme: default_diagram_theme(),
             image_uploader_command: String::new(),
             last_export_kind: None,
             last_export_writer: None,
@@ -460,6 +730,73 @@ impl Default for Config {
             window_maximized: false,
             sidebar_open: false,
             sidebar_width: None,
+            startup_option: default_startup_option(),
+            outline_collapsible: false,
+            default_file_extension: default_file_extension(),
+            autosave_interval_minutes: 5,
+            autosave_on_switch: false,
+            record_history: true,
+            drop_folder_action: default_drop_open(),
+            drop_markdown_action: default_drop_open(),
+            drop_importable_action: default_drop_import(),
+            file_tree_filter: default_supported_filter(),
+            articles_filter: default_supported_filter(),
+            default_indent: 2,
+            align_indent: false,
+            match_markdown_chars: false,
+            emoji_completion: true,
+            instant_render: false,
+            copy_plain_as_markdown: true,
+            copy_cut_whole_line: false,
+            default_line_ending: default_line_ending(),
+            typewriter_center: true,
+            image_insert_rule: default_image_rule(),
+            image_apply_local: true,
+            image_apply_network: false,
+            image_yaml_upload: false,
+            image_relative_prefix: false,
+            image_escape_url: false,
+            markdown_strict: true,
+            heading_style: default_heading_style(),
+            unordered_marker: default_unordered_marker(),
+            ordered_list_style: default_ordered_style(),
+            autolink: true,
+            smart_quotes: false,
+            smart_dashes: false,
+            unicode_punctuation: false,
+            code_wrap: true,
+            code_shift_tab_indent: false,
+            code_indent: 4,
+            code_default_language: String::new(),
+            code_auto_language: default_code_auto_language(),
+            math_latex_delimiters: true,
+            math_code_block: true,
+            math_physics: false,
+            math_legacy_inline: false,
+            math_auto_number: default_math_auto_number(),
+            math_plain_html: default_math_plain_html(),
+            spaces_show_br: true,
+            spaces_mode: default_spaces_mode(),
+            spaces_export_mode: default_spaces_mode(),
+            pandoc_path: String::new(),
+            export_open_folder_after: false,
+            export_extra_args: std::collections::HashMap::new(),
+            export_profiles: Vec::new(),
+            export_order: Vec::new(),
+            font_size_auto: false,
+            ctrl_wheel_zoom: false,
+            reading_speed_wpm: 382,
+            dark_theme_separate: false,
+            dark_theme: default_dark_theme(),
+            debug_mode: false,
+            anonymous_usage_data: false,
+            china_server: false,
+            search_service: default_search_service(),
+            monocolor_emoji: false,
+            max_fetch_count: 500,
+            advanced_flags: String::new(),
+            last_settings_tab: default_settings_tab(),
+            always_on_top: false,
         }
     }
 }
@@ -988,6 +1325,298 @@ pub fn migrate_legacy_config() {
 pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
+/// Path of the advanced-settings file Typora calls
+/// `conf.user.json`: `<config_dir>/conf.user.json`. It holds the
+/// keybindings (`keyBinding`) plus the advanced keys that have
+/// no Preferences UI (D-52): Typora edits this file from
+/// General → Advanced Settings → "Open Advanced Settings", and
+/// OpenMD does the same instead of showing extra rows.
+pub fn conf_user_path() -> PathBuf {
+    config_dir().join("conf.user.json")
+}
+
+/// Advanced keys understood in conf.user.json, Typora names
+/// first (snake_case aliases accepted for OpenMD's own fields).
+const CONF_ADVANCED_KEYS: &[&str] = &[
+    "searchService",
+    "search_service",
+    "monocolorEmoji",
+    "monocolor_emoji",
+    "maxFetchCount",
+    "max_fetch_count",
+    "flags",
+    "advanced_flags",
+    "defaultFontFamily",
+    "default_font_family",
+    "confirmOnExit",
+    "confirm_on_exit",
+    "autoHideMenuBar",
+    "auto_hide_menu_bar",
+    "chinaServer",
+    "china_server",
+    // No Appearance-page rows in Typora (D-57); advanced only.
+    "lineHeight",
+    "line_height",
+    "firstLineIndent",
+    "first_line_indent",
+];
+
+/// Apply conf.user.json advanced keys over `cfg`. Unknown keys
+/// and wrong-typed values are ignored, so a bad file can never
+/// wedge startup. Returns how many keys were applied.
+pub fn apply_conf_advanced(cfg: &mut Config, obj: &serde_json::Map<String, serde_json::Value>) -> usize {
+    let mut applied = 0;
+    let get = |names: &[&str]| names.iter().find_map(|n| obj.get(*n));
+    if let Some(v) = get(&["searchService", "search_service"]).and_then(|v| v.as_str()) {
+        let v = v.trim().to_ascii_lowercase();
+        if ["google", "bing", "duckduckgo", "baidu"].contains(&v.as_str()) {
+            cfg.search_service = v;
+            applied += 1;
+        }
+    }
+    if let Some(v) = get(&["monocolorEmoji", "monocolor_emoji"]).and_then(|v| v.as_bool()) {
+        cfg.monocolor_emoji = v;
+        applied += 1;
+    }
+    if let Some(v) = get(&["maxFetchCount", "max_fetch_count"]).and_then(|v| v.as_u64()) {
+        cfg.max_fetch_count = (v as u32).clamp(10, 100000);
+        applied += 1;
+    }
+    if let Some(v) = get(&["flags", "advanced_flags"]) {
+        let flags = match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Array(items) => Some(
+                items
+                    .iter()
+                    .filter_map(|i| i.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            _ => None,
+        };
+        if let Some(flags) = flags {
+            cfg.advanced_flags = flags;
+            applied += 1;
+        }
+    }
+    if let Some(v) = get(&["defaultFontFamily", "default_font_family"]).and_then(|v| v.as_str()) {
+        let v = v.trim();
+        if ["standard", "serif", "sansSerif", "monospace"].contains(&v) {
+            cfg.default_font_family = v.to_string();
+            applied += 1;
+        }
+    }
+    if let Some(v) = get(&["confirmOnExit", "confirm_on_exit"]).and_then(|v| v.as_bool()) {
+        cfg.confirm_on_exit = v;
+        applied += 1;
+    }
+    if let Some(v) = get(&["autoHideMenuBar", "auto_hide_menu_bar"]).and_then(|v| v.as_bool()) {
+        cfg.auto_hide_menu_bar = v;
+        applied += 1;
+    }
+    if let Some(v) = get(&["chinaServer", "china_server"]).and_then(|v| v.as_bool()) {
+        cfg.china_server = v;
+        applied += 1;
+    }
+    if let Some(v) = get(&["lineHeight", "line_height"]).and_then(|v| v.as_f64()) {
+        if v.is_finite() {
+            cfg.line_height = (v as f32).clamp(1.0, 2.5);
+            applied += 1;
+        }
+    }
+    if let Some(v) = get(&["firstLineIndent", "first_line_indent"]).and_then(|v| v.as_bool()) {
+        cfg.first_line_indent = v;
+        applied += 1;
+    }
+    applied
+}
+
+/// Apply the `flags` advanced setting. Typora forwards flags to
+/// Chromium; OpenMD has no Chromium, so the flags that map to
+/// real OpenMD behaviour are honoured and the rest are ignored:
+/// `--lang=<code>`, `--theme=<name>`, `--zoom=<percent>`,
+/// `--font-size=<points>`. Returns how many were applied.
+pub fn apply_advanced_flags(cfg: &mut Config) -> usize {
+    let mut applied = 0;
+    for token in cfg.advanced_flags.split_whitespace() {
+        let Some((name, value)) = token.trim_start_matches('-').split_once('=') else {
+            continue;
+        };
+        match name {
+            "lang" | "language" if !value.trim().is_empty() => {
+                cfg.language = value.trim().to_string();
+                applied += 1;
+            }
+            "theme" if !value.trim().is_empty() => {
+                cfg.theme = value.trim().to_string();
+                applied += 1;
+            }
+            "zoom" => {
+                if let Ok(pct) = value.trim().trim_end_matches('%').parse::<f32>() {
+                    if pct.is_finite() && pct > 0.0 {
+                        // 125 means 125%; 1.25 means a factor.
+                        cfg.zoom = if pct > 3.0 { pct / 100.0 } else { pct }.clamp(0.5, 3.0);
+                        applied += 1;
+                    }
+                }
+            }
+            "font-size" => {
+                if let Ok(size) = value.trim().parse::<f32>() {
+                    if size.is_finite() {
+                        cfg.font_size = size.clamp(8.0, 32.0);
+                        cfg.font_size_auto = false;
+                        applied += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    applied
+}
+
+/// Read conf.user.json (if any) and apply its advanced keys +
+/// flags over `cfg`. Called on config load and when Preferences
+/// closes, so editing the file takes effect without a restart.
+pub fn load_conf_advanced(cfg: &mut Config) {
+    migrate_legacy_config();
+    let Ok(text) = std::fs::read_to_string(conf_user_path()) else {
+        return;
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    if let Some(obj) = json.as_object() {
+        apply_conf_advanced(cfg, obj);
+    }
+    apply_advanced_flags(cfg);
+    cfg.sanitize();
+}
+
+fn conf_advanced_object(cfg: &Config) -> serde_json::Map<String, serde_json::Value> {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "searchService".to_string(),
+        serde_json::Value::String(cfg.search_service.clone()),
+    );
+    obj.insert(
+        "monocolorEmoji".to_string(),
+        serde_json::Value::Bool(cfg.monocolor_emoji),
+    );
+    obj.insert(
+        "maxFetchCount".to_string(),
+        serde_json::Value::from(cfg.max_fetch_count),
+    );
+    obj.insert(
+        "flags".to_string(),
+        serde_json::Value::Array(
+            cfg.advanced_flags
+                .split_whitespace()
+                .map(|f| serde_json::Value::String(f.to_string()))
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "defaultFontFamily".to_string(),
+        serde_json::Value::String(cfg.default_font_family.clone()),
+    );
+    obj.insert(
+        "confirmOnExit".to_string(),
+        serde_json::Value::Bool(cfg.confirm_on_exit),
+    );
+    obj.insert(
+        "autoHideMenuBar".to_string(),
+        serde_json::Value::Bool(cfg.auto_hide_menu_bar),
+    );
+    obj.insert(
+        "lineHeight".to_string(),
+        serde_json::json!(cfg.line_height),
+    );
+    obj.insert(
+        "firstLineIndent".to_string(),
+        serde_json::Value::Bool(cfg.first_line_indent),
+    );
+    obj
+}
+
+/// Make sure conf.user.json exists and documents every advanced
+/// key with its current value, preserving whatever the user
+/// already has (a legacy bare keybindings map is wrapped into
+/// `keyBinding`). Returns the file path to open for editing.
+pub fn ensure_conf_user_file(cfg: &Config) -> std::io::Result<PathBuf> {
+    let path = conf_user_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing: Option<serde_json::Map<String, serde_json::Value>> =
+        std::fs::read_to_string(&path).ok().and_then(|text| {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+        });
+    let mut obj = match existing {
+        Some(obj) => {
+            let has_bindings = obj.contains_key("keyBinding") || obj.contains_key("keybindings");
+            let has_advanced = CONF_ADVANCED_KEYS.iter().any(|k| obj.contains_key(*k));
+            if !has_bindings && !has_advanced && !obj.is_empty() {
+                // Legacy bare keybindings map: wrap it.
+                let mut wrapped = serde_json::Map::new();
+                wrapped.insert("keyBinding".to_string(), serde_json::Value::Object(obj));
+                wrapped
+            } else {
+                obj
+            }
+        }
+        None => serde_json::Map::new(),
+    };
+    if !obj.contains_key("keyBinding") && !obj.contains_key("keybindings") {
+        let defaults = crate::keybindings::default_bindings();
+        let mut bindings = serde_json::Map::new();
+        for name in crate::keybindings::command_names() {
+            if let Some(sc) = defaults.get(name) {
+                bindings.insert(
+                    name.to_string(),
+                    serde_json::Value::String(crate::keybindings::format_shortcut(sc)),
+                );
+            }
+        }
+        obj.insert(
+            "keyBinding".to_string(),
+            serde_json::Value::Object(bindings),
+        );
+    }
+    for (key, value) in conf_advanced_object(cfg) {
+        obj.entry(key).or_insert(value);
+    }
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::util::write_atomic_private(&path, text.as_bytes())?;
+    Ok(path)
+}
+
+/// Remove the advanced keys from conf.user.json (Preferences →
+/// Reset Advanced Settings), keeping keybindings intact.
+pub fn reset_conf_advanced() {
+    let path = conf_user_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    if let Some(obj) = json.as_object_mut() {
+        for key in CONF_ADVANCED_KEYS {
+            obj.remove(*key);
+        }
+        if let Ok(out) = serde_json::to_string_pretty(&json) {
+            let _ = crate::util::write_atomic_private(&path, out.as_bytes());
+        }
+    }
+}
+
 
 /// A config file that existed but could not be parsed. The original
 /// bytes were copied aside (`backup`, when the copy succeeded) before
@@ -1078,7 +1707,10 @@ fn load_config_file(
 /// survive; the issue is still reported in that case.
 pub fn load_config_report() -> (Config, Option<ConfigLoadIssue>) {
     let (cfg, issue) = load_config_opt();
-    (resolve_loaded_config(cfg, issue.is_some()), issue)
+    let mut cfg = resolve_loaded_config(cfg, issue.is_some());
+    // conf.user.json advanced keys override config.json (D-52).
+    load_conf_advanced(&mut cfg);
+    (cfg, issue)
 }
 
 /// The config to run with when nothing readable was loaded.
@@ -1113,6 +1745,13 @@ pub fn load_config_opt() -> (Option<Config>, Option<ConfigLoadIssue>) {
         std::sync::OnceLock::new();
     let (cfg, issue) = load_config_report_uncached();
     let issue = FIRST_ISSUE.get_or_init(|| issue.clone()).clone().or(issue);
+    // conf.user.json overrides apply here too: the multi-window
+    // merge reads this as "disk", and without the overrides it
+    // would revert every conf-applied value on the next save.
+    let cfg = cfg.map(|mut cfg| {
+        load_conf_advanced(&mut cfg);
+        cfg
+    });
     (cfg, issue)
 }
 
@@ -1292,7 +1931,10 @@ mod tests {
         // code line numbers off, welcome not yet shown.
         let cfg = Config::default();
         assert_eq!(cfg.theme, "Github");
-        assert_eq!(cfg.autosave_minutes, 5);
+        assert_eq!(cfg.autosave_minutes, 0, "Typora: autosave off by default (D-04)");
+        assert_eq!(cfg.tab_width, 2, "Typora default indent 2 (D-08)");
+        assert!(cfg.spellcheck, "Typora spellcheck on (D-06)");
+        assert_eq!(cfg.spell_language, "auto", "auto-detect language (D-69)");
         assert_eq!(cfg.extensions, Extensions::all_enabled());
         assert_eq!(cfg.font_size, 14.0);
         assert!(!cfg.code_line_numbers);
@@ -1317,7 +1959,43 @@ mod tests {
         assert_eq!(cfg.font_size, 14.0);
         assert!(!cfg.code_line_numbers);
         assert!(!cfg.welcome_shown);
-        assert_eq!(cfg.extensions, Extensions::all_enabled());
+        // Six extensions explicitly on, but the file predates
+        // the ```math switch: it stays off (P1-1), so this is
+        // all_enabled minus code_block_math.
+        let mut expected = Extensions::all_enabled();
+        expected.code_block_math = false;
+        assert_eq!(cfg.extensions, expected);
+    }
+
+    #[test]
+    fn math_code_block_two_layer_default() {
+        // R7 review P1-1: ```math is a new field; defaulting
+        // it on flipped existing users' code blocks into
+        // formulas. New install on, every existing-config
+        // layer off, explicit value wins, LaTeX delimiters
+        // keep their pre-existing on in both layers.
+        assert!(Config::default().math_code_block, "new install on");
+        assert!(Config::default().extensions.code_block_math);
+        let existing: Config = serde_json::from_str("{}").unwrap();
+        assert!(!existing.math_code_block, "existing {{}} off");
+        assert!(!existing.extensions.code_block_math);
+        assert!(existing.math_latex_delimiters, "latex delimiters unchanged");
+        assert!(existing.extensions.latex_delimiters);
+        assert!(!Config::legacy_default().math_code_block, "legacy off");
+        assert!(!Config::legacy_default().extensions.code_block_math);
+        // Partial extensions object (pre-R7 file, extensions
+        // all off or partially on) keeps it off too.
+        let partial: Config =
+            serde_json::from_str(r#"{"extensions":{"highlight":true}}"#).unwrap();
+        assert!(!partial.math_code_block);
+        assert!(!partial.extensions.code_block_math);
+        // Explicit opt-in in an existing file wins.
+        let opted: Config = serde_json::from_str(
+            r#"{"math_code_block":true,"extensions":{"code_block_math":true}}"#,
+        )
+        .unwrap();
+        assert!(opted.math_code_block);
+        assert!(opted.extensions.code_block_math);
     }
 
     #[test]
@@ -1338,7 +2016,16 @@ mod tests {
         assert_eq!(corrupt.extensions, Extensions::default(), "extensions off");
         assert!(corrupt.code_line_numbers, "line numbers on");
         assert!(corrupt.welcome_shown, "no welcome re-show");
-        // Exactly the all-omitted-fields deserialization.
+        // D-69 flip stays out of the legacy layer (R6
+        // review): corrupt config must not turn spellcheck
+        // on / auto for an existing user, while new installs
+        // and partial files keep on / auto.
+        assert!(!corrupt.spellcheck, "legacy spellcheck off");
+        assert_eq!(corrupt.spell_language, "en_US", "legacy spell language");
+        assert!(missing.spellcheck, "new install spellcheck on");
+        assert_eq!(missing.spell_language, "auto", "new install auto-detect");
+        // The all-omitted-fields deserialization, apart
+        // from the D-69 spellcheck pin above.
         let partial: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(corrupt.font_size, partial.font_size);
         assert_eq!(corrupt.extensions, partial.extensions);
@@ -1392,18 +2079,40 @@ mod tests {
         let cfg: Config = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.theme, "Night");
         assert!(!cfg.code_line_numbers);
-        // Pre-v10 config (no spell_language) defaults to en_US.
-        assert_eq!(cfg.spell_language, "en_US");
+        // Config without spell fields: Typora's default is
+        // spellcheck on, auto-detect language (D-69).
+        assert!(cfg.spellcheck);
+        assert_eq!(cfg.spell_language, "auto");
     }
 
     #[test]
     fn config_spell_language_roundtrip() {
         let mut cfg = Config::default();
-        assert_eq!(cfg.spell_language, "en_US");
+        // Typora default: auto-detect (D-06/D-69).
+        assert_eq!(cfg.spell_language, "auto");
         cfg.spell_language = "de_DE".to_string();
         let json = serde_json::to_string(&cfg).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back.spell_language, "de_DE");
+    }
+
+    #[test]
+    fn config_spaces_export_mode_defaults_and_roundtrips() {
+        // D-23 (R8): Typora's 「导出与打印」 dropdown defaults
+        // to preserve, like the editing one; old config files
+        // without the field load as preserve.
+        let cfg = Config::default();
+        assert_eq!(cfg.spaces_mode, "preserve");
+        assert_eq!(cfg.spaces_export_mode, "preserve");
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.spaces_export_mode, "preserve");
+        let mut cfg = Config::default();
+        cfg.spaces_export_mode = "collapse".to_string();
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"spaces_export_mode\":\"collapse\""));
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.spaces_export_mode, "collapse");
+        assert_eq!(back.spaces_mode, "preserve");
     }
     fn env(appdata: Option<&str>, userprofile: Option<&str>, home: Option<&str>, xdg: Option<&str>) -> PathEnv {
         PathEnv {
@@ -1706,13 +2415,21 @@ mod tests {
         let d = Config::default();
         assert_eq!(cfg.theme, d.theme);
         assert_eq!(cfg.font_size, 15.0, "existing file keeps old font size");
-        assert_eq!(cfg.autosave_minutes, d.autosave_minutes);
+        assert_eq!(cfg.autosave_minutes, 5, "existing file keeps old autosave");
         assert!(cfg.code_line_numbers, "existing file keeps line numbers on");
         // Empty object is a valid config too (all legacy fallbacks).
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.theme, d.theme);
         assert!(cfg.code_line_numbers);
         assert!(cfg.welcome_shown);
+        // F-25: unsaved-changes confirmation defaults ON in
+        // both layers (new install and omitted field); only an
+        // explicit false opts out.
+        assert!(d.confirm_on_exit);
+        assert!(cfg.confirm_on_exit);
+        let cfg: Config =
+            serde_json::from_str(r#"{"confirm_on_exit":false}"#).unwrap();
+        assert!(!cfg.confirm_on_exit);
     }
 
     #[test]
@@ -1770,6 +2487,53 @@ mod tests {
         let old: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(old.window_width, None);
         assert!(!old.sidebar_open);
+    }
+
+    #[test]
+    fn conf_advanced_keys_apply_and_ignore_garbage() {
+        let mut cfg = Config::default();
+        let obj: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "searchService": "Bing",
+                "monocolorEmoji": true,
+                "maxFetchCount": 42,
+                "flags": ["--lang=de", "--zoom=125"],
+                "defaultFontFamily": "serif",
+                "confirmOnExit": false,
+                "autoHideMenuBar": true,
+                "chinaServer": true,
+                "lineHeight": 1.9,
+                "firstLineIndent": true,
+                "unknownKey": 1,
+                "keyBinding": {"save": "Ctrl+S"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(apply_conf_advanced(&mut cfg, &obj), 10);
+        assert_eq!(cfg.search_service, "bing");
+        // D-57: line height / first-line indent are advanced-only.
+        assert!((cfg.line_height - 1.9).abs() < 0.001);
+        assert!(cfg.first_line_indent);
+        assert!(cfg.monocolor_emoji);
+        assert_eq!(cfg.max_fetch_count, 42);
+        assert_eq!(cfg.default_font_family, "serif");
+        assert!(!cfg.confirm_on_exit);
+        assert!(cfg.auto_hide_menu_bar);
+        assert!(cfg.china_server);
+        // Flags map to real behaviour; unknown ones are ignored.
+        cfg.advanced_flags.push_str(" --no-sandbox --font-size=18");
+        assert_eq!(apply_advanced_flags(&mut cfg), 3);
+        assert_eq!(cfg.language, "de");
+        assert!((cfg.zoom - 1.25).abs() < 0.001);
+        assert_eq!(cfg.font_size, 18.0);
+        assert!(!cfg.font_size_auto);
+        // Wrong types / values never wedge the config.
+        let bad: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({"searchService": "nope", "maxFetchCount": "many"}),
+        )
+        .unwrap();
+        assert_eq!(apply_conf_advanced(&mut cfg, &bad), 0);
+        assert_eq!(cfg.search_service, "bing");
     }
 
 }

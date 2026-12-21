@@ -43,6 +43,8 @@ pub fn default_bindings() -> HashMap<String, KeyboardShortcut> {
     put("close_document", cmd, Key::W);
     put("reopen_closed", cmd | shift, Key::T);
     put("file_search", cmd | shift, Key::F);
+    put("print", alt | shift, Key::P);
+    put("export_previous", cmd | shift, Key::E);
     // Edit
     put("undo", cmd, Key::Z);
     put("redo", cmd | shift, Key::Z);
@@ -51,14 +53,16 @@ pub fn default_bindings() -> HashMap<String, KeyboardShortcut> {
     put("cut", cmd, Key::X);
     put("copy", cmd, Key::C);
     put("paste", cmd, Key::V);
-    // Copy-as-HTML used to sit on Ctrl+C, which egui-winit turns into
-    // an Event::Copy before any Key event exists — the binding could
-    // never fire. Plain Copy owns Ctrl+C now; HTML moves to Ctrl+Alt+C.
-    put("copy_html", cmd | alt, Key::C);
+    // Typora: Ctrl+C itself copies as HTML (rich); the menu item
+    // "Copy as HTML Code" has no default shortcut (D-63). The
+    // command stays bindable via conf.user.json.
     put("copy_markdown", cmd | shift, Key::C);
     put("find", cmd, Key::F);
     put("replace", cmd, Key::H);
     put("select_all", cmd, Key::A);
+    put("paste_plain", cmd | shift, Key::V);
+    put("move_row_up", alt, Key::ArrowUp);
+    put("move_row_down", alt, Key::ArrowDown);
     // Paragraph
     put("heading_1", cmd, Key::Num1);
     put("heading_2", cmd, Key::Num2);
@@ -75,6 +79,7 @@ pub fn default_bindings() -> HashMap<String, KeyboardShortcut> {
     put("insert_code_block", cmd | shift, Key::K);
     put("insert_math_block", cmd | shift, Key::M);
     put("quote_block", cmd | shift, Key::Q);
+    put("task_list", cmd | shift, Key::X);
     // Format
     put("bold", cmd, Key::B);
     put("italic", cmd, Key::I);
@@ -110,6 +115,7 @@ pub fn default_bindings() -> HashMap<String, KeyboardShortcut> {
     put("focus_mode", none, Key::F8);
     put("typewriter_mode", none, Key::F9);
     put("toggle_fullscreen", none, Key::F11);
+    put("dev_tools", shift, Key::F12);
     put("zoom_in", cmd | shift, Key::Equals);
     put("zoom_out", cmd | shift, Key::Minus);
     put("zoom_reset", cmd | shift, Key::Num0);
@@ -134,7 +140,8 @@ pub fn command_names() -> Vec<&'static str> {
         "table_delete_col", "heading_promote",
         "heading_demote", "list_indent", "list_outdent", "select_line",
         "select_word", "panel_outline", "panel_articles", "panel_files",
-        "panel_search",
+        "panel_search", "print", "export_previous", "paste_plain",
+        "move_row_up", "move_row_down", "task_list", "dev_tools",
     ]
 }
 
@@ -165,11 +172,12 @@ pub fn format_shortcut(sc: &KeyboardShortcut) -> String {
     if sc.modifiers.command {
         parts.push("Ctrl".to_string());
     }
-    if sc.modifiers.shift {
-        parts.push("Shift".to_string());
-    }
+    // Typora writes Alt before Shift (Alt+Shift+P, Alt+Shift+5).
     if sc.modifiers.alt {
         parts.push("Alt".to_string());
+    }
+    if sc.modifiers.shift {
+        parts.push("Shift".to_string());
     }
     parts.push(
         match sc.logical_key {
@@ -177,7 +185,7 @@ pub fn format_shortcut(sc: &KeyboardShortcut) -> String {
             Key::CloseBracket => "]".to_string(),
             Key::Backslash => "\\".to_string(),
             Key::Slash => "/".to_string(),
-            Key::Comma => ",".to_string(),
+            Key::Comma => "Comma".to_string(),
             Key::Backtick => "`".to_string(),
             Key::Equals => "=".to_string(),
             Key::Minus => "-".to_string(),
@@ -192,6 +200,10 @@ pub fn format_shortcut(sc: &KeyboardShortcut) -> String {
             Key::Num7 => "7".to_string(),
             Key::Num8 => "8".to_string(),
             Key::Num9 => "9".to_string(),
+            Key::ArrowUp => "Up Arrow".to_string(),
+            Key::ArrowDown => "Down Arrow".to_string(),
+            Key::ArrowLeft => "Left Arrow".to_string(),
+            Key::ArrowRight => "Right Arrow".to_string(),
             other => format!("{:?}", other),
         },
     );
@@ -299,9 +311,12 @@ pub fn load_bindings() -> HashMap<String, KeyboardShortcut> {
     let Some(obj) = json.as_object() else {
         return map;
     };
-    // Accept both a bare map and {"keybindings": {...}}.
+    // Accept a bare map, {"keybindings": {...}} and Typora's
+    // {"keyBinding": {...}} (the advanced keys beside it are
+    // applied by config::load_conf_advanced, D-52).
     let obj = obj
-        .get("keybindings")
+        .get("keyBinding")
+        .or_else(|| obj.get("keybindings"))
         .and_then(|v| v.as_object())
         .unwrap_or(obj);
     apply_user_bindings(&mut map, obj);
@@ -474,6 +489,12 @@ mod tests {
     fn defaults_cover_typora_section_13() {
         let d = default_bindings();
         for name in command_names() {
+            // copy_html intentionally has no default chord:
+            // Typora binds Copy as HTML to Ctrl+C itself (D-63);
+            // the command stays user-bindable via conf.user.json.
+            if name == "copy_html" {
+                continue;
+            }
             assert!(d.contains_key(name), "missing default for {}", name);
         }
         assert_eq!(d["quick_open"].logical_key, Key::P);

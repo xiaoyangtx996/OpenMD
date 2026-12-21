@@ -18,7 +18,7 @@
 //!   inputs, docx keeps the ☐/☒ glyphs.
 //! - Highlight (`==...==`) has no Pandoc node. It becomes a Span with
 //!   class "mark" and a `background-color` style: HTML/EPUB writers
-//!   emit `<mark style="background-color: #fff3b0;">` (verified with
+//!   emit `<mark style="background-color: #ffff00;">` (verified with
 //!   Pandoc 3.1.3). The docx writer ignores the style and a
 //!   `custom-style` span only references a character style the
 //!   default reference doc does not define (also verified), so for
@@ -452,10 +452,10 @@ fn span_to_inlines(span: &InlineSpan, ctx: &Ctx, out: &mut Vec<Value>) {
     if span.hl && !matches!(ctx.writer, "odt" | "rtf" | "latex") {
         // HTML/EPUB writers turn class "mark" into a <mark>
         // element; the style gives it the app's highlight colour
-        // (#fff3b0, the light-theme token) even without a stylesheet.
+        // (#ffff00, the light-theme token) even without a stylesheet.
         inner = vec![json!({
             "t": "Span",
-            "c": [["", ["mark"], [["style", "background-color: #fff3b0;"]]], inner]
+            "c": [["", ["mark"], [["style", "background-color: #ffff00;"]]], inner]
         })];
     }
     let safe_color = span.color.as_deref().and_then(crate::valid_css_color);
@@ -769,6 +769,13 @@ fn block_to_pandoc(block: &Block, ctx: &Ctx) -> Vec<Value> {
                     highlight: true,
                     diagrams: false,
                     callouts: false,
+                    autolink: true,
+                    strict: true,
+                    unicode_punct: false,
+                    latex_delimiters: true,
+                    code_block_math: true,
+                    physics: false,
+                    legacy_inline_math: false,
                 },
             );
             inner.insert(
@@ -2087,7 +2094,7 @@ mod tests {
         let j = to_pandoc_json(&doc, "");
         let s = j.to_string();
         assert!(s.contains("\"mark\""), "{s}");
-        assert!(s.contains("background-color: #fff3b0;"), "{s}");
+        assert!(s.contains("background-color: #ffff00;"), "{s}");
         // docx target: raw OpenXML highlight run instead.
         let j = to_pandoc_json_for(&doc, "", "docx");
         let s = j.to_string();

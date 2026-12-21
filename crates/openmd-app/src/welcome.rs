@@ -17,6 +17,7 @@ pub fn welcome_document(lang: Lang) -> &'static str {
         Lang::En => WELCOME_EN,
         Lang::ZhCn => WELCOME_ZH_CN,
         Lang::ZhTw => WELCOME_ZH_TW,
+        _ => WELCOME_EN,
     }
 }
 

@@ -205,6 +205,13 @@ fn line_prefixes(src: &str, kind: &BlockKind) -> Vec<Prefix> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut first_line = true;
+    // A deeply nested item (`    - deep`, indent 4+) is still
+    // an item when it directly follows item/continuation
+    // lines; after a blank line the same indent is an
+    // indented code block inside the item, not a marker
+    // (F-36: depth>=2 items showed a literal `-` plus the
+    // painted bullet because indent was capped at 3).
+    let mut prev_nonblank = false;
     for line in src.split_inclusive('\n') {
         let prefixes_at_line_start = out.len();
         let content = line.trim_end_matches(['\n', '\r']);
@@ -261,11 +268,12 @@ fn line_prefixes(src: &str, kind: &BlockKind) -> Vec<Prefix> {
         let rest = &src[i..end];
         let trimmed = rest.trim_start_matches(' ');
         let indent = rest.len() - trimmed.len();
-        if indent <= 3 {
+        if indent <= 3 || prev_nonblank {
             // ATX heading marker (any line: a heading inside a
             // quote/list renders as a heading too).
             let hashes = trimmed.chars().take_while(|c| *c == '#').count();
-            if (1..=6).contains(&hashes)
+            if indent <= 3
+                && (1..=6).contains(&hashes)
                 && (trimmed.len() == hashes
                     || trimmed.as_bytes()[hashes] == b' '
                     || trimmed.as_bytes()[hashes] == b'\t')
@@ -356,6 +364,7 @@ fn line_prefixes(src: &str, kind: &BlockKind) -> Vec<Prefix> {
         }
         pos += line.len();
         first_line = false;
+        prev_nonblank = !content.trim().is_empty();
     }
     out.sort_by_key(|p| p.range.start);
     out
@@ -1201,6 +1210,9 @@ pub struct EditTheme {
     pub code_bg: Color32,
     pub code_text: Color32,
     pub highlight: Color32,
+    /// Expanded-marker colour: much paler than `muted`
+    /// (Typora shows `**` in light grey, ~#c8c8c8 on white).
+    pub marker: Color32,
 }
 
 /// Build the `LayoutJob` for the focused block: text is `src`
@@ -1214,9 +1226,234 @@ pub fn layout_job(
     ext: &Extensions,
     theme: &EditTheme,
 ) -> egui::text::LayoutJob {
+    layout_job_ex(src, kind, ext, theme, 0..0, true)
+}
+
+/// Layout job honouring the "show Markdown source of the
+/// current block" setting (`instant_render`, F-36). Typora
+/// measured in R5: on, a block element (heading / list /
+/// quote) shows its Markdown source at body size
+/// (`# Heading Word` in small type, not heading size) and
+/// every inline marker of the focused block shows; off
+/// (Typora default), the block prefix stays hidden and only
+/// the markers of the construct under the cursor/selection
+/// show, the rest collapse to near-zero width. The job text
+/// stays the source verbatim either way, so cursor offsets
+/// are unchanged; hidden markers keep the line height.
+/// Rendered list item pitch component: the item row plus the
+/// vertical item spacing, before the per-depth gap after the
+/// item (`list_gap_after`). Measured Github 16px: rendered
+/// pitch 34 = 33 + gap 1, editor pitch was 25.6 (16 * 1.6),
+/// so clicking a list shrank it by ~8px per item (F-36 R7).
+fn list_pitch_base(theme: &EditTheme) -> f32 {
+    theme.size * theme.line_height_mult.max(1.625) + 7.0 * theme.size / 16.0
+}
+
+/// Gap after a rendered list item by depth — mirrors
+/// `render_list` in render.rs, keep the two in sync.
+fn list_gap_after(depth: usize) -> f32 {
+    match depth {
+        0 => 1.0,
+        1 => 7.0,
+        _ => 0.0,
+    }
+}
+
+/// F-36: per-byte line-height overrides that make the active
+/// (editing) list keep the rendered item pitch, plus the
+/// item-line ranges (their glyphs top-align in the taller
+/// row instead of centring, so ink tops match the rendered
+/// rows exactly). The extra height rides on the item line's
+/// last character: that glyph sits in the item's last visual
+/// row, so wrapped items keep the rendered 26px wrap pitch
+/// and only the pitch to the next item grows. Blank lines
+/// inside a list collapse to 1px — a loose list renders at
+/// the tight pitch, so the blank source line must not add a
+/// full row (the newline before it carries the override:
+/// epaint takes an empty paragraph's height from the section
+/// holding the newline).
+fn list_row_overrides(
+    src: &str,
+    kind: &BlockKind,
+    theme: &EditTheme,
+) -> (Vec<(Range<usize>, f32)>, Vec<Range<usize>>) {
+    if !matches!(kind, BlockKind::List { .. } | BlockKind::BlockQuote) {
+        return (Vec::new(), Vec::new());
+    }
+    // (start, content end excl. newline, item depth, blank)
+    let mut lines: Vec<(usize, usize, Option<usize>, bool)> = Vec::new();
+    let mut pos = 0usize;
+    let mut prev_nonblank = false;
+    for line in src.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let blank = content.trim().is_empty();
+        // Strip quote markers, then measure the list indent.
+        let mut rest = content;
+        loop {
+            let trimmed = rest.trim_start_matches(' ');
+            if rest.len() - trimmed.len() <= 3 && trimmed.starts_with('>') {
+                rest = trimmed[1..].strip_prefix(' ').unwrap_or(&trimmed[1..]);
+            } else {
+                break;
+            }
+        }
+        let trimmed = rest.trim_start_matches(' ');
+        let indent = rest.len() - trimmed.len();
+        let depth = if (indent <= 3 || prev_nonblank)
+            && list_marker_len(trimmed).is_some()
+        {
+            Some(indent / 2)
+        } else {
+            None
+        };
+        lines.push((pos, pos + content.len(), depth, blank));
+        pos += line.len();
+        prev_nonblank = !blank;
+    }
+    if !lines.iter().any(|l| l.2.is_some()) {
+        return (Vec::new(), Vec::new());
+    }
+    let base = list_pitch_base(theme);
+    let mut overrides = Vec::new();
+    let mut item_lines = Vec::new();
+    for (i, &(start, end, depth, blank)) in lines.iter().enumerate() {
+        if blank {
+            if matches!(kind, BlockKind::List { .. }) {
+                if end > start {
+                    overrides.push((start..end, 1.0));
+                }
+                // The newline that opens this blank paragraph
+                // is the last byte of the previous line, and
+                // epaint re-reads the empty paragraph's height
+                // from the section holding the newline that
+                // closes it — override both.
+                if start > 0 && src.as_bytes()[start - 1] == b'\n' {
+                    overrides.push((start - 1..start, 1.0));
+                }
+                if src.as_bytes().get(end) == Some(&b'\n') {
+                    overrides.push((end..end + 1, 1.0));
+                }
+            }
+            continue;
+        }
+        let Some(depth) = depth else { continue };
+        item_lines.push(start..end);
+        // Pitch to the next item = base + the gaps of every
+        // item whose subtree ends on this line. Before a
+        // blank line / at the block end the gap is absorbed
+        // by the collapsed blank / the editor's bottom
+        // margin, so the row is just the base.
+        let mut row = base;
+        if let Some(&(_, _, Some(next_depth), _)) = lines.get(i + 1) {
+            if next_depth <= depth {
+                row += (next_depth..=depth).map(list_gap_after).sum::<f32>();
+            }
+        }
+        let content = src[start..end].trim_end();
+        if let Some(last) = content.chars().last() {
+            let last_start = start + content.len() - last.len_utf8();
+            overrides.push((last_start..last_start + last.len_utf8(), row));
+        }
+    }
+    overrides.sort_by_key(|(r, _)| r.start);
+    (overrides, item_lines)
+}
+
+pub fn layout_job_ex(
+    src: &str,
+    kind: &BlockKind,
+    ext: &Extensions,
+    theme: &EditTheme,
+    cursor: Range<usize>,
+    show_all_markers: bool,
+) -> egui::text::LayoutJob {
+    let segs = segments(src, kind, ext);
+    let visible = visible_markers(src, &segs, &cursor, show_all_markers);
+    // Instant rendering on: block elements render as source
+    // at body size (Typora), not at their rendered size.
+    let block_source = show_all_markers
+        && matches!(
+            kind,
+            BlockKind::Heading(_)
+                | BlockKind::List { .. }
+                | BlockKind::BlockQuote
+                | BlockKind::FootnoteDef { .. }
+        );
+    let (row_overrides, item_lines) = list_row_overrides(src, kind, theme);
     let mut job = egui::text::LayoutJob::default();
-    for seg in segments(src, kind, ext) {
-        job.append(&src[seg.range.clone()], 0.0, text_format(seg.style, theme));
+    for (i, seg) in segs.iter().enumerate() {
+        let mut format = text_format(seg.style, theme);
+        if block_source {
+            format.font_id.size = if (seg.style.sub || seg.style.sup) && !seg.style.marker {
+                (theme.size * 0.72).max(8.0)
+            } else {
+                theme.size
+            };
+            format.line_height = Some(theme.size * theme.line_height_mult);
+        }
+        // F-36: item-line glyphs top-align in the taller
+        // pitch row (see list_row_overrides; the default
+        // valign is BOTTOM, which would drop the ink by the
+        // pitch extra); sub/sup keep their own alignment.
+        if !seg.style.sub
+            && !seg.style.sup
+            && item_lines
+                .iter()
+                .any(|l| seg.range.start < l.end && seg.range.end > l.start)
+        {
+            format.valign = egui::Align::Min;
+        }
+        if seg.style.marker && !visible[i] {
+            format.color = Color32::TRANSPARENT;
+            format.background = Color32::TRANSPARENT;
+            format.underline = egui::Stroke::NONE;
+            format.strikethrough = egui::Stroke::NONE;
+            if is_quote_list_prefix(src, seg) {
+                // F-36: Typora's active list keeps its bullet
+                // and its active quote keeps its bar — neither
+                // shows `-` / `>`, with instant rendering on
+                // or off. The marker glyphs stay transparent
+                // and are padded to the rendered indent (the
+                // renderer paints the bullet / bar / number /
+                // checkbox over the padded slot, see
+                // `prefix_overlays`), so the item text does
+                // not jump when the block gains focus.
+                // An empty item's pitch override rides on the
+                // prefix glyphs themselves (single visual row).
+                if let Some((_, row)) = row_overrides
+                    .iter()
+                    .find(|(r, _)| r.start >= seg.range.start && r.end <= seg.range.end)
+                {
+                    format.line_height = Some(*row);
+                }
+                append_hidden_prefix(&mut job, &src[seg.range.clone()], kind, &format);
+                continue;
+            }
+            // Heading/footnote prefixes collapse fully.
+            format.font_id.size = 1.0;
+        }
+        // Append, splitting at any pitch-override bytes so
+        // only the override character carries the taller
+        // line height (sections still partition the source).
+        let mut pos = seg.range.start;
+        for (range, row) in row_overrides
+            .iter()
+            .filter(|(r, _)| r.start < seg.range.end && r.end > seg.range.start)
+        {
+            let range = range.start.max(seg.range.start)..range.end.min(seg.range.end);
+            if pos < range.start {
+                job.append(&src[pos..range.start], 0.0, format.clone());
+            }
+            if pos <= range.start {
+                let mut f = format.clone();
+                f.line_height = Some(*row);
+                job.append(&src[range.clone()], 0.0, f);
+                pos = range.end;
+            }
+        }
+        if pos < seg.range.end {
+            job.append(&src[pos..seg.range.end], 0.0, format);
+        }
     }
     if job.text.is_empty() {
         // Keep one section so the caret has the right metrics
@@ -1233,6 +1470,416 @@ pub fn layout_job(
         job.append("", 0.0, text_format(style, theme));
     }
     job
+}
+
+/// Which marker segments are visible in `layout_job_ex`.
+fn visible_markers(
+    src: &str,
+    segs: &[Seg],
+    cursor: &Range<usize>,
+    show_all: bool,
+) -> Vec<bool> {
+    let mut visible = vec![show_all; segs.len()];
+    // F-36: quote / list prefixes never show as `>` / `-`
+    // in the active block (Typora keeps the bar / bullet),
+    // even with instant rendering on — unlike the heading
+    // `#`, which does show. They reveal only while the
+    // cursor/selection is strictly inside the prefix, so
+    // Home (cursor at the first text byte, right after the
+    // marker) keeps the rendered form while the marker
+    // bytes remain editable in place.
+    for (i, seg) in segs.iter().enumerate() {
+        if is_quote_list_prefix(src, seg) {
+            visible[i] =
+                cursor.start < seg.range.end && cursor.end > seg.range.start;
+        }
+    }
+    if show_all {
+        return visible;
+    }
+    // Other block-prefix markers (heading `#`, footnote
+    // definition: a marker whose line prefix is only
+    // spaces / quote bars) stay hidden with instant
+    // rendering off, as in Typora's default; they show
+    // only while the cursor/selection touches the prefix
+    // itself, so it remains editable in place.
+    let mut is_prefix = vec![false; segs.len()];
+    for (i, seg) in segs.iter().enumerate() {
+        if !seg.style.marker {
+            continue;
+        }
+        let line_start = src[..seg.range.start]
+            .rfind('\n')
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        if src[line_start..seg.range.start]
+            .chars()
+            .all(|c| c == ' ' || c == '>')
+        {
+            is_prefix[i] = true;
+            if !is_quote_list_prefix(src, seg)
+                && seg.range.start <= cursor.end
+                && seg.range.end >= cursor.start
+            {
+                visible[i] = true;
+            }
+        }
+    }
+    // The construct under the cursor/selection: expand from
+    // marker/styled segments touching the cursor through
+    // adjacent marker/styled segments; plain text stops it.
+    let styled = |seg: &Seg| {
+        let st = seg.style;
+        st.marker
+            || st.bold
+            || st.italic
+            || st.code
+            || st.strike
+            || st.underline
+            || st.highlight
+            || st.link
+            || st.math
+            || st.sub
+            || st.sup
+    };
+    let mut stack: Vec<usize> = segs
+        .iter()
+        .enumerate()
+        .filter(|(i, seg)| {
+            styled(seg)
+                && !is_prefix[*i]
+                && seg.range.start <= cursor.end
+                && seg.range.end >= cursor.start
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut seen = vec![false; segs.len()];
+    while let Some(i) = stack.pop() {
+        if seen[i] {
+            continue;
+        }
+        seen[i] = true;
+        if segs[i].style.marker {
+            visible[i] = true;
+        }
+        for j in [i.checked_sub(1), Some(i + 1)] {
+            if let Some(j) = j {
+                // Never expand into a block prefix: heading
+                // content is bold-styled, so without this the
+                // chain would reach the `#` from any cursor
+                // position in the heading (F-36).
+                if j < segs.len() && !seen[j] && !is_prefix[j] && styled(&segs[j]) {
+                    stack.push(j);
+                }
+            }
+        }
+    }
+    visible
+}
+
+/// True for a marker segment that is a quote (`>`) and/or
+/// list (`-` / `1.` / `- [ ]`) line prefix, possibly with
+/// leading indent and possibly merged (`> - `). Heading,
+/// footnote and inline markers are not.
+fn is_quote_list_prefix(src: &str, seg: &Seg) -> bool {
+    if !seg.style.marker {
+        return false;
+    }
+    let line_start = src[..seg.range.start]
+        .rfind('\n')
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    if !src[line_start..seg.range.start]
+        .chars()
+        .all(|c| c == ' ' || c == '>')
+    {
+        return false;
+    }
+    let text = src[seg.range.clone()].trim_start_matches(' ');
+    text.starts_with('>') || list_marker_len(text).is_some()
+}
+
+/// One token of a hidden quote/list prefix: indent spaces,
+/// a quote marker, or a list marker (incl. task checkbox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixToken {
+    Indent(usize),
+    Quote(usize),
+    List(usize),
+}
+
+/// Split a quote/list prefix (`  > - [ ] `) into tokens
+/// with their byte lengths. Any unrecognised tail is
+/// returned as a final `Indent` token (kept, unpadded by
+/// the caller only if it is not spaces — see below).
+fn prefix_tokens(text: &str) -> Vec<PrefixToken> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    let spaces = rest.len() - rest.trim_start_matches(' ').len();
+    if spaces > 0 {
+        out.push(PrefixToken::Indent(spaces));
+        rest = &rest[spaces..];
+    }
+    loop {
+        if let Some(after) = rest.strip_prefix('>') {
+            let len = 1 + usize::from(after.starts_with(' '));
+            out.push(PrefixToken::Quote(len));
+            rest = &rest[len..];
+            // Spaces between a quote bar and the next
+            // marker are part of the nesting indent.
+            let spaces = rest.len() - rest.trim_start_matches(' ').len();
+            if spaces > 0 && !rest[spaces..].is_empty() {
+                out.push(PrefixToken::Indent(spaces));
+                rest = &rest[spaces..];
+            }
+        } else if let Some(marker_len) = list_marker_len(rest) {
+            let mut len = marker_len;
+            let after = &rest[len..];
+            if after.starts_with("[ ] ")
+                || after.starts_with("[x] ")
+                || after.starts_with("[X] ")
+            {
+                len += 4;
+            } else if after == "[ ]" || after == "[x]" || after == "[X]" {
+                len += 3;
+            }
+            out.push(PrefixToken::List(len));
+            rest = &rest[len..];
+        } else {
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        out.push(PrefixToken::Indent(rest.len()));
+    }
+    out
+}
+
+/// Rough advance width of a prefix character as a fraction
+/// of the font size, for padding hidden markers to the
+/// rendered indent without font metrics in this module.
+/// A couple of px of error is invisible next to the
+/// painted bullet; the alternative (measuring in the
+/// renderer) would split the layout across modules.
+fn prefix_char_em(c: char) -> f32 {
+    match c {
+        ' ' => 0.25,
+        '-' => 0.5,
+        '+' => 0.55,
+        '*' => 0.45,
+        '>' => 0.55,
+        '[' | ']' | ')' => 0.33,
+        '.' => 0.28,
+        'x' => 0.5,
+        'X' => 0.6,
+        c if c.is_ascii_digit() => 0.55,
+        _ => 0.5,
+    }
+}
+
+/// Append a hidden quote/list prefix to the job: glyphs
+/// transparent, each token padded (via letter spacing) to
+/// the width the rendered form reserves for it — list
+/// marker slot 30px (bullet centre at +11, text at +30,
+/// as `render_list` allocates), nesting indent 15px per
+/// source space (2 spaces = one 30px depth step), a
+/// nested quote bar 20px. The outermost quote marker of a
+/// quote block collapses instead: the editor frame margin
+/// already provides the quote indent and bar.
+fn append_hidden_prefix(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    kind: &BlockKind,
+    base: &egui::text::TextFormat,
+) {
+    let tokens = prefix_tokens(text);
+    let mut pos = 0usize;
+    let mut quote_seen = 0usize;
+    for (ti, token) in tokens.iter().enumerate() {
+        let (len, target) = match *token {
+            PrefixToken::Indent(len) => {
+                let chunk = &text[pos..pos + len];
+                let next_is_list = matches!(
+                    tokens.get(ti + 1),
+                    Some(PrefixToken::List(_))
+                );
+                let target = if chunk.chars().all(|c| c == ' ')
+                    && (next_is_list || !matches!(kind, BlockKind::BlockQuote))
+                {
+                    Some(15.0 * len as f32)
+                } else if chunk.chars().all(|c| c == ' ') {
+                    None // collapse: quote frame margin covers it
+                } else {
+                    Some(0.0) // unrecognised tail: natural width
+                };
+                (len, target)
+            }
+            PrefixToken::Quote(len) => {
+                quote_seen += 1;
+                let target =
+                    if matches!(kind, BlockKind::BlockQuote) && quote_seen == 1 {
+                        None
+                    } else {
+                        Some(20.0)
+                    };
+                (len, target)
+            }
+            PrefixToken::List(len) => (len, Some(30.0)),
+        };
+        let chunk = &text[pos..pos + len];
+        let mut format = base.clone();
+        match target {
+            None => {
+                format.font_id.size = 1.0;
+                format.extra_letter_spacing = 0.0;
+            }
+            Some(target) if target > 0.0 => {
+                let est: f32 = chunk
+                    .chars()
+                    .map(|c| prefix_char_em(c) * format.font_id.size)
+                    .sum();
+                // egui adds letter spacing between glyphs
+                // only (not after the section's last glyph),
+                // so the slot is est + (n-1)*spacing.
+                let gaps = chunk.chars().count().saturating_sub(1).max(1) as f32;
+                format.extra_letter_spacing = (target - est) / gaps;
+            }
+            Some(_) => {
+                format.extra_letter_spacing = 0.0;
+            }
+        }
+        job.append(chunk, 0.0, format);
+        pos += len;
+    }
+}
+
+/// A rendered-form glyph the renderer paints over a hidden
+/// quote/list prefix in the active block (F-36).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixOverlayKind {
+    /// Quote bar; `first` = outermost bar of the line
+    /// (a quote block's frame already paints that one).
+    QuoteBar { first: bool },
+    Bullet { depth: usize },
+    Ordered { depth: usize, number: u64 },
+    Task { depth: usize, checked: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixOverlay {
+    /// Byte offset of the marker in the edit buffer.
+    pub byte: usize,
+    pub kind: PrefixOverlayKind,
+}
+
+/// Overlays for every quote/list prefix line in `src`.
+/// Lines whose marker the cursor/selection is strictly
+/// inside are skipped: the marker glyphs are revealed
+/// there instead (see `visible_markers`). Ordered numbers
+/// are sequential per depth like the rendered list, not
+/// the literal source digits (`1.` / `1.` renders 1, 2).
+pub fn prefix_overlays(
+    src: &str,
+    kind: &BlockKind,
+    cursor: &Range<usize>,
+) -> Vec<PrefixOverlay> {
+    let mut out = Vec::new();
+    let mut counters: std::collections::HashMap<usize, u64> =
+        std::collections::HashMap::new();
+    let mut pos = 0usize;
+    for line in src.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let mut i = 0usize;
+        let indent = content.len() - content.trim_start_matches(' ').len();
+        i += indent;
+        // Quote bars.
+        let mut quote_seen = 0usize;
+        loop {
+            let rest = &content[i..];
+            let spaces = rest.len() - rest.trim_start_matches(' ').len();
+            if rest[spaces..].starts_with('>') && spaces <= 3 {
+                let byte = pos + i + spaces;
+                let token_len =
+                    1 + usize::from(content[i + spaces + 1..].starts_with(' '));
+                quote_seen += 1;
+                if !(cursor.start < byte + token_len && cursor.end > byte) {
+                    out.push(PrefixOverlay {
+                        byte,
+                        kind: PrefixOverlayKind::QuoteBar {
+                            first: quote_seen == 1,
+                        },
+                    });
+                }
+                i += spaces + token_len;
+            } else {
+                break;
+            }
+        }
+        // List marker (only where the parser would see one:
+        // a list block, or inside a quote).
+        let rest = &content[i..];
+        let spaces = rest.len() - rest.trim_start_matches(' ').len();
+        let trimmed = &rest[spaces..];
+        let marker_len = if (matches!(kind, BlockKind::List { .. }) || quote_seen > 0)
+            && spaces <= 3
+        {
+            list_marker_len(trimmed)
+        } else {
+            None
+        };
+        if let Some(marker_len) = marker_len {
+            let byte = pos + i + spaces;
+            let depth = (indent + spaces) / 2;
+            let after = &trimmed[marker_len..];
+            let task = if after.starts_with("[ ] ") || after == "[ ]" {
+                Some(false)
+            } else if after.starts_with("[x] ")
+                || after.starts_with("[X] ")
+                || after == "[x]"
+                || after == "[X]"
+            {
+                Some(true)
+            } else {
+                None
+            };
+            let token_len = marker_len
+                + match task {
+                    Some(_) if after.len() > 3 => 4,
+                    Some(_) => 3,
+                    None => 0,
+                };
+            counters.retain(|d, _| *d <= depth);
+            let overlay_kind = if let Some(checked) = task {
+                counters.remove(&depth);
+                PrefixOverlayKind::Task { depth, checked }
+            } else if trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+            {
+                let source_number: u64 = trimmed
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(1);
+                let number = *counters.get(&depth).unwrap_or(&source_number);
+                counters.insert(depth, number + 1);
+                PrefixOverlayKind::Ordered { depth, number }
+            } else {
+                counters.remove(&depth);
+                PrefixOverlayKind::Bullet { depth }
+            };
+            if !(cursor.start < byte + token_len && cursor.end > byte) {
+                out.push(PrefixOverlay {
+                    byte,
+                    kind: overlay_kind,
+                });
+            }
+        }
+        pos += line.len();
+    }
+    out
 }
 
 fn text_format(style: Style, theme: &EditTheme) -> egui::text::TextFormat {
@@ -1260,7 +1907,7 @@ fn text_format(style: Style, theme: &EditTheme) -> egui::text::TextFormat {
         theme.body_family.clone()
     };
     let color = if style.marker {
-        theme.muted
+        theme.marker
     } else if style.link {
         theme.link
     } else if style.code {
@@ -1277,8 +1924,15 @@ fn text_format(style: Style, theme: &EditTheme) -> egui::text::TextFormat {
         color,
         italics: style.italic && !style.marker,
         // Same line height as rendered spans: focus/blur must
-        // not change the block's height.
-        line_height: Some(base_size * theme.line_height_mult),
+        // not change the block's height. Headings render at 1.3.
+        line_height: Some(
+            base_size
+                * if style.heading.is_some() {
+                    1.3
+                } else {
+                    theme.line_height_mult
+                },
+        ),
         ..Default::default()
     };
     if style.code {
@@ -1315,6 +1969,13 @@ mod tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         }
     }
 
@@ -1573,14 +2234,15 @@ mod tests {
     }
 
     #[test]
-    fn layout_job_text_is_source_verbatim() {
-        // Cursor mapping is the identity iff the job text equals
-        // the edit buffer byte for byte.
+    fn instant_render_off_hides_markers_away_from_cursor() {
+        // F-36: off = construct under cursor only (block
+        // prefix hidden); on = every marker, block elements
+        // as body-size source.
         let theme = EditTheme {
             body_family: FontFamily::Proportional,
             bold_family: FontFamily::Proportional,
             size: 16.0,
-            heading_sizes: [29.0, 25.0, 21.0, 18.0, 16.0, 15.0],
+            heading_sizes: [36.0, 28.0, 24.0, 20.0, 16.0, 14.0],
             line_height_mult: 1.6,
             text: Color32::BLACK,
             muted: Color32::GRAY,
@@ -1589,6 +2251,363 @@ mod tests {
             code_bg: Color32::LIGHT_GRAY,
             code_text: Color32::BLACK,
             highlight: Color32::YELLOW,
+            marker: Color32::LIGHT_GRAY,
+        };
+        let src = "A **bold** and [link](https://x.y) end";
+        let marker_sizes = |job: &egui::text::LayoutJob| -> Vec<(String, f32)> {
+            job.sections
+                .iter()
+                .filter(|s| {
+                    let t = &job.text[s.byte_range.clone()];
+                    t.chars().all(|c| "*[]()".contains(c)) && !t.is_empty()
+                })
+                .map(|s| {
+                    (
+                        job.text[s.byte_range.clone()].to_string(),
+                        s.format.font_id.size,
+                    )
+                })
+                .collect()
+        };
+        // Cursor in plain text at the start: all markers hidden.
+        let job = layout_job_ex(src, &BlockKind::Paragraph, &ext_all(), &theme, 0..0, false);
+        assert_eq!(job.text, src);
+        assert!(
+            marker_sizes(&job).iter().all(|(_, size)| *size <= 1.0),
+            "off, plain cursor: {:?}",
+            marker_sizes(&job)
+        );
+        // Cursor inside bold: its markers show, the link's hide.
+        let at = src.find("bold").unwrap() + 2;
+        let job = layout_job_ex(
+            src,
+            &BlockKind::Paragraph,
+            &ext_all(),
+            &theme,
+            at..at,
+            false,
+        );
+        let sizes = marker_sizes(&job);
+        assert!(
+            sizes.iter().filter(|(t, _)| t == "**").all(|(_, s)| *s > 1.0),
+            "bold markers visible: {sizes:?}"
+        );
+        assert!(
+            sizes
+                .iter()
+                .filter(|(t, _)| t != "**")
+                .all(|(_, s)| *s <= 1.0),
+            "link markers hidden: {sizes:?}"
+        );
+        // On: everything shows.
+        let job = layout_job_ex(src, &BlockKind::Paragraph, &ext_all(), &theme, 0..0, true);
+        assert!(marker_sizes(&job).iter().all(|(_, s)| *s > 1.0));
+        // F-36 (Typora R5/R6): instant rendering OFF,
+        // clicking a heading/list/quote hides the block
+        // prefix. ON, a heading shows its source at body
+        // size (`# Heading Word` small) — but the active
+        // list keeps its bullet and the active quote its
+        // bar in both modes: `-` / `>` never show (R6).
+        for (src, kind, prefix) in [
+            ("# Heading Word", BlockKind::Heading(1), "# "),
+            ("- list item one", BlockKind::List { ordered: false, start: 1 }, "- "),
+            ("> quote line", BlockKind::BlockQuote, "> "),
+        ] {
+            let cursor = src.len() - 2;
+            for show_all in [false, true] {
+                let job =
+                    layout_job_ex(src, &kind, &ext_all(), &theme, cursor..cursor, show_all);
+                assert_eq!(job.text, src);
+                let prefix_section = job
+                    .sections
+                    .iter()
+                    .find(|s| &job.text[s.byte_range.clone()] == prefix)
+                    .expect("prefix section");
+                if prefix == "# " && show_all {
+                    assert_eq!(prefix_section.format.color, theme.marker);
+                    assert_eq!(prefix_section.format.font_id.size, theme.size);
+                } else {
+                    assert_eq!(
+                        prefix_section.format.color,
+                        Color32::TRANSPARENT,
+                        "show_all={show_all}: {prefix:?} hidden in {src:?}"
+                    );
+                }
+                if prefix == "- " {
+                    // Padded to the rendered bullet slot so
+                    // item text keeps the rendered indent;
+                    // the renderer paints the bullet over it.
+                    assert_eq!(prefix_section.format.font_id.size, theme.size);
+                    assert!(
+                        prefix_section.format.extra_letter_spacing > 0.0,
+                        "list marker padded: {:?}",
+                        prefix_section.format.extra_letter_spacing
+                    );
+                }
+                if prefix == "> " {
+                    // Collapsed: the editor frame margin
+                    // provides the quote indent + bar.
+                    assert!(prefix_section.format.font_id.size <= 1.0);
+                }
+                if show_all {
+                    // Block source at body size (the hidden
+                    // quote prefix excepted: it collapses).
+                    for section in &job.sections {
+                        if &job.text[section.byte_range.clone()] == "> " {
+                            continue;
+                        }
+                        assert_eq!(
+                            section.format.font_id.size, theme.size,
+                            "on: block source at body size in {src:?}: {:?}",
+                            &job.text[section.byte_range.clone()]
+                        );
+                    }
+                }
+            }
+        }
+        // Home (cursor at the first text byte, right after
+        // the marker) keeps the bullet form; cursor strictly
+        // inside the marker reveals it for editing.
+        let list = BlockKind::List { ordered: false, start: 1 };
+        for (cursor, revealed) in [(2usize, false), (0, false), (1, true)] {
+            let job = layout_job_ex(
+                "- list item one",
+                &list,
+                &ext_all(),
+                &theme,
+                cursor..cursor,
+                true,
+            );
+            let dash = job
+                .sections
+                .iter()
+                .find(|s| &job.text[s.byte_range.clone()] == "- ")
+                .expect("dash section");
+            assert_eq!(
+                dash.format.color != Color32::TRANSPARENT,
+                revealed,
+                "cursor {cursor}: revealed={revealed}"
+            );
+        }
+        // Off, cursor touching the prefix itself reveals it
+        // (in-place editing of the marker).
+        let job = layout_job_ex(
+            "# Title",
+            &BlockKind::Heading(1),
+            &ext_all(),
+            &theme,
+            1..1,
+            false,
+        );
+        let hash = job
+            .sections
+            .iter()
+            .find(|s| job.text[s.byte_range.clone()].starts_with('#'))
+            .expect("hash section");
+        assert!(hash.format.font_id.size > 1.0, "cursor on # reveals it");
+        // On, a paragraph keeps body size and shows the link
+        // URL source (already verified in R5).
+        let job = layout_job_ex(src, &BlockKind::Paragraph, &ext_all(), &theme, 0..0, true);
+        assert!(job.sections.iter().all(|s| s.format.font_id.size == theme.size));
+    }
+
+    #[test]
+    fn prefix_overlays_match_rendered_markers() {
+        // F-36: the active block paints the rendered form
+        // over the hidden prefix — bullet by depth, ordered
+        // numbers sequential (not literal source digits),
+        // task checkbox state, quote bars.
+        let list = BlockKind::List { ordered: false, start: 1 };
+        let src = "- one\n  - nested\n- [x] done\n- [ ] todo";
+        let got = prefix_overlays(src, &list, &(src.len()..src.len()));
+        assert_eq!(
+            got,
+            [
+                PrefixOverlay { byte: 0, kind: PrefixOverlayKind::Bullet { depth: 0 } },
+                PrefixOverlay { byte: 8, kind: PrefixOverlayKind::Bullet { depth: 1 } },
+                PrefixOverlay {
+                    byte: 17,
+                    kind: PrefixOverlayKind::Task { depth: 0, checked: true }
+                },
+                PrefixOverlay {
+                    byte: 28,
+                    kind: PrefixOverlayKind::Task { depth: 0, checked: false }
+                },
+            ]
+        );
+        let ordered = BlockKind::List { ordered: true, start: 3 };
+        let src = "3. a\n1. b\n  1. sub\n1. c";
+        let numbers: Vec<u64> = prefix_overlays(src, &ordered, &(0..0))
+            .iter()
+            .filter_map(|o| match o.kind {
+                PrefixOverlayKind::Ordered { number, .. } => Some(number),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(numbers, [3, 4, 1, 5]);
+        // Quote: bar + list bullet inside it; the marker
+        // under a strictly-inside cursor is revealed as
+        // source instead of painted over.
+        let src = "> - quoted item";
+        let got = prefix_overlays(src, &BlockKind::BlockQuote, &(src.len()..src.len()));
+        assert_eq!(
+            got,
+            [
+                PrefixOverlay {
+                    byte: 0,
+                    kind: PrefixOverlayKind::QuoteBar { first: true }
+                },
+                PrefixOverlay { byte: 2, kind: PrefixOverlayKind::Bullet { depth: 0 } },
+            ]
+        );
+        let got = prefix_overlays(src, &BlockKind::BlockQuote, &(3..3));
+        assert_eq!(got.len(), 1, "cursor inside `- ` reveals it: {got:?}");
+        // Paragraph lines that merely start with `-` text
+        // get no overlay.
+        assert!(prefix_overlays("- not a list", &BlockKind::Paragraph, &(0..0)).is_empty());
+    }
+
+    fn test_theme() -> EditTheme {
+        EditTheme {
+            body_family: FontFamily::Proportional,
+            bold_family: FontFamily::Proportional,
+            size: 16.0,
+            heading_sizes: [36.0, 28.0, 24.0, 20.0, 16.0, 14.0],
+            line_height_mult: 1.6,
+            text: Color32::BLACK,
+            muted: Color32::GRAY,
+            heading: Color32::BLACK,
+            link: Color32::BLUE,
+            code_bg: Color32::LIGHT_GRAY,
+            code_text: Color32::BLACK,
+            highlight: Color32::YELLOW,
+            marker: Color32::LIGHT_GRAY,
+        }
+    }
+
+    #[test]
+    fn list_editor_rows_keep_rendered_pitch() {
+        // F-36 R7: Github 16px rendered pitch 34 (33 base +
+        // gap 1 at depth 0), editor was 25.6 — clicking a
+        // list shrank it. The pitch rides on each item
+        // line's last character; the last item row is the
+        // 33 base (bottom margin absorbs the gap).
+        let theme = test_theme();
+        let list = BlockKind::List { ordered: false, start: 1 };
+        let src = "- Alpha one\n- Bravo two\n- Charlie three";
+        let (overrides, item_lines) = list_row_overrides(src, &list, &theme);
+        assert_eq!(item_lines.len(), 3);
+        let rows: Vec<f32> = overrides.iter().map(|(_, r)| *r).collect();
+        assert_eq!(rows, [34.0, 34.0, 33.0]);
+        // Overrides sit on the last character of each line.
+        for (range, _) in &overrides {
+            assert_eq!(range.end - range.start, 1);
+        }
+        // Nested: parent->nested 33, nested->nested 40
+        // (gap 7 at depth 1), deep lines and the return to
+        // depth 0 fold in every ending subtree's gap.
+        let src = "- Parent\n  - Nested one\n  - Nested two\n    - Deep\n- Parent two";
+        let (overrides, _) = list_row_overrides(src, &list, &theme);
+        let rows: Vec<f32> = overrides.iter().map(|(_, r)| *r).collect();
+        assert_eq!(rows, [33.0, 40.0, 33.0, 41.0, 33.0]);
+        // Loose list: blank line collapses to 1px and the
+        // item before it drops its gap, so the pitch stays
+        // 34 like the rendered loose list.
+        let src = "- Loose one\n\n- Loose two";
+        let (overrides, _) = list_row_overrides(src, &list, &theme);
+        let rows: Vec<f32> = overrides.iter().map(|(_, r)| *r).collect();
+        // 33 + both blank-line newlines at 1 + 33.
+        assert_eq!(rows, [33.0, 1.0, 1.0, 33.0]);
+        // The job still partitions the source verbatim and
+        // item glyphs top-align in the pitch row.
+        let job = layout_job(src, &list, &ext_all(), &theme);
+        assert_eq!(job.text, src);
+        let mut pos = 0;
+        for section in &job.sections {
+            assert_eq!(section.byte_range.start, pos);
+            pos = section.byte_range.end;
+        }
+        assert_eq!(pos, src.len());
+        assert!(job
+            .sections
+            .iter()
+            .any(|s| s.format.line_height == Some(1.0)));
+        // The galley itself collapses the blank row.
+        let ctx = egui::Context::default();
+        let mut row_heights = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut job = layout_job(src, &list, &ext_all(), &theme);
+                job.wrap.max_width = 800.0;
+                let galley = ui.fonts(|f| f.layout_job(job));
+                row_heights = galley.rows.iter().map(|r| r.height()).collect();
+            });
+        });
+        assert_eq!(row_heights, [33.0, 1.0, 33.0]);
+        let job = layout_job("- Alpha one\n- Bravo", &list, &ext_all(), &theme);
+        assert!(job
+            .sections
+            .iter()
+            .filter(|s| job.text[s.byte_range.clone()].contains("Alpha"))
+            .all(|s| s.format.valign == egui::Align::Min));
+        // Paragraphs get no pitch overrides.
+        let (overrides, item_lines) =
+            list_row_overrides("- not a list", &BlockKind::Paragraph, &theme);
+        assert!(overrides.is_empty() && item_lines.is_empty());
+    }
+
+    #[test]
+    fn deep_nested_prefix_is_hidden_like_shallow() {
+        // F-36 R7: depth>=2 items (indent 4+) showed a
+        // literal `-` next to the painted bullet; the
+        // prefix must be recognised and hidden, while an
+        // indented marker after a blank line stays literal
+        // (indented code inside the item).
+        let list = BlockKind::List { ordered: false, start: 1 };
+        let src = "- one\n  - nested\n    - deep\n      - deeper";
+        let segs = segments(src, &list, &ext_all());
+        let visible = visible_markers(src, &segs, &(src.len()..src.len()), true);
+        for (seg, vis) in segs.iter().zip(&visible) {
+            if is_quote_list_prefix(src, seg) {
+                assert!(!vis, "prefix {:?} must hide", &src[seg.range.clone()]);
+            }
+        }
+        let overlays = prefix_overlays(src, &list, &(src.len()..src.len()));
+        let depths: Vec<usize> = overlays
+            .iter()
+            .filter_map(|o| match o.kind {
+                PrefixOverlayKind::Bullet { depth } => Some(depth),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(depths, [0, 1, 2, 3]);
+        let src = "- one\n\n    - code not item";
+        let segs = segments(src, &list, &ext_all());
+        assert!(
+            !segs.iter().any(|s| is_quote_list_prefix(src, s)
+                && src[s.range.clone()].contains("code")),
+            "indented code marker must stay literal: {segs:?}"
+        );
+    }
+
+    #[test]
+    fn layout_job_text_is_source_verbatim() {
+        // Cursor mapping is the identity iff the job text equals
+        // the edit buffer byte for byte.
+        let theme = EditTheme {
+            body_family: FontFamily::Proportional,
+            bold_family: FontFamily::Proportional,
+            size: 16.0,
+            heading_sizes: [36.0, 28.0, 24.0, 20.0, 16.0, 14.0],
+            line_height_mult: 1.6,
+            text: Color32::BLACK,
+            muted: Color32::GRAY,
+            heading: Color32::BLACK,
+            link: Color32::BLUE,
+            code_bg: Color32::LIGHT_GRAY,
+            code_text: Color32::BLACK,
+            highlight: Color32::YELLOW,
+            marker: Color32::LIGHT_GRAY,
         };
         for src in ["# T **b**", "a [t](https://x.y) `c`", "", "> q"] {
             let kind = if src.starts_with('#') {
@@ -1608,13 +2627,31 @@ mod tests {
             }
             assert_eq!(pos, src.len());
         }
-        // Marker and content share size/line-height (no jump):
-        // heading marker at heading size, bold marker at body.
+        // Marker and content share size/line-height.
+        // layout_job is the instant-rendering-on form: a
+        // heading shows as body-size source (F-36); with it
+        // off the heading content keeps heading size and
+        // the `##` prefix collapses.
         let job = layout_job("## Hi **b**", &BlockKind::Heading(2), &ext_all(), &theme);
         for section in &job.sections {
-            assert_eq!(section.format.font_id.size, 25.0);
-            assert_eq!(section.format.line_height, Some(25.0 * 1.6));
+            assert_eq!(section.format.font_id.size, 16.0);
+            assert_eq!(section.format.line_height, Some(16.0 * 1.6));
         }
+        let job = layout_job_ex(
+            "## Hi **b**",
+            &BlockKind::Heading(2),
+            &ext_all(),
+            &theme,
+            4..4,
+            false,
+        );
+        let hi = job
+            .sections
+            .iter()
+            .find(|s| job.text[s.byte_range.clone()].starts_with("Hi"))
+            .expect("heading content");
+        assert_eq!(hi.format.font_id.size, 28.0);
+        assert_eq!(hi.format.line_height, Some(28.0 * 1.3));
         let job = layout_job("a **b**", &BlockKind::Paragraph, &ext_all(), &theme);
         for section in &job.sections {
             assert_eq!(section.format.font_id.size, 16.0);

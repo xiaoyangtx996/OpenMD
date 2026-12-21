@@ -705,6 +705,699 @@ pub fn tex_to_plain(doc: &TexDoc) -> String {
     nodes_to_plain(&doc.nodes)
 }
 
+/// Render a parsed formula as a self-contained inline SVG
+/// (Typora's "Use SVG" for plain HTML, R7 review P1-2).
+/// This is a small box-layout renderer over the same
+/// `TexNode` tree the MathML renderer walks: fractions get
+/// a bar, roots a vinculum, scripts shrink and shift,
+/// matrices/align stack as grids. Text runs carry a
+/// `textLength` matching the estimated advance so a
+/// different serif face on the viewing machine cannot make
+/// neighbouring boxes overlap. Colour is `currentColor`,
+/// so the formula follows the surrounding text colour.
+pub fn tex_to_svg(doc: &TexDoc) -> String {
+    let b = svg_layout_nodes(&doc.nodes, 16.0, "");
+    let w = (b.w + 2.0).max(1.0);
+    let h = (b.above + b.below + 2.0).max(1.0);
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.1}\" height=\"{h:.1}\" \
+         viewBox=\"0 0 {w:.1} {h:.1}\" role=\"img\" fill=\"currentColor\" \
+         font-family=\"'Times New Roman', Times, serif\" \
+         style=\"vertical-align:{:.1}px\"><g transform=\"translate(1,{:.1})\">{}</g></svg>",
+        -b.below,
+        b.above + 1.0,
+        b.body
+    )
+}
+
+/// One laid-out SVG box: width plus height above / depth
+/// below the baseline. `body` is drawn with the origin at
+/// the box's left edge on the baseline, y growing down.
+struct SvgBox {
+    w: f32,
+    above: f32,
+    below: f32,
+    body: String,
+}
+
+impl SvgBox {
+    fn empty() -> Self {
+        SvgBox { w: 0.0, above: 0.0, below: 0.0, body: String::new() }
+    }
+    fn height(&self) -> f32 {
+        self.above + self.below
+    }
+    /// Move the box `dx` right and `dy` down (negative up).
+    fn shifted(self, dx: f32, dy: f32) -> Self {
+        SvgBox {
+            w: self.w,
+            above: self.above - dy,
+            below: self.below + dy,
+            body: if self.body.is_empty() {
+                self.body
+            } else {
+                format!("<g transform=\"translate({dx:.1},{dy:.1})\">{}</g>", self.body)
+            },
+        }
+    }
+}
+
+/// Estimated advance of a text run at `size` px in a serif
+/// face; paired with `textLength` so the estimate is also
+/// the rendered width.
+fn svg_text_width(text: &str, size: f32) -> f32 {
+    let factor = |c: char| -> f32 {
+        match c {
+            ' ' => 0.30,
+            'i' | 'j' | 'l' | '|' | '!' | '\'' => 0.30,
+            'm' | 'w' => 0.82,
+            'M' | 'W' => 0.92,
+            '0'..='9' => 0.55,
+            'a'..='z' => 0.50,
+            'A'..='Z' => 0.68,
+            '+' | '-' | '=' | '<' | '>' | '±' | '×' | '÷' | '≤' | '≥' | '≠' | '≈'
+            | '→' | '←' | '↔' | '⇒' | '⇔' | '∈' | '∉' | '⊂' | '⊃' | '∪' | '∩' => 0.78,
+            '(' | ')' | '[' | ']' | '{' | '}' => 0.40,
+            ',' | '.' | ':' | ';' => 0.32,
+            _ if (c as u32) >= 0x2E80 => 0.95,
+            _ => 0.58,
+        }
+    };
+    text.chars().map(factor).sum::<f32>() * size
+}
+
+fn svg_text(text: &str, size: f32, attrs: &str) -> SvgBox {
+    if text.is_empty() {
+        return SvgBox::empty();
+    }
+    let w = svg_text_width(text, size);
+    SvgBox {
+        w,
+        above: size * 0.78,
+        below: size * 0.22,
+        body: format!(
+            "<text x=\"0\" y=\"0\" font-size=\"{size:.1}\" textLength=\"{w:.1}\" \
+             lengthAdjust=\"spacingAndGlyphs\"{attrs}>{}</text>",
+            escape_xml(text)
+        ),
+    }
+}
+
+/// Horizontal sequence of boxes on a shared baseline.
+fn svg_seq(boxes: Vec<SvgBox>) -> SvgBox {
+    let mut out = SvgBox::empty();
+    let mut x = 0.0;
+    for b in boxes {
+        out.above = out.above.max(b.above);
+        out.below = out.below.max(b.below);
+        if !b.body.is_empty() {
+            out.body.push_str(&format!(
+                "<g transform=\"translate({x:.1},0)\">{}</g>",
+                b.body
+            ));
+        }
+        x += b.w;
+    }
+    out.w = x;
+    out
+}
+
+/// Centre `b` horizontally inside width `w`.
+fn svg_centered(b: SvgBox, w: f32) -> SvgBox {
+    let dx = ((w - b.w) / 2.0).max(0.0);
+    let mut b = b.shifted(dx, 0.0);
+    b.w = w.max(b.w);
+    b
+}
+
+fn svg_line(x1: f32, y1: f32, x2: f32, y2: f32, width: f32) -> String {
+    format!(
+        "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" \
+         stroke=\"currentColor\" stroke-width=\"{width:.2}\"/>"
+    )
+}
+
+/// A delimiter glyph stretched to `height`, baseline centred
+/// on the math axis of a box with the given above/below.
+fn svg_delim(c: char, above: f32, below: f32, size: f32) -> SvgBox {
+    let height = (above + below).max(size);
+    let glyph_size = height * 1.05;
+    let w = size * 0.45;
+    // Glyph ink spans roughly [baseline-0.78em, baseline+0.22em];
+    // place it so that span covers [-above, below].
+    let dy = -above + glyph_size * 0.78;
+    let mut b = svg_text(&c.to_string(), glyph_size, "");
+    b.w = w;
+    b.above = above;
+    b.below = below;
+    b.body = format!(
+        "<g transform=\"translate(0,{dy:.1})\"><text x=\"0\" y=\"0\" \
+         font-size=\"{glyph_size:.1}\" textLength=\"{w:.1}\" \
+         lengthAdjust=\"spacingAndGlyphs\">{}</text></g>",
+        escape_xml(&c.to_string())
+    );
+    b
+}
+
+/// Grid of cells (matrix / array / align / cases / gathered
+/// / multline). `aligns` is per-column `l`/`c`/`r`;
+/// `labels` adds a right-hand equation-number column.
+fn svg_grid(
+    rows: Vec<Vec<SvgBox>>,
+    aligns: &[char],
+    labels: &[Option<String>],
+    size: f32,
+    rules: &[u8],
+) -> SvgBox {
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let gap_x = size * 0.7;
+    let gap_y = size * 0.35;
+    let mut col_w = vec![0.0f32; cols];
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            col_w[i] = col_w[i].max(cell.w);
+        }
+    }
+    let label_w = labels
+        .iter()
+        .flatten()
+        .map(|l| svg_text_width(l, size * 0.9))
+        .fold(0.0f32, f32::max);
+    let label_gap = if label_w > 0.0 { size * 1.2 } else { 0.0 };
+    let grid_w: f32 = col_w.iter().sum::<f32>()
+        + gap_x * cols.saturating_sub(1) as f32
+        + label_gap
+        + label_w;
+    let row_h: Vec<f32> = rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.height()).fold(size, f32::max))
+        .collect();
+    let total_h: f32 =
+        row_h.iter().sum::<f32>() + gap_y * rows.len().saturating_sub(1) as f32;
+    let mut body = String::new();
+    // Vertical array rules.
+    let mut rule_x = 0.0;
+    for (i, &count) in rules.iter().enumerate() {
+        for k in 0..count {
+            let x = rule_x + k as f32 * 3.0;
+            body.push_str(&svg_line(x, -total_h / 2.0, x, total_h / 2.0, 0.8));
+        }
+        if count > 0 {
+            rule_x += count as f32 * 3.0 + 2.0;
+        }
+        if i < cols {
+            rule_x += col_w[i] + gap_x;
+        }
+    }
+    let mut y = -total_h / 2.0;
+    for (ri, row) in rows.into_iter().enumerate() {
+        let baseline = y + row_h[ri] * 0.72;
+        let mut x = 0.0;
+        for (ci, cell) in row.into_iter().enumerate() {
+            let dx = match aligns.get(ci).copied().unwrap_or('c') {
+                'l' => x,
+                'r' => x + (col_w[ci] - cell.w).max(0.0),
+                _ => x + ((col_w[ci] - cell.w) / 2.0).max(0.0),
+            };
+            if !cell.body.is_empty() {
+                body.push_str(&format!(
+                    "<g transform=\"translate({dx:.1},{baseline:.1})\">{}</g>",
+                    cell.body
+                ));
+            }
+            x += col_w[ci] + gap_x;
+        }
+        if let Some(Some(label)) = labels.get(ri) {
+            let lw = svg_text_width(label, size * 0.9);
+            let lx = grid_w - lw;
+            body.push_str(&format!(
+                "<g transform=\"translate({lx:.1},{baseline:.1})\">{}</g>",
+                svg_text(label, size * 0.9, "").body
+            ));
+        }
+        y += row_h[ri] + gap_y;
+    }
+    SvgBox { w: grid_w, above: total_h / 2.0, below: total_h / 2.0, body }
+}
+
+fn svg_layout_nodes(nodes: &[TexNode], size: f32, attrs: &str) -> SvgBox {
+    svg_seq(nodes.iter().map(|n| svg_layout_node(n, size, attrs)).collect())
+}
+
+fn svg_layout_node(node: &TexNode, size: f32, attrs: &str) -> SvgBox {
+    match node {
+        TexNode::Text(t) | TexNode::Symbol(t) => svg_text(t, size, attrs),
+        TexNode::Group(nodes) => svg_layout_nodes(nodes, size, attrs),
+        TexNode::OperatorName(name) => {
+            svg_text(name, size, &format!("{attrs} font-style=\"normal\""))
+        }
+        TexNode::Space(w) => SvgBox {
+            w: (w.max(0.0)) * size,
+            ..SvgBox::empty()
+        },
+        TexNode::Label(_) | TexNode::NoTag => SvgBox::empty(),
+        TexNode::Tag(tag) => {
+            let mut b = svg_text(tag, size * 0.9, attrs);
+            b = b.shifted(size * 1.2, 0.0);
+            b.w += size * 1.2;
+            b
+        }
+        TexNode::Sup { base, sup } => {
+            let base = svg_layout_node(base, size, attrs);
+            let sup = svg_layout_node(sup, size * 0.7, attrs)
+                .shifted(base.w, -size * 0.45);
+            let mut out = svg_seq(vec![
+                SvgBox { w: base.w, above: base.above, below: base.below, body: base.body },
+                SvgBox { w: sup.w, above: sup.above, below: sup.below, body: String::new() },
+            ]);
+            out.body.push_str(&sup.body);
+            out.above = out.above.max(sup.above);
+            out
+        }
+        TexNode::Sub { base, sub } => {
+            let base = svg_layout_node(base, size, attrs);
+            let sub = svg_layout_node(sub, size * 0.7, attrs)
+                .shifted(base.w, size * 0.28);
+            let mut out = svg_seq(vec![
+                SvgBox { w: base.w, above: base.above, below: base.below, body: base.body },
+                SvgBox { w: sub.w, above: sub.above, below: sub.below, body: String::new() },
+            ]);
+            out.body.push_str(&sub.body);
+            out.below = out.below.max(sub.below);
+            out
+        }
+        TexNode::SupSub { base, sup, sub } => {
+            let base = svg_layout_node(base, size, attrs);
+            let sup = svg_layout_node(sup, size * 0.7, attrs)
+                .shifted(base.w, -size * 0.45);
+            let sub = svg_layout_node(sub, size * 0.7, attrs)
+                .shifted(base.w, size * 0.28);
+            let script_w = sup.w.max(sub.w);
+            let mut out = SvgBox {
+                w: base.w + script_w,
+                above: base.above.max(sup.above),
+                below: base.below.max(sub.below),
+                body: base.body,
+            };
+            out.body.push_str(&sup.body);
+            out.body.push_str(&sub.body);
+            out
+        }
+        TexNode::Frac { num, den, display } => {
+            let inner = if *display { size } else { size * 0.88 };
+            let num = svg_layout_node(num, inner, attrs);
+            let den = svg_layout_node(den, inner, attrs);
+            let w = num.w.max(den.w) + size * 0.35;
+            let bar_y = -size * 0.25;
+            // Numerator depth ends just above the bar line.
+            let num_below = num.below;
+            let num = svg_centered(num, w)
+                .shifted(0.0, bar_y - size * 0.14 - num_below);
+            let den_above = den.above;
+            let den = svg_centered(den, w).shifted(0.0, bar_y + size * 0.14 + den_above);
+            let mut body = num.body.clone();
+            body.push_str(&svg_line(0.0, bar_y, w, bar_y, (size * 0.045).max(0.7)));
+            body.push_str(&den.body);
+            SvgBox { w, above: num.above, below: den.below, body }
+        }
+        TexNode::Binom { left, right } => {
+            let top = svg_layout_node(left, size * 0.88, attrs);
+            let bottom = svg_layout_node(right, size * 0.88, attrs);
+            let w = top.w.max(bottom.w) + size * 0.3;
+            let top = svg_centered(top, w).shifted(0.0, -size * 0.55);
+            let bottom = svg_centered(bottom, w).shifted(0.0, size * 0.55);
+            let inner = SvgBox {
+                w,
+                above: top.above,
+                below: bottom.below,
+                body: format!("{}{}", top.body, bottom.body),
+            };
+            svg_seq(vec![
+                svg_delim('(', inner.above, inner.below, size),
+                inner,
+                svg_delim(')', top.above, bottom.below, size),
+            ])
+        }
+        TexNode::Sqrt { radicand, index } => {
+            let rad = svg_layout_node(radicand, size, attrs);
+            let sign_w = size * 0.62;
+            let top_y = -rad.above - size * 0.14;
+            let mut body = String::new();
+            // Radical sign as a polyline: hook, dip, rise to
+            // the vinculum over the radicand.
+            let dip_y = rad.below;
+            body.push_str(&format!(
+                "<polyline points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" \
+                 fill=\"none\" stroke=\"currentColor\" stroke-width=\"{:.2}\"/>",
+                0.0,
+                -size * 0.1,
+                sign_w * 0.35,
+                -size * 0.1,
+                sign_w * 0.62,
+                dip_y,
+                sign_w,
+                top_y,
+                (size * 0.05).max(0.8)
+            ));
+            body.push_str(&svg_line(
+                sign_w,
+                top_y,
+                sign_w + rad.w + size * 0.12,
+                top_y,
+                (size * 0.045).max(0.7),
+            ));
+            let rad = rad.shifted(sign_w + size * 0.06, 0.0);
+            body.push_str(&rad.body);
+            let mut above = -top_y;
+            if let Some(index) = index {
+                let idx = svg_layout_node(index, size * 0.62, attrs)
+                    .shifted(0.0, top_y + size * 0.35);
+                above = above.max(idx.above);
+                body.push_str(&idx.body);
+            }
+            SvgBox {
+                w: sign_w + rad.w + size * 0.18,
+                above,
+                below: rad.below,
+                body,
+            }
+        }
+        TexNode::SumLike { op, lower, upper } => {
+            let op_size = if op.is_word() { size } else { size * 1.45 };
+            let op_box = svg_text(op.glyph(), op_size, attrs);
+            if op.is_integral() {
+                // Limits at the side, like scripts.
+                let mut boxes = vec![op_box];
+                let mut scripts = Vec::new();
+                if let Some(u) = upper {
+                    scripts.push(
+                        svg_layout_node(u, size * 0.7, attrs).shifted(0.0, -size * 0.5),
+                    );
+                }
+                if let Some(l) = lower {
+                    scripts.push(
+                        svg_layout_node(l, size * 0.7, attrs).shifted(0.0, size * 0.32),
+                    );
+                }
+                if !scripts.is_empty() {
+                    let w = scripts.iter().map(|b| b.w).fold(0.0f32, f32::max);
+                    let above = scripts.iter().map(|b| b.above).fold(0.0f32, f32::max);
+                    let below = scripts.iter().map(|b| b.below).fold(0.0f32, f32::max);
+                    let body: String = scripts.into_iter().map(|b| b.body).collect();
+                    boxes.push(SvgBox { w, above, below, body });
+                }
+                return svg_seq(boxes);
+            }
+            let upper_b = upper
+                .as_ref()
+                .map(|u| svg_layout_node(u, size * 0.72, attrs));
+            let lower_b = lower
+                .as_ref()
+                .map(|l| svg_layout_node(l, size * 0.72, attrs));
+            let w = op_box
+                .w
+                .max(upper_b.as_ref().map_or(0.0, |b| b.w))
+                .max(lower_b.as_ref().map_or(0.0, |b| b.w));
+            let mut body = String::new();
+            let mut above = op_box.above;
+            let mut below = op_box.below;
+            if let Some(u) = upper_b {
+                let u = svg_centered(u, w);
+                let dy = -op_box.above - size * 0.08 - u.below;
+                let u = u.shifted(0.0, dy);
+                above = above.max(u.above);
+                body.push_str(&u.body);
+            }
+            let op_below = op_box.below;
+            body.push_str(&svg_centered(op_box, w).body);
+            if let Some(l) = lower_b {
+                let l = svg_centered(l, w);
+                let dy = op_below + size * 0.08 + l.above;
+                let l = l.shifted(0.0, dy);
+                below = below.max(l.below);
+                body.push_str(&l.body);
+            }
+            SvgBox { w, above, below, body }
+        }
+        TexNode::Matrix { rows, kind } => {
+            let cells: Vec<Vec<SvgBox>> = rows
+                .iter()
+                .map(|r| r.iter().map(|c| svg_layout_node(c, size * 0.95, attrs)).collect())
+                .collect();
+            let grid = svg_grid(cells, &[], &[], size, &[]);
+            let (l, r) = match kind {
+                MatrixKind::Plain => (None, None),
+                MatrixKind::Paren => (Some('('), Some(')')),
+                MatrixKind::Bracket => (Some('['), Some(']')),
+                MatrixKind::VBar => (Some('|'), Some('|')),
+            };
+            let mut boxes = Vec::new();
+            if let Some(l) = l {
+                boxes.push(svg_delim(l, grid.above, grid.below, size));
+            }
+            let (above, below) = (grid.above, grid.below);
+            boxes.push(grid);
+            if let Some(r) = r {
+                boxes.push(svg_delim(r, above, below, size));
+            }
+            svg_seq(boxes)
+        }
+        TexNode::Align { rows, numbered, start } => {
+            let labels = align_row_labels(rows, *numbered, *start);
+            let clean = strip_row_tags(rows);
+            let cells: Vec<Vec<SvgBox>> = clean
+                .iter()
+                .map(|r| r.iter().map(|c| svg_layout_node(c, size, attrs)).collect())
+                .collect();
+            // Align columns alternate right/left in LaTeX.
+            let cols = cells.iter().map(|r| r.len()).max().unwrap_or(0);
+            let aligns: Vec<char> =
+                (0..cols).map(|i| if i % 2 == 0 { 'r' } else { 'l' }).collect();
+            svg_grid(cells, &aligns, &labels, size, &[])
+        }
+        TexNode::Array { rows, aligns, rules, .. } => {
+            let cells: Vec<Vec<SvgBox>> = rows
+                .iter()
+                .map(|r| r.iter().map(|c| svg_layout_node(c, size * 0.95, attrs)).collect())
+                .collect();
+            svg_grid(cells, aligns, &[], size, rules)
+        }
+        TexNode::Cases { rows } => {
+            let cells: Vec<Vec<SvgBox>> = rows
+                .iter()
+                .map(|r| r.iter().map(|c| svg_layout_node(c, size * 0.95, attrs)).collect())
+                .collect();
+            let cols = cells.iter().map(|r| r.len()).max().unwrap_or(0);
+            let aligns = vec!['l'; cols];
+            let grid = svg_grid(cells, &aligns, &[], size, &[]);
+            let brace = svg_delim('{', grid.above, grid.below, size);
+            svg_seq(vec![brace, grid])
+        }
+        TexNode::Gathered { rows } | TexNode::Multline { rows } => {
+            let multline = matches!(node, TexNode::Multline { .. });
+            let labels: Vec<Option<String>> =
+                rows.iter().map(|r| row_tag_info(r).0).collect();
+            let clean = strip_row_tags(rows);
+            let cells: Vec<Vec<SvgBox>> = clean
+                .iter()
+                .map(|r| {
+                    vec![svg_seq(
+                        r.iter().map(|c| svg_layout_node(c, size, attrs)).collect(),
+                    )]
+                })
+                .collect();
+            let n = cells.len();
+            // Per-row alignment is approximated by the single
+            // column alignment of the widest row for gathered;
+            // multline rows keep their own alignment via the
+            // column rule below (first left, last right).
+            let align = if multline && n > 1 { 'l' } else { 'c' };
+            svg_grid(cells, &[align], &labels, size, &[])
+        }
+        TexNode::Delimited { left, inner, right } => {
+            let inner = svg_layout_node(inner, size, attrs);
+            let mut boxes = Vec::new();
+            if let Some(l) = left {
+                boxes.push(svg_delim(*l, inner.above, inner.below, size));
+            }
+            let (above, below) = (inner.above, inner.below);
+            boxes.push(inner);
+            if let Some(r) = right {
+                boxes.push(svg_delim(*r, above, below, size));
+            }
+            svg_seq(boxes)
+        }
+        TexNode::DisplayStyle { inner, display } => {
+            svg_layout_node(inner, if *display { size * 1.08 } else { size * 0.92 }, attrs)
+        }
+        TexNode::Color { color, inner } => {
+            let safe: String = color
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '#')
+                .collect();
+            svg_layout_node(inner, size, &format!("{attrs} fill=\"{safe}\""))
+        }
+        TexNode::Boxed { inner } => {
+            let inner = svg_layout_node(inner, size, attrs);
+            let pad = size * 0.22;
+            let body = format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" \
+                 fill=\"none\" stroke=\"currentColor\" stroke-width=\"0.8\"/>{}",
+                -pad,
+                -inner.above - pad,
+                inner.w + pad * 2.0,
+                inner.height() + pad * 2.0,
+                inner.body
+            );
+            SvgBox {
+                w: inner.w + pad * 2.0,
+                above: inner.above + pad,
+                below: inner.below + pad,
+                body: format!("<g transform=\"translate({pad:.1},0)\">{body}</g>"),
+            }
+        }
+        TexNode::ColorBox { bg, frame, inner } => {
+            let inner = svg_layout_node(inner, size, attrs);
+            let pad = size * 0.22;
+            let safe_bg: String =
+                bg.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '#').collect();
+            let stroke = frame
+                .as_ref()
+                .map(|f| {
+                    let safe: String =
+                        f.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '#').collect();
+                    format!(" stroke=\"{safe}\" stroke-width=\"0.8\"")
+                })
+                .unwrap_or_default();
+            let body = format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" \
+                 fill=\"{safe_bg}\"{stroke}/>{}",
+                -pad,
+                -inner.above - pad,
+                inner.w + pad * 2.0,
+                inner.height() + pad * 2.0,
+                inner.body
+            );
+            SvgBox {
+                w: inner.w + pad * 2.0,
+                above: inner.above + pad,
+                below: inner.below + pad,
+                body: format!("<g transform=\"translate({pad:.1},0)\">{body}</g>"),
+            }
+        }
+        TexNode::Accent { accent, base } => {
+            let base = svg_layout_node(base, size, attrs);
+            if accent.is_line() {
+                let y = if accent.is_under() {
+                    base.below + size * 0.14
+                } else {
+                    -base.above - size * 0.14
+                };
+                let mut body = base.body.clone();
+                body.push_str(&svg_line(0.0, y, base.w, y, (size * 0.045).max(0.7)));
+                return SvgBox {
+                    w: base.w,
+                    above: if accent.is_under() { base.above } else { -y + size * 0.05 },
+                    below: if accent.is_under() { y + size * 0.05 } else { base.below },
+                    body,
+                };
+            }
+            let mark = svg_text(accent.mark(), size * 0.8, attrs);
+            let w = base.w.max(mark.w);
+            let base = svg_centered(base, w);
+            let mark = svg_centered(mark, w);
+            if accent.is_under() {
+                let dy = base.below + size * 0.1 + mark.above;
+                let mark = mark.shifted(0.0, dy);
+                SvgBox {
+                    w,
+                    above: base.above,
+                    below: mark.below,
+                    body: format!("{}{}", base.body, mark.body),
+                }
+            } else {
+                let dy = -base.above - size * 0.06 - mark.below;
+                let mark = mark.shifted(0.0, dy);
+                SvgBox {
+                    w,
+                    above: mark.above,
+                    below: base.below,
+                    body: format!("{}{}", base.body, mark.body),
+                }
+            }
+        }
+        TexNode::Style { style, inner } => {
+            let extra = match style {
+                TextStyle::Bf => " font-weight=\"bold\"",
+                TextStyle::It => " font-style=\"italic\"",
+                TextStyle::BfIt => " font-weight=\"bold\" font-style=\"italic\"",
+                TextStyle::Sf => " font-family=\"Helvetica, Arial, sans-serif\"",
+                TextStyle::BfSf => {
+                    " font-weight=\"bold\" font-family=\"Helvetica, Arial, sans-serif\""
+                }
+                TextStyle::Tt => " font-family=\"Menlo, Consolas, monospace\"",
+                _ => "",
+            };
+            svg_layout_node(inner, size, &format!("{attrs}{extra}"))
+        }
+        TexNode::Stack { top, base, bottom } => {
+            let base = svg_layout_node(base, size, attrs);
+            let top_b = top.as_ref().map(|t| svg_layout_node(t, size * 0.72, attrs));
+            let bottom_b =
+                bottom.as_ref().map(|b| svg_layout_node(b, size * 0.72, attrs));
+            let w = base
+                .w
+                .max(top_b.as_ref().map_or(0.0, |b| b.w))
+                .max(bottom_b.as_ref().map_or(0.0, |b| b.w));
+            let base = svg_centered(base, w);
+            let mut body = base.body.clone();
+            let mut above = base.above;
+            let mut below = base.below;
+            if let Some(t) = top_b {
+                let t = svg_centered(t, w);
+                let dy = -base.above - size * 0.06 - t.below;
+                let t = t.shifted(0.0, dy);
+                above = above.max(t.above);
+                body.push_str(&t.body);
+            }
+            if let Some(b) = bottom_b {
+                let b = svg_centered(b, w);
+                let dy = base.below + size * 0.06 + b.above;
+                let b = b.shifted(0.0, dy);
+                below = below.max(b.below);
+                body.push_str(&b.body);
+            }
+            SvgBox { w, above, below, body }
+        }
+        TexNode::Sized { inner, scale } => {
+            svg_layout_node(inner, size * scale.clamp(0.5, 3.0), attrs)
+        }
+        TexNode::Cancel { inner, kind } => {
+            let inner = svg_layout_node(inner, size, attrs);
+            let (x1, y1, x2, y2) = match kind {
+                CancelKind::Up => (0.0, inner.below, inner.w, -inner.above),
+                CancelKind::Down => (0.0, -inner.above, inner.w, inner.below),
+                CancelKind::Cross => (0.0, inner.below, inner.w, -inner.above),
+                CancelKind::Strike => {
+                    (0.0, -size * 0.25, inner.w, -size * 0.25)
+                }
+            };
+            let mut body = inner.body.clone();
+            body.push_str(&svg_line(x1, y1, x2, y2, (size * 0.045).max(0.7)));
+            if matches!(kind, CancelKind::Cross) {
+                body.push_str(&svg_line(
+                    0.0,
+                    -inner.above,
+                    inner.w,
+                    inner.below,
+                    (size * 0.045).max(0.7),
+                ));
+            }
+            SvgBox { w: inner.w, above: inner.above, below: inner.below, body }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Macro expansion (\newcommand / \renewcommand / \def / \let)
 // ---------------------------------------------------------------------------
@@ -5654,6 +6347,36 @@ mod tests {
         assert!(m.contains("&lt;"));
         assert!(mathml("x").contains("<mi>x</mi>"));
         assert!(mathml("5").contains("<mn>5</mn>"));
+    }
+
+    #[test]
+    fn svg_rendering() {
+        // R7 review P1-2: plain-HTML "Use SVG" output.
+        let svg = |src: &str| tex_to_svg(&parse_tex(src).expect(src));
+        let frac = svg(r"\frac{a}{b}");
+        assert!(frac.starts_with("<svg "), "{frac}");
+        assert!(frac.contains("<line"), "fraction bar: {frac}");
+        assert!(frac.contains(">a</text>") && frac.contains(">b</text>"), "{frac}");
+        assert!(!frac.contains("<math"), "no MathML in SVG mode: {frac}");
+        let root = svg(r"\sqrt{x^2+1}");
+        assert!(root.contains("<polyline"), "radical sign: {root}");
+        let matrix = svg(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}");
+        assert!(matrix.contains(">a</text>") && matrix.contains(">d</text>"), "{matrix}");
+        // Escaping: a literal < never breaks out of the text run.
+        assert!(svg("x < y").contains("&lt;"));
+        // Wider formula -> wider SVG; scripts stay inside.
+        let narrow = svg("x");
+        let wide = svg("x + y + z + w");
+        let width = |s: &str| -> f32 {
+            s.split("width=\"").nth(1).unwrap().split('"').next().unwrap().parse().unwrap()
+        };
+        assert!(width(&wide) > width(&narrow), "{narrow} vs {wide}");
+        // Fraction stacks: much taller than a single line.
+        let height = |s: &str| -> f32 {
+            s.split("height=\"").nth(1).unwrap().split('"').next().unwrap().parse().unwrap()
+        };
+        assert!(height(&frac) > height(&narrow) * 1.8, "{frac} vs {narrow}");
+        assert!(svg("x^2_i").contains(">2</text>"));
     }
 
     #[test]

@@ -56,7 +56,7 @@ pub(crate) struct PdfExportJob {
 /// What to do after a native file dialog returns (Windows/Linux:
 /// dialog runs off the UI thread so egui never shows "Not Responding").
 #[derive(Clone)]
-enum DialogThen {
+pub(crate) enum DialogThen {
     OpenFile,
     OpenFolder,
     SaveAs,
@@ -66,9 +66,17 @@ enum DialogThen {
     ExportPandoc { writer: String, ext: String },
     ImportPandoc,
     InsertImages,
+    /// Format → Image file operations (D-27); `identity` guards
+    /// against the document switching while the dialog is open.
+    ImageTransfer { url: Option<String>, mv: bool, identity: u64 },
+    ImageMoveTo { url: String, identity: u64 },
+    ImageRootDir { identity: u64 },
+    /// Settings → Export folder button beside the Pandoc path
+    /// (D-56): pick the pandoc executable.
+    PandocPath,
 }
 
-enum DialogReply {
+pub(crate) enum DialogReply {
     File(Option<PathBuf>),
     Files(Option<Vec<PathBuf>>),
 }
@@ -114,6 +122,7 @@ pub enum SidebarTab {
 /// Settings panel tab (Typora Preference tabs, §12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    File,
     General,
     Editor,
     Markdown,
@@ -121,6 +130,33 @@ pub enum SettingsTab {
     Image,
     Appearance,
     Advanced,
+}
+
+impl SettingsTab {
+    pub fn code(self) -> &'static str {
+        match self {
+            SettingsTab::File => "file",
+            SettingsTab::Editor => "editor",
+            SettingsTab::Image => "image",
+            SettingsTab::Markdown => "markdown",
+            SettingsTab::Export => "export",
+            SettingsTab::Appearance => "appearance",
+            SettingsTab::General => "general",
+            SettingsTab::Advanced => "advanced",
+        }
+    }
+    pub fn from_code(code: &str) -> SettingsTab {
+        match code {
+            "editor" => SettingsTab::Editor,
+            "image" => SettingsTab::Image,
+            "markdown" => SettingsTab::Markdown,
+            "export" => SettingsTab::Export,
+            "appearance" => SettingsTab::Appearance,
+            "general" => SettingsTab::General,
+            "advanced" => SettingsTab::Advanced,
+            _ => SettingsTab::File,
+        }
+    }
 }
 
 /// Inline formatting operations.
@@ -138,6 +174,11 @@ pub enum FormatKind {
     Superscript,
     /// `~subscript~` (extension switch `subscript`).
     Subscript,
+    /// HTML comment `<!-- ... -->` (Typora Format → Comment).
+    Comment,
+    /// `$inline math$` (extension switch `inline_math`,
+    /// Typora Format → Inline Math, R6 D-117).
+    InlineMath,
 }
 
 impl FormatKind {
@@ -153,6 +194,8 @@ impl FormatKind {
             FormatKind::Highlight => ("==", "=="),
             FormatKind::Superscript => ("^", "^"),
             FormatKind::Subscript => ("~", "~"),
+            FormatKind::Comment => ("<!-- ", " -->"),
+            FormatKind::InlineMath => ("$", "$"),
         }
     }
 }
@@ -387,10 +430,13 @@ impl Default for TableLayout {
 /// (same mechanism as task checkboxes / links / images).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableToolbarAction {
-    AddRow,
-    DelRow,
-    AddCol,
-    DelCol,
+    /// Typora's icon toolbar (D-42): column alignment group on
+    /// the left, ⋮ menu + delete-table trash on the right.
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
+    Menu,
+    DeleteTable,
 }
 
 /// A recorded table-toolbar rect is only trustworthy for the frame
@@ -427,6 +473,8 @@ pub enum WindowRequest {
     OpenFile(PathBuf),
     /// Import a file (Pandoc) in a new window.
     ImportFile(PathBuf),
+    /// File → Save All: save every open window's document.
+    SaveAll,
 }
 
 /// Esc completion popup (Typora): emoji shortcodes after `:`
@@ -516,6 +564,95 @@ pub enum TextFieldOwner {
     Dialog,
     /// Floating code-block language label input (render.rs).
     CodeLang,
+    /// Expanded selected-image source line (F-23).
+    ImageSrc,
+    /// Selected-image px width box (F-42/F-43). Its own owner:
+    /// a reference-style image (`![alt][ref]`) has no expanded
+    /// source line (`image_src_edit` is None), and judging the
+    /// px box by the source line left it unprotected — Ctrl+A
+    /// selected the document and typing replaced it (R7).
+    ImagePx,
+}
+
+/// How long a pending image-controls action (slider jump /
+/// px focus request) may wait for its image to draw again
+/// before it is stale and must be dropped (R7 review).
+pub const IMAGE_PENDING_TTL_SECS: f64 = 1.0;
+
+/// Pending px-box focus request, bound to the document and
+/// the exact image that asked for it. A bare bool survived
+/// scrolling away / deselecting / switching document or
+/// view, then stole focus (and selected the width) the next
+/// time any image's px box drew (R7 review).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImagePxFocusRequest {
+    pub expires: f64,
+    pub doc_identity: u64,
+    pub block_idx: usize,
+    pub url: String,
+    pub source_start: usize,
+}
+
+impl ImagePxFocusRequest {
+    /// True only for the same image in the same document,
+    /// inside the TTL.
+    pub fn applies(
+        &self,
+        now: f64,
+        doc_identity: u64,
+        block_idx: usize,
+        url: &str,
+        source_start: usize,
+    ) -> bool {
+        now <= self.expires
+            && self.doc_identity == doc_identity
+            && self.block_idx == block_idx
+            && self.url == url
+            && self.source_start == source_start
+    }
+}
+
+/// Pending slider track-click width jump (D-122), bound to
+/// the document and the exact image, with a hard expiry:
+/// the old tuple was only cleared inside the selection
+/// draw, so scrolling away / deselecting / switching
+/// document or view left it armed with no upper bound and
+/// re-selecting the same image later fired the stale width
+/// immediately (R7 review).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSliderJump {
+    pub deadline: f64,
+    pub expires: f64,
+    pub doc_identity: u64,
+    pub block_idx: usize,
+    pub url: String,
+    pub source_start: usize,
+    pub width: u32,
+}
+
+impl ImageSliderJump {
+    /// Same image in the same document (regardless of time).
+    pub fn matches(
+        &self,
+        doc_identity: u64,
+        block_idx: usize,
+        url: &str,
+        source_start: usize,
+    ) -> bool {
+        self.doc_identity == doc_identity
+            && self.block_idx == block_idx
+            && self.url == url
+            && self.source_start == source_start
+    }
+
+    /// Past the double-click deadline but not yet stale.
+    pub fn due(&self, now: f64) -> bool {
+        now >= self.deadline && now <= self.expires
+    }
+
+    pub fn expired(&self, now: f64) -> bool {
+        now > self.expires
+    }
 }
 
 /// Ctrl+V release-fallback decision: fire only when this press
@@ -524,25 +661,6 @@ pub enum TextFieldOwner {
 /// presses; the press-cycle flag has neither failure.
 pub fn paste_release_fallback(had_paste_event: bool) -> bool {
     !had_paste_event
-}
-
-/// Floating-toolbar position: centred below the selection
-/// (above it only when there is no room below — the old
-/// above-first placement always covered the previous line),
-/// always clamped inside the screen.
-pub fn floating_toolbar_pos(sel: egui::Rect, screen: egui::Rect) -> egui::Pos2 {
-    let x = (sel.center().x - 110.0)
-        .clamp(screen.min.x + 4.0, (screen.max.x - 224.0).max(screen.min.x + 4.0));
-    let y = if sel.max.y + 6.0 + 44.0 <= screen.max.y {
-        sel.max.y + 6.0
-    } else {
-        sel.min.y - 40.0
-    };
-    let y = y.clamp(
-        screen.min.y + 4.0,
-        (screen.max.y - 44.0).max(screen.min.y + 4.0),
-    );
-    egui::pos2(x, y)
 }
 
 /// Unix inode of a file, for external-rename following.
@@ -1276,6 +1394,16 @@ pub fn ime_composing_after(was: bool, events: &[egui::Event]) -> bool {
 /// (commit_range then no-ops). Otherwise keep the old source's
 /// trailing-newline style.
 fn normalize_commit_source(old: &str, new: &str) -> String {
+    // A leading blank paragraph is a separator, not content:
+    // Insert Paragraph Before opens the editor with "\n\n"
+    // prefixed and the cursor in the empty paragraph; blurring
+    // without typing must not dirty the document (mirrors the
+    // trailing-blank rule below).
+    let new = if old.starts_with(['\n', '\r']) {
+        new
+    } else {
+        new.trim_start_matches(['\n', '\r'])
+    };
     let new_core = new.trim_end_matches(['\n', '\r']);
     if new_core.is_empty() {
         return new.to_string(); // block deletion handled by caller
@@ -1360,11 +1488,43 @@ pub struct OpenMdApp {
     pub saved_text: String,
     pub undo_stack: Vec<String>,
     pub redo_stack: Vec<String>,
+    /// Last typing activity / typing-burst commit (structural
+    /// commit, placeholder->block transition, source debounce):
+    /// intermediate commits within a short window of the last
+    /// keystroke coalesce into one undo step, so a typing burst
+    /// undoes whole instead of leaving residual fragments
+    /// (F-11: `hello world again` undid to `hello worl` because
+    /// the first batched characters committed separately and
+    /// the 2.5 s window ran from that commit, not the typing).
+    pub last_typing_commit: Option<Instant>,
+    pub undo_coalesce: bool,
+    /// A typing burst has an undo snapshot on the stack (its
+    /// start); further typing commits coalesce into it while
+    /// keystrokes keep arriving. Cleared by any non-typing
+    /// commit, undo/redo, or a >2.5 s typing pause.
+    pub typing_burst_open: bool,
+    /// The commit in progress came from an editor buffer
+    /// (block/placeholder/source typing), not a discrete
+    /// command; set around those commit calls for push_undo.
+    pub typing_commit: bool,
+    /// Intermediate document states captured when typing
+    /// paused mid-session (F-11): the edit buffer is not
+    /// committed during the pause, so without these the two
+    /// bursts either side of a 3 s/6 s pause merged into one
+    /// undo step. Drained onto the undo stack by the next
+    /// typing commit (see `drain_burst_checkpoints`).
+    pub burst_checkpoints: Vec<String>,
     pub editing: Option<usize>,
     pub editing_range: Range<usize>,
     pub edit_buf: String,
     pub edit_cursor: Option<Range<usize>>,
     pub edit_just_started: bool,
+    /// Arrow key deferred one frame because Enter/typing in the
+    /// same frame had not been applied to the edit buffer yet
+    /// (F-02 timing: Enter creating a fence + Down in one frame
+    /// used to exit with the pre-Enter cursor and strand the
+    /// following typing inside the fence).
+    pub pending_boundary_arrow: Option<Key>,
     pub pending_edit_cursor: Option<egui::text::CCursorRange>,
     pub view: ViewMode,
     pub source_buf: String,
@@ -1392,6 +1552,56 @@ pub struct OpenMdApp {
     pub search: SearchState,
     pub last_search_query: String,
     pub search_focus_requested: bool,
+    pub search_replace_focus_requested: bool,
+    /// Cursor offset when find opened; the first current
+    /// match is the one at/after it (Typora, F-15).
+    pub search_anchor: usize,
+    pub search_text_version: u64,
+    /// Selected-image source line (F-23): (source_start,
+    /// range, buffer) while the Typora-style expanded
+    /// `![alt](path)` line is shown above the image.
+    pub image_src_edit: Option<(usize, Range<usize>, String)>,
+    pub image_src_focus_requested: bool,
+    pub image_src_rect: Option<egui::Rect>,
+    /// Selected-image px width box (F-42): (source_start,
+    /// buffer) while it holds keyboard focus; the block row
+    /// forwards clicks into it via `image_px_rect`, like the
+    /// source line above.
+    pub image_px_edit: Option<(usize, String)>,
+    /// Bound + expiring px focus request (see
+    /// `ImagePxFocusRequest`); a bare bool went stale.
+    pub image_px_focus_requested: Option<ImagePxFocusRequest>,
+    /// (block idx, rect, frame recorded) — the row click
+    /// routing checks idx + freshness so a stale rect from
+    /// a deselected / scrolled-away image cannot steal
+    /// clicks (R6 review, cf. table toolbar rects).
+    pub image_px_rect: Option<(usize, egui::Rect, u64)>,
+    /// Selected-image width slider (D-122): (block idx,
+    /// rect, frame recorded, current width, url,
+    /// source_start). The block row is topmost for clicks,
+    /// so a track click never reaches the egui slider;
+    /// the row routing jumps the width from the click x.
+    pub image_slider_rect: Option<(usize, egui::Rect, u64, u32, String, usize)>,
+    /// Pending slider track-click jump (D-122). The jump
+    /// is delayed past the double-click window: an
+    /// immediate jump resizes the image and moves the
+    /// controls row, so the second click of a double
+    /// click on the track landed on document text below
+    /// and Ctrl+A + typing then replaced the document
+    /// (F-43). A second controls click re-arms it. Bound
+    /// to document + image with a TTL (see
+    /// `ImageSliderJump`).
+    pub image_slider_jump: Option<ImageSliderJump>,
+    /// No-wrap code editor horizontal scrollbar (D-10):
+    /// (block idx, bar rect, content width, viewport
+    /// width) recorded each frame, plus the scroll offset
+    /// and drag grab offset. The egui scrollbar under the
+    /// block row / TextEdit never won the drag (it became
+    /// a text selection), so the editor drives the offset
+    /// itself from raw pointer state, like image handles.
+    pub code_hscroll_bar: Option<(usize, egui::Rect, f32, f32)>,
+    pub code_hscroll_offset: f32,
+    pub code_hscroll_drag: Option<f32>,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     /// Top-level menu button widget ids (File..Help), recorded
@@ -1479,6 +1689,20 @@ pub struct OpenMdApp {
     /// block row click route dispatches toolbar clicks by coordinate
     /// because the row interact is topmost (see TableToolbarAction).
     pub table_toolbar_rects: Vec<(usize, TableToolbarAction, egui::Rect, u64)>,
+    /// Rendered code-block rects: (top block idx, child
+    /// source_start, child source_end, rect, frame). A
+    /// click inside a list/quote code child must land in
+    /// the code, not on the nearest text segment (the
+    /// item text) — empty/folded children have no segments
+    /// to hit (F-44).
+    pub code_block_rects: Vec<(usize, usize, usize, egui::Rect, u64)>,
+    /// Table block whose ⋮ toolbar menu is open (D-42).
+    pub table_toolbar_menu: Option<usize>,
+    /// Frame of the last dispatched table-toolbar click, so
+    /// the row route and the toolbar's own route (the bar
+    /// sits in the gap between blocks, owned by no row)
+    /// never double-fire (D-42).
+    pub table_toolbar_click_frame: u64,
     /// Clickable class-diagram link rects recorded while rendering:
     /// (block index, screen rect, URL). Only http/https/mailto.
     pub diagram_links: Vec<(usize, egui::Rect, String)>,
@@ -1515,6 +1739,10 @@ pub struct OpenMdApp {
     pub table_picker_open: bool,
     pub table_picker_hover: (usize, usize),
     pub table_picker_custom: (usize, usize),
+    /// Text of the custom rows/cols inputs (left-aligned
+    /// number fields, D-78); synced from `table_picker_custom`
+    /// when the picker opens.
+    pub table_picker_text: (String, String),
     /// Quick Open (Ctrl+P) state. The file index is built lazily on
     /// first open, not at startup.
     pub qo_open: bool,
@@ -1528,6 +1756,12 @@ pub struct OpenMdApp {
     pub fs_query: String,
     pub fs_results: Vec<FileMatch>,
     pub fs_searched: bool,
+    /// Sidebar search toggles (Typora Aa / whole-word / (.*),
+    /// D-33), mirroring the find bar's options.
+    pub fs_case: bool,
+    pub fs_whole: bool,
+    pub fs_regex: bool,
+    pub fs_regex_error: bool,
     pub fullscreen: bool,
     pub draft_prompt: Option<(PathBuf, String)>,
     /// Leftover untitled draft currently being offered (v10: also
@@ -1555,6 +1789,16 @@ pub struct OpenMdApp {
     /// the same amount so the visible content stays put.
     pub scroll_offset_y: f32,
     pub virt_scroll_adjust: f32,
+    /// Preview viewport height / scroll offset from the last
+    /// frame, and a pending absolute scroll offset for
+    /// PageUp/PageDown (F-32: flip a page, caret included).
+    pub doc_viewport_h: f32,
+    pub doc_scroll_y: f32,
+    pub preview_scroll_offset: Option<f32>,
+    /// Source editor viewport height and pending absolute
+    /// scroll offset (PageUp/PageDown, Ctrl+Home/End).
+    pub source_viewport_h: f32,
+    pub source_scroll_offset: Option<f32>,
     pub virt_key: (usize, u32, u32, u32, bool, u32),
     pub virt_footnote_est: f32,
     /// When the height estimates were last rebuilt, and whether a
@@ -1582,6 +1826,11 @@ pub struct OpenMdApp {
     pub stats_edit_cache: Option<((u64, usize, usize, usize, u64), Stats, Stats)>,
     /// Cached placeholder-buffer stats: (len, hash) -> stats.
     pub stats_placeholder_cache: Option<((usize, u64), Stats)>,
+    /// Cached selected-word count for the status bar:
+    /// (start, end, version key) -> words. Selection identity
+    /// plus document/source versions; recomputing per frame
+    /// would rescan a select-all on a large document.
+    pub sel_words_cache: Option<((usize, usize, u64), usize)>,
     /// Cached `source_buf != text` verdict:
     /// (source_version, text_version, differs). The bare
     /// comparison was a full-document memcmp every frame.
@@ -1612,8 +1861,16 @@ pub struct OpenMdApp {
     /// galley). egui calls the TextEdit layouter every frame;
     /// without this, each call copied the whole document into a
     /// LayoutJob and hashed it for egui's galley cache.
-    pub source_galley_cache:
-        Option<(u64, usize, usize, u32, u32, &'static str, std::sync::Arc<egui::Galley>)>,
+    pub source_galley_cache: Option<(
+        u64,
+        usize,
+        usize,
+        u32,
+        u32,
+        &'static str,
+        u64,
+        std::sync::Arc<egui::Galley>,
+    )>,
     /// Cached line count: (source_version, buf len, buf ptr,
     /// line count).
     pub source_line_count_cache: Option<(u64, usize, usize, usize)>,
@@ -1659,11 +1916,25 @@ pub struct OpenMdApp {
     /// stays off the startup path.
     pub tree_stale: bool,
     pub tree_entries: Vec<crate::sidebar::TreeEntry>,
+    /// Files-tab display mode (Articles / File Tree / Search).
+    pub files_mode: crate::sidebar::FilesMode,
+    /// Article-list entries for the open folder (rescanned
+    /// with the tree in `load_folder_contents`).
+    pub articles: Vec<crate::sidebar::ArticleEntry>,
+    /// Articles list is stale; rescanned lazily when the
+    /// Articles mode is actually shown (not on every folder
+    /// load / tree refresh).
+    pub articles_dirty: bool,
+    /// The glob-filter row is hidden until toggled from the
+    /// sidebar ⋮ menu (Typora has no permanent filter box).
+    pub tree_filter_visible: bool,
     pub rename_target: Option<PathBuf>,
     pub rename_buf: String,
     pub new_file_open: bool,
     pub new_file_name: String,
     pub delete_target: Option<PathBuf>,
+    /// Format → Image → Delete Image File confirmation (path, url).
+    pub image_delete_confirm: Option<(PathBuf, String)>,
     pub status_msg: String,
     /// When the current `status_msg` was first displayed, for
     /// transient status messages (v19): success/info messages
@@ -1889,6 +2160,12 @@ pub struct OpenMdApp {
     /// different document than the one they started in. Save-as /
     /// rename keep the identity: same document, new path.
     pub doc_identity: u64,
+    /// View → Read-only Mode (session-only).
+    pub read_only: bool,
+    /// View → Developer Tools panel (Shift+F12).
+    pub dev_tools_open: bool,
+    /// Settings → Export selected format row.
+    pub export_settings_format: String,
 }
 
 /// Dialog button row (v19): right-aligned, primary action
@@ -1900,25 +2177,144 @@ pub fn dialog_button_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -
         .inner
 }
 
-/// The emphasised default-action dialog button: accent fill
-/// with a readable foreground. Focus still lands on the safe
-/// Cancel/Later button (v17), so Enter never confirms a
-/// destructive default by accident.
+/// The emphasised default-action dialog button: Typora's modal
+/// OK blue (#428bca, measured) with white text, square corners.
+/// Focus still lands on the safe Cancel/Later button (v17), so
+/// Enter never confirms a destructive default by accident.
 pub fn dialog_primary_button(
     ui: &mut egui::Ui,
-    accent: egui::Color32,
+    _accent: egui::Color32,
     label: String,
 ) -> egui::Response {
-    let lum = 0.2126 * accent.r() as f32 + 0.7152 * accent.g() as f32 + 0.0722 * accent.b() as f32;
-    let fg = if lum > 150.0 {
-        egui::Color32::from_rgb(0x1a, 0x1d, 0x21)
-    } else {
-        egui::Color32::WHITE
-    };
     ui.add(
-        egui::Button::new(egui::RichText::new(label).color(fg).strong())
-            .fill(accent),
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(13.0)
+                .color(egui::Color32::WHITE),
+        )
+        .fill(egui::Color32::from_rgb(0x42, 0x8b, 0xca))
+        .corner_radius(2.0),
     )
+}
+
+/// Typora-style modal card: ~15% black backdrop (measured: white
+/// ground dims to #dadada), white square-cornered card, no title
+/// bar — the title is plain 15px text inside the card — grey
+/// (#e5e5e5) secondary buttons and hairline inputs.
+pub fn modal_card<R>(
+    ctx: &Context,
+    id: &'static str,
+    width: f32,
+    fill: egui::Color32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let dark = {
+        let lum = 0.2126 * fill.r() as f32 + 0.7152 * fill.g() as f32 + 0.0722 * fill.b() as f32;
+        lum < 128.0
+    };
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .inner_margin(egui::Margin::same(20))
+        .corner_radius(2.0)
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(70),
+        });
+    egui::Modal::new(egui::Id::new(id))
+        .frame(frame)
+        .backdrop_color(egui::Color32::from_black_alpha(38))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            {
+                let v = &mut ui.style_mut().visuals;
+                let btn = if dark {
+                    egui::Color32::from_rgb(0x3a, 0x3f, 0x44)
+                } else {
+                    egui::Color32::from_rgb(0xe5, 0xe5, 0xe5)
+                };
+                let field = if dark { fill } else { egui::Color32::WHITE };
+                for w in [
+                    &mut v.widgets.inactive,
+                    &mut v.widgets.hovered,
+                    &mut v.widgets.active,
+                    &mut v.widgets.open,
+                ] {
+                    w.weak_bg_fill = btn;
+                    w.bg_fill = field;
+                    w.corner_radius = egui::CornerRadius::same(2);
+                }
+                v.extreme_bg_color = field;
+            }
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+            ui.spacing_mut().interact_size.y = 30.0;
+            ui.spacing_mut().button_padding = egui::vec2(16.0, 6.0);
+            add(ui)
+        })
+}
+
+/// Modal title line (15px, no title bar) as in Typora's dialogs.
+pub fn modal_title(ui: &mut egui::Ui, title: String) {
+    ui.label(egui::RichText::new(title).size(15.0));
+    ui.add_space(6.0);
+}
+
+/// Typora's whole-word toggle icon: three vertical bars between
+/// side ticks over an underline bracket (measured from the find
+/// bar, D-36). Drawn, not a "W" letter.
+pub fn draw_whole_word_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.4_f32, color);
+    for dx in [-3.0, 0.0, 3.0] {
+        painter.line_segment(
+            [
+                center + egui::vec2(dx, -4.5),
+                center + egui::vec2(dx, 1.5),
+            ],
+            stroke,
+        );
+    }
+    for dx in [-6.5, 6.5] {
+        painter.line_segment(
+            [
+                center + egui::vec2(dx, -3.5),
+                center + egui::vec2(dx, 0.5),
+            ],
+            egui::Stroke::new(1.4_f32, color.gamma_multiply(0.55)),
+        );
+    }
+    // Underline bracket.
+    painter.line_segment(
+        [center + egui::vec2(-4.5, 3.0), center + egui::vec2(-4.5, 4.5)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + egui::vec2(-4.5, 4.5), center + egui::vec2(4.5, 4.5)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + egui::vec2(4.5, 4.5), center + egui::vec2(4.5, 3.0)],
+        stroke,
+    );
+}
+
+/// One-line 12px status-bar text (Typora footer size).
+fn status_text(
+    ui: &egui::Ui,
+    text: &str,
+    color: egui::Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_string(),
+        egui::FontId::proportional(12.0),
+        color,
+        max_width.max(8.0),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    ui.fonts(|f| f.layout_job(job))
 }
 
 /// How long a status message stays before falling back to
@@ -1977,7 +2373,7 @@ impl OpenMdApp {
             } else {
                 app.load_file(path);
             }
-        } else if app.config.restore_session {
+        } else if app.config.restore_session && app.config.startup_option == "restore" {
             // Reopen the last document (Typora startup behaviour).
             if let Some(last) = app.config.last_file.clone() {
                 let p = PathBuf::from(&last);
@@ -2075,7 +2471,7 @@ impl OpenMdApp {
     /// Shared initial state for every window. The theme is NOT applied
     /// here: `new` applies it to the root context right away.
     fn blank(
-        config: Config,
+        mut config: Config,
         lang: Lang,
         theme: ThemeTokens,
         bindings: HashMap<String, KeyboardShortcut>,
@@ -2084,25 +2480,45 @@ impl OpenMdApp {
         // load are deferred past the first frame (see spell.rs).
         // The downloaded-dictionary lookup happens in that deferred
         // construction, so downloaded languages still resolve.
+        // Removed/unknown theme names fall back to Github
+        // (D-29) before anything reads config.theme.
+        config.theme = crate::theme::normalize_theme_name(&config.theme);
         let spell = crate::spell::SpellChecker::lazy(&config.spell_language);
         let zoom = config.zoom.clamp(0.5, 3.0);
         let theme_stamp = crate::user_themes::theme_stamp(&config.theme);
+        let initial_settings_tab = SettingsTab::from_code(&config.last_settings_tab);
         Self {
             text: String::new(),
             doc: Document::new(""),
             parsed: ParsedDoc::default(),
-            ext: config.extensions,
+            ext: {
+                let mut e = config.extensions;
+                e.autolink = config.autolink;
+                e.strict = config.markdown_strict;
+                e.unicode_punct = config.unicode_punctuation;
+                e.latex_delimiters = config.math_latex_delimiters;
+                e.code_block_math = config.math_code_block;
+                e.physics = config.math_physics;
+                e.legacy_inline_math = config.math_legacy_inline;
+                e
+            },
             path: None,
             folder: None,
             modified: false,
             saved_text: String::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            last_typing_commit: None,
+            undo_coalesce: false,
+            typing_burst_open: false,
+            typing_commit: false,
+            burst_checkpoints: Vec::new(),
             editing: None,
             editing_range: 0..0,
             edit_buf: String::new(),
             edit_cursor: None,
             edit_just_started: false,
+            pending_boundary_arrow: None,
             pending_edit_cursor: None,
             view: ViewMode::Preview,
             source_buf: String::new(),
@@ -2121,8 +2537,22 @@ impl OpenMdApp {
             search: SearchState::default(),
             last_search_query: String::new(),
             search_focus_requested: false,
+            search_replace_focus_requested: false,
+            search_anchor: 0,
+            search_text_version: u64::MAX,
+            image_src_edit: None,
+            image_src_focus_requested: false,
+            image_src_rect: None,
+            image_px_edit: None,
+            image_px_focus_requested: None,
+            image_px_rect: None,
+            image_slider_rect: None,
+            image_slider_jump: None,
+            code_hscroll_bar: None,
+            code_hscroll_offset: 0.0,
+            code_hscroll_drag: None,
             settings_open: false,
-            settings_tab: SettingsTab::General,
+            settings_tab: initial_settings_tab,
             menu_button_ids: Vec::new(),
             menu_bar_reveal: false,
             menu_pending_open: None,
@@ -2149,6 +2579,9 @@ impl OpenMdApp {
             table_drag: None,
             table_menu_target: None,
             table_toolbar_rects: Vec::new(),
+            code_block_rects: Vec::new(),
+            table_toolbar_menu: None,
+            table_toolbar_click_frame: 0,
             diagram_links: Vec::new(),
             typewriter_source_scroll: None,
             untitled_draft_id: Self::fresh_draft_id(0),
@@ -2160,8 +2593,9 @@ impl OpenMdApp {
             typewriter_mode: false,
             focus_block: None,
             table_picker_open: false,
-            table_picker_hover: (2, 2),
-            table_picker_custom: (3, 3),
+            table_picker_hover: (4, 3),
+            table_picker_custom: (4, 3),
+            table_picker_text: ("4".to_string(), "3".to_string()),
             qo_open: false,
             qo_query: String::new(),
             qo_results: Vec::new(),
@@ -2172,6 +2606,10 @@ impl OpenMdApp {
             fs_query: String::new(),
             fs_results: Vec::new(),
             fs_searched: false,
+            fs_case: false,
+            fs_whole: false,
+            fs_regex: false,
+            fs_regex_error: false,
             fullscreen: false,
             draft_prompt: None,
             untitled_draft_prompt: None,
@@ -2183,6 +2621,11 @@ impl OpenMdApp {
             virt_avail_w: 800.0,
             scroll_offset_y: 0.0,
             virt_scroll_adjust: 0.0,
+            doc_viewport_h: 600.0,
+            doc_scroll_y: 0.0,
+            preview_scroll_offset: None,
+            source_viewport_h: 600.0,
+            source_scroll_offset: None,
             virt_key: (usize::MAX, 0, 0, 0, false, 0),
             virt_footnote_est: 0.0,
             virt_last_rebuild: None,
@@ -2192,6 +2635,7 @@ impl OpenMdApp {
             stats_source_cache: None,
             stats_edit_cache: None,
             stats_placeholder_cache: None,
+            sel_words_cache: None,
             stats_source_diff_cache: None,
             word_count_cache: None,
             stats_job: None,
@@ -2208,11 +2652,16 @@ impl OpenMdApp {
             expanded: HashSet::new(),
             tree_stale: false,
             tree_entries: Vec::new(),
+            files_mode: crate::sidebar::FilesMode::Tree,
+            articles: Vec::new(),
+            articles_dirty: true,
+            tree_filter_visible: false,
             rename_target: None,
             rename_buf: String::new(),
             new_file_open: false,
             new_file_name: String::new(),
             delete_target: None,
+            image_delete_confirm: None,
             status_msg: tr(lang, "msg.ready").to_string(),
             status_seen: (String::new(), Instant::now()),
             config_save_error: None,
@@ -2257,6 +2706,9 @@ impl OpenMdApp {
             picgo_jobs: Vec::new(),
             image_url_job: None,
             doc_identity: 0,
+            read_only: false,
+            dev_tools_open: false,
+            export_settings_format: "general".to_string(),
             disk_stamp: None,
             external_conflict: None,
             external_dismissed: None,
@@ -2293,7 +2745,14 @@ impl OpenMdApp {
     pub fn font_size(&self) -> f32 {
         // A user theme's `font_size` token overrides the setting
         // (Typora theme CSS wins over preferences).
-        let base = self.theme.font_size.unwrap_or(self.config.font_size);
+        // Appearance "Auto (recommended)" uses Typora's 16px;
+        // the custom default stays 14 (user decision D-03).
+        let configured = if self.config.font_size_auto {
+            16.0
+        } else {
+            self.config.font_size
+        };
+        let base = self.theme.effective_font_size(configured);
         (base * self.zoom).clamp(8.0, 48.0)
     }
 
@@ -2303,8 +2762,7 @@ impl OpenMdApp {
     pub fn body_font_family(&self) -> egui::FontFamily {
         match self
             .theme
-            .font_family
-            .unwrap_or(self.config.default_font_family.as_str())
+            .effective_font_family(self.config.default_font_family.as_str())
         {
             // Bound to a placeholder at startup, replaced by the
             // system serif when the background font load finishes.
@@ -2317,8 +2775,7 @@ impl OpenMdApp {
     /// Line-height multiplier from settings, clamped to the slider range.
     pub fn line_height_mult(&self) -> f32 {
         self.theme
-            .line_height
-            .unwrap_or(self.config.line_height)
+            .effective_line_height(self.config.line_height)
             .clamp(1.0, 2.5)
     }
 
@@ -2327,35 +2784,103 @@ impl OpenMdApp {
     /// Inside a code block (`in_code`) auto-pair and smart
     /// punctuation do not apply — code must stay literal; tab-width
     /// expansion still does.
+    #[cfg(test)]
+    #[allow(dead_code)] // kept as a test convenience wrapper
     pub fn typing_transform(
         &self,
         prev: &str,
         new: &str,
         in_code: bool,
     ) -> Option<(String, usize)> {
-        crate::util::typing_transform_ex(
-            prev,
-            new,
+        self.typing_transform_ctx(prev, new, in_code, true, None, false)
+    }
+
+    /// Full typing-transform context: `preview_breaks` is the
+    /// WYSIWYG Enter semantics (off in Source mode and in
+    /// structural blocks), `cursor_char` anchors the insertion
+    /// point for auto-pair skip-over, `batched` simulates a
+    /// multi-char typing run from one frame (never paste).
+    #[allow(clippy::too_many_arguments)]
+    pub fn typing_transform_ctx(
+        &self,
+        prev: &str,
+        new: &str,
+        in_code: bool,
+        preview_breaks: bool,
+        cursor_char: Option<usize>,
+        batched: bool,
+    ) -> Option<(String, usize)> {
+        let args = (
             self.config.auto_pair_brackets && !in_code,
-            self.config.smart_punctuation && !in_code,
-            Some(self.config.tab_width),
+            crate::util::SmartPunct {
+                quotes: self.config.smart_punctuation
+                    && self.config.smart_quotes
+                    && !in_code,
+                dashes: self.config.smart_punctuation
+                    && self.config.smart_dashes
+                    && !in_code,
+            },
+            // Code blocks indent by the code-indent setting.
+            Some(if in_code {
+                self.config.code_indent
+            } else {
+                self.config.tab_width
+            }),
             !in_code,
-        )
+            preview_breaks && !in_code,
+            cursor_char,
+            self.config.match_markdown_chars && !in_code,
+        );
+        // Default code language (R7 review P1-3): Typora's
+        // "Inserting a code block via Markdown" option means
+        // a hand-typed bare fence gains the language on
+        // Enter; "never" (and any unknown value) injects
+        // nothing. Malformed languages are refused by the
+        // sanitizer so the fence info string stays valid.
+        let default_code_lang = if self.config.code_auto_language == "markdown" {
+            crate::util::sanitized_code_language(&self.config.code_default_language)
+        } else {
+            None
+        };
+        if batched {
+            crate::util::typing_transform_batched_full(
+                prev, new, args.0, args.1, args.2, args.3, args.4, args.5,
+                args.6, default_code_lang,
+            )
+        } else {
+            crate::util::typing_transform_full(
+                prev, new, args.0, args.1, args.2, args.3, args.4, args.5,
+                args.6, default_code_lang,
+            )
+        }
     }
 
     /// Source-editor typing transform: code-ness is derived from
     /// the fence state at the insertion point in the previous
     /// buffer.
+    #[cfg(test)]
     pub fn typing_transform_source(
         &self,
         prev: &str,
         new: &str,
     ) -> Option<(String, usize)> {
+        self.typing_transform_source_ctx(prev, new, None, false)
+    }
+
+    pub fn typing_transform_source_ctx(
+        &self,
+        prev: &str,
+        new: &str,
+        cursor_char: Option<usize>,
+        batched: bool,
+    ) -> Option<(String, usize)> {
         // Insertion point = first differing byte (memcmp chunks,
         // not a byte iterator over a multi-MB buffer per key).
         let at = crate::util::common_prefix_len(prev.as_bytes(), new.as_bytes());
         let in_code = crate::util::in_fenced_code(prev, at);
-        self.typing_transform(prev, new, in_code)
+        // Source mode: Enter is a literal newline (no preview
+        // paragraph breaks / table generation).
+        self.typing_transform_ctx(prev, new, in_code, false, cursor_char, batched)
     }
 
     pub fn doc_dir(&self) -> Option<PathBuf> {
@@ -2418,8 +2943,8 @@ impl OpenMdApp {
             .first_heading_text()
             .and_then(|h| sanitize_file_stem(&h))
         {
-            Some(stem) => format!("{stem}.md"),
-            None => "Untitled.md".to_string(),
+            Some(stem) => format!("{stem}.{}", self.config.default_file_extension),
+            None => format!("Untitled.{}", self.config.default_file_extension),
         }
     }
 
@@ -2516,6 +3041,34 @@ impl OpenMdApp {
         self.config.spellcheck && self.spell.available()
     }
 
+    /// D-69: with spell_language = "auto" (Typora's default),
+    /// detect the document language (CLD-style) and switch the
+    /// dictionary when it changes. CJK/Japanese/Korean text has
+    /// no Hunspell dictionary here, so embedded Latin words keep
+    /// checking against en_US instead of flagging everything.
+    pub fn refresh_spell_auto(&mut self) {
+        if self.config.spell_language != "auto" || !self.config.spellcheck {
+            return;
+        }
+        let detected = crate::spell::detect_language(&self.text);
+        let effective = match detected {
+            "zh_CN" | "ja_JP" | "ko_KR" => "en_US",
+            other => other,
+        };
+        if self.spell.language != effective {
+            // Only switch when that dictionary is installed;
+            // otherwise keep the working one (downloadable via
+            // Settings) rather than pausing spellcheck entirely.
+            let installed = crate::spell::discover_dictionaries()
+                .iter().any(|d| d.language == effective);
+            if installed {
+                self.spell.set_language(effective);
+                self.spell_err_count = None;
+                self.spell_count_job = None;
+            }
+        }
+    }
+
     /// Is `word` spelled correctly (per-word cache + session ignores)?
     pub fn spell_is_correct(&mut self, word: &str) -> bool {
         self.spell.check_word(word)
@@ -2546,6 +3099,7 @@ impl OpenMdApp {
     /// old cache key did, cost milliseconds per frame on large
     /// documents.
     pub fn spell_error_count(&mut self) -> Option<usize> {
+        self.refresh_spell_auto();
         if let Some((v, n)) = self.spell_err_count {
             if v == self.text_version {
                 return Some(n);
@@ -2600,7 +3154,12 @@ impl OpenMdApp {
             return;
         }
         self.config.spell_language = language.to_string();
-        self.spell.set_language(language);
+        if language == "auto" {
+            self.spell.set_language("en_US");
+            self.refresh_spell_auto();
+        } else {
+            self.spell.set_language(language);
+        }
         self.spell_err_count = None;
         self.spell_count_job = None;
         let persisted = self.persist_config();
@@ -2621,7 +3180,11 @@ impl OpenMdApp {
         if self.spell_download_rx.is_some() {
             return;
         }
-        let language = self.config.spell_language.clone();
+        let language = if self.config.spell_language == "auto" {
+            self.spell.language.clone()
+        } else {
+            self.config.spell_language.clone()
+        };
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         std::thread::spawn(move || {
             let _ = tx.send(crate::spell::download_dictionary_for(&language));
@@ -2630,11 +3193,14 @@ impl OpenMdApp {
         self.status_msg = self.t("msg.spell_downloading");
     }
 
-    /// Settings spell-language list: installed dictionaries plus
-    /// every downloadable language (so a missing de_DE can be
-    /// selected and then downloaded), cached for a few seconds
-    /// instead of rescanning dictionary dirs every frame.
-    pub fn spell_language_options(&mut self) -> Vec<String> {
+    /// Installed spell dictionaries (D-69): the Settings
+    /// picker lists Typora's 32 languages in Typora's order
+    /// (a missing one offers its download button) and appends any
+    /// installed dictionary outside that list, so a
+    /// user-dropped dictionary stays selectable. Cached for
+    /// a few seconds instead of rescanning dictionary dirs
+    /// every frame.
+    pub fn spell_installed_languages(&mut self) -> Vec<String> {
         if let Some((at, langs)) = &self.spell_lang_cache {
             if at.elapsed() < Duration::from_secs(3) {
                 return langs.clone();
@@ -2644,12 +3210,8 @@ impl OpenMdApp {
             .into_iter()
             .map(|d| d.language)
             .collect();
-        for lang in crate::spell::downloadable_languages() {
-            if !langs.iter().any(|l| l == lang) {
-                langs.push(lang.to_string());
-            }
-        }
         langs.sort();
+        langs.dedup();
         self.spell_lang_cache = Some((Instant::now(), langs.clone()));
         langs
     }
@@ -2748,6 +3310,11 @@ impl OpenMdApp {
     }
 
     pub fn qo_open(&mut self) {
+        // A leftover document selection (e.g. the match Esc
+        // selected in find) must not paint behind Quick Open
+        // (D-81).
+        self.doc_sel = None;
+        self.preview_select_all = false;
         self.qo_ensure_index();
         self.qo_query.clear();
         self.qo_selected = 0;
@@ -2786,8 +3353,17 @@ impl OpenMdApp {
             .or_else(|| self.folder.clone())
             .unwrap_or_default();
         let index = self.qo_index.clone();
-        self.fs_results =
-            crate::fileindex::search_files(&root, &index, &self.fs_query, 200);
+        let (results, regex_error) = crate::fileindex::search_files_opts(
+            &root,
+            &index,
+            &self.fs_query,
+            200,
+            self.fs_case,
+            self.fs_whole,
+            self.fs_regex,
+        );
+        self.fs_results = results;
+        self.fs_regex_error = regex_error;
         self.fs_searched = true;
     }
 
@@ -2802,6 +3378,9 @@ impl OpenMdApp {
             self.load_file(path);
         }
         self.search.query = query;
+        self.search.case_sensitive = self.fs_case;
+        self.search.whole_word = self.fs_whole;
+        self.search.regex = self.fs_regex;
         self.search.show_replace = false;
         self.search.refresh(&self.text);
         // Prefer the match on the exact line: find the first match at
@@ -2816,7 +3395,7 @@ impl OpenMdApp {
         }
         self.search.open = true;
         self.jump_to_current_match();
-        self.status_msg = self.tf("msg.opened", &[&m.path.display().to_string()]);
+        self.status_msg = self.tf("msg.opened", &[&m.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| m.path.display().to_string())]);
     }
 
     /// Word/char/line stats, cached against `text_version` so a large
@@ -2884,11 +3463,70 @@ impl OpenMdApp {
                     words,
                     chars: adj(base.chars, old.chars, new.chars),
                     lines: adj(base.lines, old.lines, new.lines),
-                    reading_minutes: words as f64 / 200.0,
+                    reading_minutes: words as f64 / self.config.reading_speed_wpm.max(1) as f64,
                 };
             }
         }
         base
+    }
+
+
+    /// Words in the current selection (document selection,
+    /// block-editor selection, source selection, or Preview
+    /// Select All), for the status bar's "selected / total"
+    /// label (Typora, F-08). Same counting口径 as the total.
+    /// `None` when nothing (or only a caret) is selected.
+    pub fn selected_word_count(&mut self) -> Option<usize> {
+        // (slice, cache key): the version components change on
+        // any document/source edit; edit_buf has no version, so
+        // its length + the selection range key the editor case
+        // (typing changes one of them; a same-length in-place
+        // swap inside the selection is the accepted stale case,
+        // refreshed on the next selection change).
+        let (slice, key): (&str, (usize, usize, u64)) =
+            if let Some(range) = self.doc_sel_range() {
+                (
+                    &self.text[range.clone()],
+                    (range.start, range.end, self.text_version),
+                )
+            } else if self.preview_select_all && self.editing.is_none() {
+                (
+                    &self.text[..],
+                    (0, self.text.len(), self.text_version ^ 0x5e1ec7),
+                )
+            } else if self.editing.is_some() || self.editing_placeholder {
+                let range = self.edit_cursor.clone()?;
+                if range.start >= range.end || range.end > self.edit_buf.len() {
+                    return None;
+                }
+                (
+                    &self.edit_buf[range.clone()],
+                    (
+                        range.start,
+                        range.end,
+                        (self.edit_buf.len() as u64) << 32 | self.text_version,
+                    ),
+                )
+            } else if matches!(self.view, ViewMode::Source | ViewMode::Split) {
+                let range = self.source_sel.clone()?;
+                if range.start >= range.end || range.end > self.source_buf.len() {
+                    return None;
+                }
+                (
+                    &self.source_buf[range.clone()],
+                    (range.start, range.end, self.source_version),
+                )
+            } else {
+                return None;
+            };
+        if let Some((k, words)) = self.sel_words_cache {
+            if k == key {
+                return Some(words);
+            }
+        }
+        let words = compute_doc_stats(slice).words;
+        self.sel_words_cache = Some((key, words));
+        Some(words)
     }
 
     /// `source_buf != text`, cached by (source_version,
@@ -3097,6 +3735,7 @@ impl OpenMdApp {
                                 zoom,
                                 line_numbers,
                                 self.line_height_mult(),
+                                self.theme.heading_scale,
                             ) + crate::virtual_list::BLOCK_GAP_PX
                         })
                         .collect();
@@ -3380,10 +4019,11 @@ impl OpenMdApp {
         let zoom = self.zoom;
         let line_numbers = self.config.code_line_numbers;
         let line_height = self.line_height_mult();
+        let heading_scale = self.theme.heading_scale;
         let blocks = &self.parsed.blocks;
         let estimate = |b: &openmd_markdown::Block| {
             crate::virtual_list::estimate_block_height(
-                b, avail_w, font_size, zoom, line_numbers, line_height,
+                b, avail_w, font_size, zoom, line_numbers, line_height, heading_scale,
             ) + crate::virtual_list::BLOCK_GAP_PX
         };
         // Estimating every block of a large document walks all its
@@ -3419,22 +4059,9 @@ impl OpenMdApp {
         };
         crate::virtual_list::build_prefix_into(&self.virt_heights, &mut self.virt_prefix);
         self.virt_last_rebuild = Some(std::time::Instant::now());
-        self.virt_footnote_est = if self.parsed.footnotes.is_empty() {
-            0.0
-        } else {
-            let size = font_size * zoom;
-            let mut h = 24.0; // separator + "Footnotes" label
-            let mut seen_labels = std::collections::HashSet::new();
-            for f in self
-                .parsed
-                .footnotes
-                .iter()
-                .filter(|f| seen_labels.insert(f.label.clone()))
-            {
-                h += crate::virtual_list::spans_height(&f.spans, avail_w, size - 1.0, self.line_height_mult()) + 4.0;
-            }
-            h
-        };
+        // Footnote definitions render in place (R3 D-49), so
+        // there is no end-of-document section to reserve.
+        self.virt_footnote_est = 0.0;
         self.virt_key = key;
     }
 
@@ -3447,11 +4074,154 @@ impl OpenMdApp {
     // -- document mutation ---------------------------------------------------
 
     fn push_undo(&mut self) {
+        if self.undo_coalesce {
+            self.redo_stack.clear();
+            return;
+        }
+        // Typing-burst coalescing (F-11): the first typing
+        // commit of a burst pushes the pre-burst snapshot and
+        // opens the burst; later typing commits (structural
+        // re-entry, source debounce, blur/save flush, the
+        // flush inside undo itself) coalesce into that step
+        // while keystrokes are recent, so one Ctrl+Z removes
+        // the whole burst. A discrete command commit closes
+        // the burst and is its own step.
+        if self.typing_commit {
+            let recent = self
+                .last_typing_commit
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
+            if self.typing_burst_open && recent {
+                self.redo_stack.clear();
+                return;
+            }
+            if !self.burst_checkpoints.is_empty() {
+                // F-11: a pause checkpoint is the intermediate
+                // undo state for this commit (drained below);
+                // pushing the pre-commit text too left a stray
+                // step (the first character committed by the
+                // placeholder switch, `f`) between the checkpoint
+                // and the pre-burst snapshot.
+                self.typing_burst_open = true;
+                self.redo_stack.clear();
+                return;
+            }
+            self.typing_burst_open = true;
+        } else {
+            self.typing_burst_open = false;
+            // A discrete command that did not flush typing
+            // first supersedes pause checkpoints (they name
+            // an uncommitted state this commit overwrites).
+            self.burst_checkpoints.clear();
+        }
         if self.undo_stack.last().map(|t| t.as_str()) != Some(self.text.as_str()) {
             self.undo_stack.push(self.text.clone());
             trim_snapshot_stack(&mut self.undo_stack);
         }
         self.redo_stack.clear();
+    }
+
+    /// Run `f` as a typing commit for push_undo coalescing.
+    fn as_typing_commit<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.typing_commit;
+        self.typing_commit = true;
+        let out = f(self);
+        self.typing_commit = prev;
+        out
+    }
+
+    /// Record a keystroke-level edit for undo coalescing
+    /// (see `last_typing_commit`).
+    pub fn note_typing(&mut self) {
+        self.last_typing_commit = Some(Instant::now());
+    }
+
+    /// Typing pause that ends an undo burst (F-11). Typora
+    /// undoes a fast-typed sentence whole, but a burst after
+    /// a multi-second pause is its own step (measured: 3 s
+    /// and 6 s pauses split; 25 ms/key typing does not).
+    pub const TYPING_BURST_PAUSE: Duration = Duration::from_millis(1000);
+
+    /// The document text as it would commit right now,
+    /// including uncommitted editor buffers. Used for undo
+    /// burst checkpoints (F-11) without disturbing the
+    /// editing session the way a flush would.
+    fn committed_effective_text(&self) -> String {
+        if self.editing_placeholder {
+            return self.edit_buf.clone();
+        }
+        match self.view {
+            ViewMode::Source | ViewMode::Split => self.source_buf.clone(),
+            ViewMode::Preview => match self.edit_commit_plan() {
+                Some((range, new_source)) => {
+                    let mut out =
+                        String::with_capacity(self.text.len() + new_source.len());
+                    out.push_str(&self.text[..range.start]);
+                    out.push_str(&new_source);
+                    out.push_str(&self.text[range.end..]);
+                    out
+                }
+                None => self.text.clone(),
+            },
+        }
+    }
+
+    /// Close the current typing burst if typing paused long
+    /// enough (F-11). Called at the top of every frame,
+    /// before shortcuts/rendering consume the event that
+    /// woke the app, so the checkpoint is the exact
+    /// pre-pause state even when no frame ran during the
+    /// pause itself. The uncommitted buffer stays open; the
+    /// checkpoint lands on the undo stack at the next typing
+    /// commit.
+    pub fn checkpoint_typing_burst_if_paused(&mut self) {
+        let Some(last) = self.last_typing_commit else {
+            return;
+        };
+        if last.elapsed() < Self::TYPING_BURST_PAUSE {
+            return;
+        }
+        let effective = self.committed_effective_text();
+        if effective != self.text
+            && self.burst_checkpoints.last() != Some(&effective)
+        {
+            self.burst_checkpoints.push(effective);
+        }
+        self.typing_burst_open = false;
+        self.last_typing_commit = None;
+    }
+
+    /// After a typing commit applied its text, push any
+    /// pause checkpoints as intermediate undo states (F-11),
+    /// oldest first. A checkpoint equal to the just-committed
+    /// text is not a prior state (undo right after the pause
+    /// must step over the burst, not land back on it), and
+    /// duplicates of the stack top are skipped.
+    fn drain_burst_checkpoints(&mut self, pre_commit: &str) {
+        if !self.typing_commit || self.burst_checkpoints.is_empty() {
+            return;
+        }
+        let checkpoints = std::mem::take(&mut self.burst_checkpoints);
+        let mut pushed = false;
+        for cp in checkpoints {
+            if cp != self.text
+                && self.undo_stack.last().map(|t| t.as_str()) != Some(cp.as_str())
+            {
+                self.undo_stack.push(cp);
+                trim_snapshot_stack(&mut self.undo_stack);
+                pushed = true;
+            }
+        }
+        if !pushed
+            && pre_commit != self.text
+            && self.undo_stack.last().map(|t| t.as_str()) != Some(pre_commit)
+        {
+            // Every checkpoint equalled the committed text (undo
+            // right after the pause): push_undo skipped its
+            // snapshot because checkpoints were pending, so the
+            // pre-commit state is the step to land on.
+            self.undo_stack.push(pre_commit.to_string());
+            trim_snapshot_stack(&mut self.undo_stack);
+        }
     }
 
     /// Mirror an edit into the core `Document`. The app's own
@@ -3533,10 +4303,18 @@ impl OpenMdApp {
 
     /// The single commit path for source edits.
     pub fn commit_range(&mut self, range: Range<usize>, new: &str) {
+        if self.read_only {
+            self.status_msg = self.t("msg.read_only_blocked");
+            return;
+        }
         if range.start > range.end || range.end > self.text.len() {
             return;
         }
         if self.text.get(range.clone()) == Some(new) {
+            // No net change (typed, paused, deleted back):
+            // pause checkpoints are still prior undo states.
+            let pre = self.text.clone();
+            self.drain_burst_checkpoints(&pre);
             return;
         }
         self.preview_select_all = false;
@@ -3553,10 +4331,13 @@ impl OpenMdApp {
         self.sync_source_buf_to_text();
         self.reparse_after_edit(&old_text);
         self.restore_table_widths(captured);
+        self.drain_burst_checkpoints(&old_text);
     }
 
     fn commit_whole(&mut self, new_text: &str) {
         if new_text == self.text {
+            let pre = self.text.clone();
+            self.drain_burst_checkpoints(&pre);
             return;
         }
         self.commit_whole_owned(new_text.to_string(), false);
@@ -3570,6 +4351,10 @@ impl OpenMdApp {
     /// path cloned a large document four times per debounce
     /// commit (v18).
     fn commit_whole_owned(&mut self, new_text: String, keep_source_buf: bool) {
+        if self.read_only {
+            self.status_msg = self.t("msg.read_only_blocked");
+            return;
+        }
         if new_text == self.text {
             return;
         }
@@ -3589,6 +4374,7 @@ impl OpenMdApp {
         }
         self.reparse_after_edit(&old_text);
         self.restore_table_widths(captured);
+        self.drain_burst_checkpoints(&old_text);
     }
 
     // -- block editing -------------------------------------------------------
@@ -3665,6 +4451,15 @@ impl OpenMdApp {
     }
 
     pub fn start_editing(&mut self, idx: usize) {
+        if self.read_only {
+            // Read-only mode: focus/selection still work, but no
+            // block editor opens, so typing cannot mutate the
+            // document (commit_range alone was not enough: the
+            // edit buffer rendered the typed text).
+            self.focus_block = Some(idx);
+            self.status_msg = self.t("msg.read_only_blocked");
+            return;
+        }
         // Clicking another block while one is being edited commits
         // the in-progress edit first: a click is a blur, not a
         // cancel. (Without this, the edit is silently discarded,
@@ -3674,6 +4469,13 @@ impl OpenMdApp {
             return;
         };
         let block = self.parsed.blocks[idx].clone();
+        // F-27: compile the fence language's highlight regexes
+        // in the background while the user types in the code
+        // block, so the Down-exit frame that first renders it
+        // does not stall and swallow the next keystrokes.
+        if let openmd_markdown::BlockKind::CodeBlock { lang } = &block.kind {
+            crate::render::warm_code_language(lang.as_deref().unwrap_or("text"));
+        }
         self.edit_surface = EditSurface::Preview;
         self.preview_select_all = false;
         self.doc_sel = None;
@@ -3682,55 +4484,80 @@ impl OpenMdApp {
         self.focus_block = Some(idx);
         self.editing_range = block.source_start..block.source_end;
         self.edit_buf = block.source.clone();
+        // Typing transforms diff against prev_edit_buf: a stale
+        // value from the previous block/session silently
+        // disabled auto-pair skip-over and Enter continuation
+        // for the first keystroke after every block switch or
+        // save-reopen (stray `]` / `)`).
+        self.prev_edit_buf = self.edit_buf.clone();
         self.edit_just_started = true;
         self.edit_cursor = None;
         self.pending_edit_cursor = None;
     }
 
     pub fn commit_edit(&mut self) {
-        self.completion = None;
-        if let Some(idx) = self.editing.take() {
-            let mut range = self.editing_range.clone();
-            let mut new_source = self.edit_buf.clone();
-            self.edit_buf.clear();
-            // Trailing blank paragraphs are separators, not
-            // content: heading Enter appends "\n\n" to start a
-            // new paragraph, and committing without typing used
-            // to dirty the document with two extra blank lines
-            // (v17 review I3). Verbatim blocks (code/math/diagram)
-            // keep their trailing blank lines — inside an unclosed
-            // fence they are content.
-            let verbatim = matches!(
-                self.parsed.blocks.get(idx).map(|b| &b.kind),
-                Some(
-                    openmd_markdown::BlockKind::CodeBlock { .. }
-                        | openmd_markdown::BlockKind::Diagram { .. }
-                        | openmd_markdown::BlockKind::Math { .. }
-                )
-            );
-            if !verbatim {
-                new_source = normalize_commit_source(
-                    &self.text[range.clone()],
-                    &new_source,
-                );
-            }
-            if new_source.trim().is_empty()
-                && !self.text[range.clone()].trim().is_empty()
+        self.as_typing_commit(|s| s.commit_edit_inner());
+    }
+
+    /// What committing the open block editor would write:
+    /// the (possibly separator-extended) range and the
+    /// normalized new source. Shared by `commit_edit_inner`
+    /// and the undo-checkpoint `committed_effective_text` (F-11), so a
+    /// checkpoint is byte-identical to a real commit.
+    fn edit_commit_plan(&self) -> Option<(Range<usize>, String)> {
+        let idx = self.editing?;
+        let mut range = self.editing_range.clone();
+        if range.start > range.end || range.end > self.text.len() {
+            return None;
+        }
+        let mut new_source = self.edit_buf.clone();
+        // Trailing blank paragraphs are separators, not
+        // content: heading Enter appends "\n\n" to start a
+        // new paragraph, and committing without typing used
+        // to dirty the document with two extra blank lines
+        // (v17 review I3). Verbatim blocks (code/math/diagram)
+        // keep their trailing blank lines — inside an unclosed
+        // fence they are content.
+        let verbatim = matches!(
+            self.parsed.blocks.get(idx).map(|b| &b.kind),
+            Some(
+                openmd_markdown::BlockKind::CodeBlock { .. }
+                    | openmd_markdown::BlockKind::Diagram { .. }
+                    | openmd_markdown::BlockKind::Math { .. }
+            )
+        );
+        if !verbatim {
+            new_source =
+                normalize_commit_source(&self.text[range.clone()], &new_source);
+        }
+        if new_source.trim().is_empty()
+            && !self.text[range.clone()].trim().is_empty()
+        {
+            // Deleting a block's text also removes one of the
+            // blank-line separators around it; otherwise
+            // "A\n\nP\n\nB" became "A\n\n\n\nB" (three
+            // blank lines where the paragraph was).
+            new_source = String::new();
+            if self.text[range.end..].starts_with("\n\n") {
+                range.end += 2;
+            } else if range.start >= 2
+                && self.text[..range.start].ends_with("\n\n")
             {
-                // Deleting a block's text also removes one of the
-                // blank-line separators around it; otherwise
-                // "A\n\nP\n\nB" became "A\n\n\n\nB" (three
-                // blank lines where the paragraph was).
-                new_source = String::new();
-                if self.text[range.end..].starts_with("\n\n") {
-                    range.end += 2;
-                } else if range.start >= 2
-                    && self.text[..range.start].ends_with("\n\n")
-                {
-                    range.start -= 2;
-                }
+                range.start -= 2;
             }
-            self.commit_range(range, &new_source);
+        }
+        Some((range, new_source))
+    }
+
+    fn commit_edit_inner(&mut self) {
+        self.completion = None;
+        if self.editing.is_some() {
+            let plan = self.edit_commit_plan();
+            self.editing = None;
+            self.edit_buf.clear();
+            if let Some((range, new_source)) = plan {
+                self.commit_range(range, &new_source);
+            }
         }
     }
 
@@ -3789,7 +4616,7 @@ impl OpenMdApp {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
             {
                 let items: Vec<(String, String)> =
-                    openmd_markdown::emoji_suggestions(query, 8)
+                    if self.config.emoji_completion { openmd_markdown::emoji_suggestions(query, 5) } else { Vec::new() }
                         .into_iter()
                         .map(|(name, emoji)| {
                             (format!("{emoji} :{name}:"), emoji.to_string())
@@ -3889,6 +4716,7 @@ impl OpenMdApp {
     /// not write past the first heading. The block editor stays
     /// open with a blank line appended; committing later splits
     /// heading and paragraph into separate blocks.
+    #[cfg(test)]
     pub fn heading_enter_new_paragraph(&mut self) {
         // Split at the cursor: text after it becomes the new
         // paragraph (the newline the TextEdit just inserted sits at
@@ -3902,9 +4730,23 @@ impl OpenMdApp {
         let pos = floor_char_boundary(&buf, pos);
         let head = buf[..pos].trim_end_matches('\n');
         let tail = buf[pos..].trim_start_matches('\n');
-        self.edit_buf = format!("{head}\n\n{tail}");
+        // Mid-heading split: the tail keeps the heading level
+        // (Typora, F-29), mirroring `enter_preview_transform`.
+        let hashes = head.trim_start().bytes().take_while(|b| *b == b'#').count();
+        let (marker, tail) = if !tail.trim().is_empty()
+            && (1..=6).contains(&hashes)
+            && head.trim_start()[hashes..].trim().len() > 0
+        {
+            (
+                format!("{} ", "#".repeat(hashes)),
+                tail.strip_prefix(' ').unwrap_or(tail),
+            )
+        } else {
+            (String::new(), tail)
+        };
+        self.edit_buf = format!("{head}\n\n{marker}{tail}");
         self.prev_edit_buf = self.edit_buf.clone();
-        let cursor_byte = head.len() + 2;
+        let cursor_byte = head.len() + 2 + marker.len();
         self.edit_cursor = Some(cursor_byte..cursor_byte);
         self.pending_edit_cursor = Some(egui::text::CCursorRange::one(
             egui::text::CCursor::new(self.edit_buf[..cursor_byte].chars().count()),
@@ -4042,7 +4884,7 @@ impl OpenMdApp {
             self.editing_placeholder = false;
             self.edit_buf.clear();
             if buf != self.text {
-                self.commit_whole(&buf);
+                self.as_typing_commit(|s| s.commit_whole(&buf));
             }
             return;
         }
@@ -4056,15 +4898,150 @@ impl OpenMdApp {
         }
     }
 
-    /// Flush, but keep the user editing the same block afterwards
-    /// (save / export while typing must not kick them out of the
-    /// editor or move the cursor).
+    /// Flush, but keep the user editing at the same document
+    /// offset afterwards (save / export while typing must not
+    /// kick them out of the editor or move the cursor). The
+    /// resume point is a document offset, not the old block
+    /// index: the edit buffer may span several blocks by now
+    /// (heading + paragraphs typed in one session), and
+    /// reopening the old index put the cursor back in the
+    /// heading, so post-save typing landed in the title.
     pub fn flush_pending_edits_preserving(&mut self) {
-        let resume = self.editing.map(|idx| (idx, self.edit_cursor.clone()));
+        let resume = self.editing.map(|_| {
+            let cursor = self
+                .edit_cursor
+                .clone()
+                .unwrap_or(self.edit_buf.len()..self.edit_buf.len());
+            let core_len = self.edit_buf.trim_end_matches(['\n', '\r']).len();
+            let trailing_blank = cursor.start >= core_len
+                && cursor.start == cursor.end
+                && self.edit_buf[core_len..].contains("\n\n");
+            (
+                self.editing_range.start + cursor.start.min(self.edit_buf.len()),
+                self.editing_range.start + cursor.end.min(self.edit_buf.len()),
+                trailing_blank.then_some(self.editing_range.start + core_len),
+            )
+        });
         self.flush_pending_edits();
-        if let Some((idx, cursor)) = resume {
-            self.reopen_editing(idx, cursor);
+        if let Some((start, end, trailing_core)) = resume {
+            if let Some(core_offset) = trailing_core {
+                // Cursor sat in the not-yet-typed paragraph
+                // below the block (trailing blank lines the
+                // commit normalized away): restore that state
+                // so typing continues in the new paragraph,
+                // not appended to the block above.
+                self.enter_editing_at_offset(core_offset);
+                if self.editing.is_some() {
+                    self.edit_buf.push_str("\n\n");
+                    self.prev_edit_buf = self.edit_buf.clone();
+                    let byte = self.edit_buf.len();
+                    self.edit_cursor = Some(byte..byte);
+                    self.pending_edit_cursor =
+                        Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(
+                                self.edit_buf.chars().count(),
+                            ),
+                        ));
+                    return;
+                }
+            }
+            self.enter_editing_at_offset(start);
+            if self.editing.is_some() && end > start {
+                let rel_end = end
+                    .saturating_sub(self.editing_range.start)
+                    .min(self.edit_buf.len());
+                let rel_start = start
+                    .saturating_sub(self.editing_range.start)
+                    .min(rel_end);
+                self.edit_cursor = Some(rel_start..rel_end);
+                self.pending_edit_cursor =
+                    Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(
+                            self.edit_buf[..rel_start].chars().count(),
+                        ),
+                        egui::text::CCursor::new(
+                            self.edit_buf[..rel_end].chars().count(),
+                        ),
+                    ));
+            }
         }
+    }
+
+    /// Coarse block-kind category for structural-change
+    /// detection: typing a code language or a callout title
+    /// must not count as a kind change.
+    fn coarse_kind(kind: &openmd_markdown::BlockKind) -> u8 {
+        use openmd_markdown::BlockKind::*;
+        match kind {
+            Paragraph => 0,
+            Heading(_) => 1,
+            BlockQuote => 2,
+            List { .. } => 3,
+            CodeBlock { .. } => 4,
+            Table => 5,
+            Hr => 6,
+            FootnoteDef { .. } => 7,
+            Yaml => 8,
+            Toc => 9,
+            Html => 10,
+            Math { .. } => 11,
+            Diagram { .. } => 12,
+            Callout { .. } => 13,
+            DefinitionList => 14,
+        }
+    }
+
+    /// After a typing change in the block editor, commit and
+    /// re-enter at the cursor when the buffer's structure no
+    /// longer matches the block being edited: it now parses
+    /// as several blocks (heading + paragraph, list + task
+    /// list, hr + toc…) or as a different kind (`# ` made a
+    /// heading, `- ` a list, `| A | B |` + Enter a table,
+    /// ``` a code block). Without this the whole session
+    /// stayed in the first block's editor — later lines
+    /// rendered at heading size, Enter kept applying the
+    /// first block's rules, and list/quote continuation
+    /// corrupted the text. Returns true when it committed
+    /// (the caller must stop rendering the old editor).
+    pub fn maybe_commit_structural_edit(&mut self, cursor_byte: usize) -> bool {
+        let Some(idx) = self.editing else {
+            return false;
+        };
+        if self.edit_buf.trim().is_empty() || self.edit_buf.len() > 256 * 1024 {
+            return false;
+        }
+        // Cursor in a trailing blank paragraph: nothing to
+        // commit yet — keep the buffer until real text lands
+        // there (committing now would normalize the blank
+        // paragraph away and strand the cursor).
+        let core_len = self.edit_buf.trim_end_matches(['\n', '\r']).len();
+        if cursor_byte >= core_len
+            && self.edit_buf[core_len..].contains("\n\n")
+        {
+            return false;
+        }
+        let Some(orig_kind) = self
+            .parsed
+            .blocks
+            .get(idx)
+            .map(|b| Self::coarse_kind(&b.kind))
+        else {
+            return false;
+        };
+        let parsed = openmd_markdown::parse(&self.edit_buf, &self.ext);
+        let structural = parsed.blocks.len() > 1
+            || parsed
+                .blocks
+                .first()
+                .is_some_and(|b| Self::coarse_kind(&b.kind) != orig_kind);
+        if !structural {
+            return false;
+        }
+        let offset = self.editing_range.start + cursor_byte.min(self.edit_buf.len());
+        self.commit_edit();
+        self.last_typing_commit = Some(Instant::now());
+        self.enter_editing_at_offset(offset);
+        true
     }
 
     /// Reopen the block editor at `idx` (clamped to the block list)
@@ -4105,11 +5082,12 @@ impl OpenMdApp {
     /// document is not dirtied by merely showing the placeholder —
     /// this only runs on an explicit keystroke/shortcut.
     pub fn begin_empty_edit(&mut self, initial: &str, cursor_byte: usize) {
+        self.last_typing_commit = Some(Instant::now());
         self.editing_placeholder = false;
         self.edit_buf.clear();
         if initial != self.text {
             let initial = initial.to_string();
-            self.commit_whole(&initial);
+            self.as_typing_commit(|s| s.commit_whole(&initial));
         }
         if !self.parsed.blocks.is_empty() {
             self.start_editing(0);
@@ -4312,6 +5290,119 @@ impl OpenMdApp {
         matches!(self.view, ViewMode::Source | ViewMode::Split)
     }
 
+    /// Set the block-editor selection (byte range) and queue it
+    /// for the widget. Every programmatic edit that rewrites
+    /// `edit_buf` must go through this (or set both fields):
+    /// a stale `edit_cursor` made the next format shortcut
+    /// wrap a shifted slice and corrupt the source
+    /// (`**word**` + Ctrl+I wrapped `**wo`).
+    fn set_edit_selection(&mut self, start: usize, end: usize) {
+        let start = floor_char_boundary(&self.edit_buf, start.min(self.edit_buf.len()));
+        let end = floor_char_boundary(&self.edit_buf, end.min(self.edit_buf.len()));
+        let (start, end) = (start.min(end), start.max(end));
+        self.edit_cursor = Some(start..end);
+        self.pending_edit_cursor = Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(self.edit_buf[..start].chars().count()),
+            egui::text::CCursor::new(self.edit_buf[..end].chars().count()),
+        ));
+        self.prev_edit_buf = self.edit_buf.clone();
+    }
+
+    /// If `kind`'s markers already surround `s..e` in `buf`,
+    /// the marker lengths to remove to toggle it off. Star
+    /// runs are counted, not just suffix-matched: Ctrl+I on
+    /// `**word**` (bold only, run 2) must add italic, while
+    /// Ctrl+I on `***word***` (run 3) removes it; Ctrl+B on
+    /// either run >= 2 removes bold.
+    fn format_unwrap_lens(
+        buf: &str,
+        s: usize,
+        e: usize,
+        kind: FormatKind,
+    ) -> Option<(usize, usize)> {
+        let run = |ch: u8| -> (usize, usize) {
+            let before = buf.as_bytes()[..s]
+                .iter()
+                .rev()
+                .take_while(|b| **b == ch)
+                .count();
+            let after = buf.as_bytes()[e..]
+                .iter()
+                .take_while(|b| **b == ch)
+                .count();
+            (before, after)
+        };
+        match kind {
+            FormatKind::Bold => {
+                let (b, a) = run(b'*');
+                (b >= 2 && a >= 2).then_some((2, 2))
+            }
+            FormatKind::Italic => {
+                let (b, a) = run(b'*');
+                (b % 2 == 1 && a % 2 == 1).then_some((1, 1))
+            }
+            FormatKind::Strikethrough => {
+                let (b, a) = run(b'~');
+                (b >= 2 && a >= 2).then_some((2, 2))
+            }
+            FormatKind::Subscript => {
+                let (b, a) = run(b'~');
+                (b % 2 == 1 && a % 2 == 1).then_some((1, 1))
+            }
+            FormatKind::Highlight => {
+                let (b, a) = run(b'=');
+                (b >= 2 && a >= 2).then_some((2, 2))
+            }
+            FormatKind::Code => {
+                let (b, a) = run(b'`');
+                (b >= 1 && a >= 1).then_some((1, 1))
+            }
+            FormatKind::Superscript => {
+                let (b, a) = run(b'^');
+                (b >= 1 && a >= 1).then_some((1, 1))
+            }
+            FormatKind::InlineMath => {
+                // Single `$` only: `$$...$$` is a math block,
+                // not an inline wrap to toggle off.
+                let (b, a) = run(b'$');
+                (b % 2 == 1 && a % 2 == 1).then_some((1, 1))
+            }
+            FormatKind::Underline => {
+                (buf[..s].ends_with("<u>") && buf[e..].starts_with("</u>"))
+                    .then_some((3, 4))
+            }
+            FormatKind::Comment => {
+                // `<!-- word -->` (markers() adds the spaces) and
+                // the spaceless `<!--word-->` both toggle off;
+                // prefer the longer spaced form so no stray
+                // spaces are left behind.
+                let open = if buf[..s].ends_with("<!-- ") {
+                    5
+                } else if buf[..s].ends_with("<!--") {
+                    4
+                } else {
+                    return None;
+                };
+                let close = if buf[e..].starts_with(" -->") {
+                    4
+                } else if buf[e..].starts_with("-->") {
+                    3
+                } else {
+                    return None;
+                };
+                Some((open, close))
+            }
+            FormatKind::Link => {
+                if buf[..s].ends_with('[') && buf[e..].starts_with("](") {
+                    if let Some(close) = buf[e + 2..].find(')') {
+                        return Some((1, 2 + close + 1));
+                    }
+                }
+                None
+            }
+        }
+    }
+
     /// Apply a format to the focused block's whole inline content
     /// (non-editing state: block selected, source editor not open).
     fn apply_format_to_focus_block(&mut self, kind: FormatKind) {
@@ -4345,10 +5436,89 @@ impl OpenMdApp {
             let (s, e) = (s.min(self.edit_buf.len()), e.min(self.edit_buf.len()));
             if s == e {
                 self.edit_buf = crate::util::clear_block_source(&self.edit_buf.clone());
+                let pos = s.min(self.edit_buf.len());
+                self.set_edit_selection(pos, pos);
             } else {
+                // The selection is usually the inner text with
+                // markers outside it (`~~<u>***word***</u>~~`
+                // with `word` selected): expand over every
+                // surrounding marker pair first, or clearing
+                // only the inner slice leaves all markers.
+                let (mut s, mut e) = (s, e);
+                loop {
+                    let mut expanded = false;
+                    for kind in [
+                        FormatKind::Bold,
+                        FormatKind::Italic,
+                        FormatKind::Strikethrough,
+                        FormatKind::Underline,
+                        FormatKind::Code,
+                        FormatKind::Highlight,
+                        FormatKind::Superscript,
+                        FormatKind::Subscript,
+                        FormatKind::Comment,
+                        FormatKind::Link,
+                    ] {
+                        if let Some((ol, cl)) =
+                            Self::format_unwrap_lens(&self.edit_buf, s, e, kind)
+                        {
+                            s -= ol;
+                            e += cl;
+                            expanded = true;
+                        }
+                    }
+                    if !expanded {
+                        break;
+                    }
+                }
                 let cleaned = crate::util::clear_inline_format(&self.edit_buf[s..e]);
+                let cleaned_len = cleaned.len();
                 self.edit_buf.replace_range(s..e, &cleaned);
+                self.set_edit_selection(s, s + cleaned_len);
             }
+            return;
+        }
+        if self.preview_select_all || self.doc_sel_range().is_some() {
+            let range = if self.preview_select_all {
+                0..self.text.len()
+            } else {
+                self.doc_sel_range().unwrap()
+            };
+            // Expand over surrounding markers like the editor
+            // path, then clean the slice.
+            let (mut s, mut e) = (range.start, range.end);
+            loop {
+                let mut expanded = false;
+                for kind in [
+                    FormatKind::Bold,
+                    FormatKind::Italic,
+                    FormatKind::Strikethrough,
+                    FormatKind::Underline,
+                    FormatKind::Code,
+                    FormatKind::Highlight,
+                    FormatKind::Comment,
+                    FormatKind::Link,
+                ] {
+                    if let Some((ol, cl)) =
+                        Self::format_unwrap_lens(&self.text, s, e, kind)
+                    {
+                        s -= ol;
+                        e += cl;
+                        expanded = true;
+                    }
+                }
+                if !expanded {
+                    break;
+                }
+            }
+            let cleaned = crate::util::clear_inline_format(&self.text[s..e]);
+            let cleaned_len = cleaned.len();
+            self.preview_select_all = false;
+            self.commit_range(s..e, &cleaned);
+            self.doc_sel = Some(crate::docsel::DocSelection {
+                anchor: s,
+                focus: s + cleaned_len,
+            });
             return;
         }
         let Some(idx) = self.format_target_block() else {
@@ -4373,7 +5543,15 @@ impl OpenMdApp {
             return;
         }
         if self.editing.is_some() {
-            self.edit_buf = crate::util::toggle_list_source(&self.edit_buf.clone(), ordered);
+            // On a quote block the list shortcut toggles a
+            // list inside the quote (Typora `> - text`),
+            // never nesting `- > text` or dropping the quote.
+            let src = self.edit_buf.clone();
+            self.edit_buf = self.apply_list_style(
+                crate::util::toggle_list_in_quote(&src, ordered)
+                    .unwrap_or_else(|| crate::util::toggle_list_source(&src, ordered)),
+                ordered,
+            );
             self.commit_edit();
             return;
         }
@@ -4382,7 +5560,12 @@ impl OpenMdApp {
             return;
         };
         let block = self.parsed.blocks[idx].clone();
-        let new_source = crate::util::toggle_list_source(&block.source, ordered);
+        let new_source = self.apply_list_style(
+            crate::util::toggle_list_in_quote(&block.source, ordered).unwrap_or_else(|| {
+                crate::util::toggle_list_source(&block.source, ordered)
+            }),
+            ordered,
+        );
         if new_source != block.source {
             self.commit_range(block.source_start..block.source_end, &new_source);
             self.focus_block = Some(idx);
@@ -4405,10 +5588,31 @@ impl OpenMdApp {
             return;
         }
         if self.editing.is_none() {
+            if self.preview_select_all && self.doc_sel.is_none() {
+                self.preview_select_all = false;
+                self.doc_sel = Some(crate::docsel::DocSelection {
+                    anchor: 0,
+                    focus: self.text.len(),
+                });
+            }
             // Cross-block selection: wrap the selected source
             // range and keep it selected (Typora Ctrl+B on a
             // multi-block selection).
             if let Some(range) = self.doc_sel_range() {
+                // Select-all includes the trailing newline;
+                // markers must hug the text, not the newline
+                // (`**word**\n`, never `**word\n**`).
+                let range = {
+                    let mut a = range.start;
+                    let mut b = range.end;
+                    while a < b && self.text[a..].starts_with(|c: char| c.is_whitespace()) {
+                        a += self.text[a..].chars().next().unwrap().len_utf8();
+                    }
+                    while b > a && self.text[..b].ends_with(|c: char| c.is_whitespace()) {
+                        b -= self.text[..b].chars().next_back().unwrap().len_utf8();
+                    }
+                    if a < b { a..b } else { range }
+                };
                 // Multi-block selection: format per block/line
                 // (Typora bolds each block; wrapping the raw range
                 // made `**Alpha\n\nBeta**`, which renders
@@ -4461,12 +5665,71 @@ impl OpenMdApp {
                     return;
                 }
                 let (open, close) = kind.markers();
+                if let Some((ol, cl)) = Self::format_unwrap_lens(
+                    &self.text,
+                    range.start,
+                    range.end,
+                    kind,
+                ) {
+                    let inner = self.text[range.clone()].to_string();
+                    let inner_len = inner.len();
+                    self.commit_range(
+                        range.start - ol..range.end + cl,
+                        &inner,
+                    );
+                    self.doc_sel = Some(crate::docsel::DocSelection {
+                        anchor: range.start - ol,
+                        focus: range.start - ol + inner_len,
+                    });
+                    return;
+                }
+                // Stacked formats wrap outside existing markers.
+                let range = if matches!(kind, FormatKind::Link | FormatKind::Code) {
+                    range
+                } else {
+                    let (mut a, mut b) = (range.start, range.end);
+                    loop {
+                        let mut expanded = false;
+                        for other in [
+                            FormatKind::Bold,
+                            FormatKind::Italic,
+                            FormatKind::Strikethrough,
+                            FormatKind::Underline,
+                            FormatKind::Highlight,
+                            FormatKind::Superscript,
+                            FormatKind::Subscript,
+                            FormatKind::InlineMath,
+                        ] {
+                            if let Some((ol, cl)) =
+                                Self::format_unwrap_lens(&self.text, a, b, other)
+                            {
+                                a -= ol;
+                                b += cl;
+                                expanded = true;
+                            }
+                        }
+                        if !expanded {
+                            break;
+                        }
+                    }
+                    a..b
+                };
                 let selected = self.text[range.clone()].to_string();
                 let anchor = self.doc_sel.map(|s| s.anchor).unwrap_or(range.start);
                 self.commit_range(
                     range.clone(),
                     &format!("{open}{selected}{close}"),
                 );
+                if kind == FormatKind::Link {
+                    // Select the url placeholder for typing.
+                    let url_start =
+                        range.start + open.len() + selected.len() + 2;
+                    self.doc_sel = Some(crate::docsel::DocSelection {
+                        anchor: url_start,
+                        focus: url_start + 3,
+                    });
+                    return;
+                }
                 let shift = open.len();
                 self.doc_sel = Some(crate::docsel::DocSelection {
                     anchor: if anchor <= range.start {
@@ -4492,8 +5755,19 @@ impl OpenMdApp {
             .map(|r| (r.start, r.end))
             .unwrap_or_else(|| (self.edit_buf.len(), self.edit_buf.len()));
         let (s, e) = (s.min(self.edit_buf.len()), e.min(self.edit_buf.len()));
+        let (s, e) = {
+            let (mut a, mut b) = (s, e);
+            while a < b && self.edit_buf[a..].starts_with(|c: char| c.is_whitespace()) {
+                a += self.edit_buf[a..].chars().next().unwrap().len_utf8();
+            }
+            while b > a && self.edit_buf[..b].ends_with(|c: char| c.is_whitespace()) {
+                b -= self.edit_buf[..b].chars().next_back().unwrap().len_utf8();
+            }
+            if a < b { (a, b) } else { (s, e) }
+        };
         if s == e {
-            // No selection: insert markers and put the cursor between them.
+            // No selection: insert markers; cursor between them
+            // (link label selected so typing replaces it).
             let label = match kind {
                 FormatKind::Link => "link text",
                 _ => "",
@@ -4505,23 +5779,60 @@ impl OpenMdApp {
             buf.push_str(close);
             buf.push_str(&self.edit_buf[e..]);
             self.edit_buf = buf;
-            let mid = s + open.len() + label.len();
-            self.pending_edit_cursor = Some(egui::text::CCursorRange::one(
-                egui::text::CCursor::new(self.edit_buf[..mid].chars().count()),
-            ));
+            let label_start = s + open.len();
+            self.set_edit_selection(label_start, label_start + label.len());
+        } else if let Some((ol, cl)) =
+            Self::format_unwrap_lens(&self.edit_buf, s, e, kind)
+        {
+            // Selection is the inside of a wrapped span: toggle
+            // off, keeping the inner text selected.
+            let inner = self.edit_buf[s..e].to_string();
+            self.edit_buf.replace_range(s - ol..e + cl, &inner);
+            self.set_edit_selection(s - ol, e - ol);
         } else if self.edit_buf[s..e].starts_with(open)
             && self.edit_buf[s..e].ends_with(close)
             && e - s > open.len() + close.len()
+            && kind != FormatKind::Link
         {
-            // Already wrapped: toggle the format off.
-            let inner = self.edit_buf[s + open.len()..e - close.len()].to_string();
+            // Selection includes the markers: toggle off.
+            let inner =
+                self.edit_buf[s + open.len()..e - close.len()].to_string();
+            let inner_len = inner.len();
             self.edit_buf.replace_range(s..e, &inner);
-        } else if self.edit_buf[..s].ends_with(open) && self.edit_buf[e..].starts_with(close) {
-            // Selection is the inside of a wrapped span: unwrap.
-            let inner = self.edit_buf[s..e].to_string();
-            self.edit_buf
-                .replace_range(s - open.len()..e + close.len(), &inner);
+            self.set_edit_selection(s, s + inner_len);
         } else {
+            // Stacked formats wrap outside existing markers
+            // (Typora: `***word***` + Ctrl+U ->
+            // `<u>***word***</u>`, not `***<u>word</u>***`):
+            // expand the selection over surrounding marker
+            // pairs first. Link/code keep the literal selection.
+            let (mut s, mut e) = (s, e);
+            if !matches!(kind, FormatKind::Link | FormatKind::Code) {
+                loop {
+                    let mut expanded = false;
+                    for other in [
+                        FormatKind::Bold,
+                        FormatKind::Italic,
+                        FormatKind::Strikethrough,
+                        FormatKind::Underline,
+                        FormatKind::Highlight,
+                        FormatKind::Superscript,
+                        FormatKind::Subscript,
+                        FormatKind::InlineMath,
+                    ] {
+                        if let Some((ol, cl)) =
+                            Self::format_unwrap_lens(&self.edit_buf, s, e, other)
+                        {
+                            s -= ol;
+                            e += cl;
+                            expanded = true;
+                        }
+                    }
+                    if !expanded {
+                        break;
+                    }
+                }
+            }
             let mut buf = String::new();
             buf.push_str(&self.edit_buf[..s]);
             buf.push_str(open);
@@ -4529,12 +5840,72 @@ impl OpenMdApp {
             buf.push_str(close);
             buf.push_str(&self.edit_buf[e..]);
             self.edit_buf = buf;
+            if kind == FormatKind::Link {
+                // Select the `url` placeholder: typing the URL
+                // replaces it instead of shredding `[word](url)`
+                // from a stale selection.
+                let url_start = s + open.len() + (e - s) + 2;
+                self.set_edit_selection(url_start, url_start + 3);
+            } else {
+                // Keep the inner text selected so stacked
+                // formats wrap outside the previous markers.
+                self.set_edit_selection(s + open.len(), e + open.len());
+            }
         }
     }
 
     /// Change the editing/focused block (or source cursor line)
     /// into a heading of `level` (0 = paragraph). Structural blocks
     /// (code/diagram/table/list/quote/…) are refused.
+    /// Markdown syntax preferences: unordered marker / ordered
+    /// numbering style applied to a freshly toggled list.
+    pub fn apply_list_style(&self, src: String, ordered: bool) -> String {
+        if ordered {
+            if self.config.ordered_list_style == "ones" {
+                return src
+                    .lines()
+                    .map(|l| {
+                        let t = l.trim_start();
+                        let indent = &l[..l.len() - t.len()];
+                        let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+                        if digits > 0 && t[digits..].starts_with(". ") {
+                            format!("{indent}1. {}", &t[digits + 2..])
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            return src;
+        }
+        let marker = self.config.unordered_marker.as_str();
+        if marker == "-" {
+            return src;
+        }
+        src.lines()
+            .map(|l| {
+                let t = l.trim_start();
+                if let Some(rest) = t.strip_prefix("- ") {
+                    format!("{}{} {}", &l[..l.len() - t.len()], marker, rest)
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn apply_heading_style(&self, new: String, level: u8) -> String {
+        if self.config.heading_style == "setext" && (level == 1 || level == 2) {
+            let text = new.trim_start_matches('#').trim();
+            let underline = if level == 1 { "===" } else { "---" };
+            format!("{text}\n{underline}")
+        } else {
+            new
+        }
+    }
+
     pub fn set_heading(&mut self, level: u8) {
         if self.editing.is_none() && self.is_empty_document() && !self.on_source_view() {
             if level == 0 {
@@ -4552,6 +5923,7 @@ impl OpenMdApp {
                 return;
             }
             if let Some(new) = crate::util::set_heading_level(&self.edit_buf.clone(), level) {
+                let new = self.apply_heading_style(new, level);
                 if new != self.edit_buf {
                     self.rewrite_edit_buf(new);
                 }
@@ -4570,6 +5942,7 @@ impl OpenMdApp {
         };
         let block = self.parsed.blocks[idx].clone();
         if let Some(new) = crate::util::set_heading_level(&block.source, level) {
+            let new = self.apply_heading_style(new, level);
             if new != block.source {
                 self.commit_range(block.source_start..block.source_end, &new);
                 self.focus_block = Some(idx);
@@ -4624,6 +5997,125 @@ impl OpenMdApp {
         }
     }
 
+    /// Edit → Move Row Up/Down (Alt+Up/Down Arrow in Typora):
+    /// swap the editing/focused block with its neighbour.
+    pub fn move_current_block(&mut self, delta: i32) {
+        if self.editing.is_some() {
+            self.commit_edit();
+        }
+        let Some(idx) = self.active_block() else { return };
+        if idx >= self.parsed.blocks.len() {
+            return;
+        }
+        let Some(other) = idx.checked_add_signed(delta as isize) else { return };
+        if other >= self.parsed.blocks.len() {
+            return;
+        }
+        let (a, b) = if idx < other { (idx, other) } else { (other, idx) };
+        let ba = self.parsed.blocks[a].clone();
+        let bb = self.parsed.blocks[b].clone();
+        if ba.source_end > bb.source_start || bb.source_end > self.text.len() {
+            return;
+        }
+        let sep = self.text[ba.source_end..bb.source_start].to_string();
+        let new = format!("{}{}{}", bb.source, sep, ba.source);
+        self.commit_range(ba.source_start..bb.source_end, &new);
+        self.focus_block = Some(other);
+    }
+
+    /// Paragraph → Insert Paragraph Before/After (also the context
+    /// menu's Paragraph (before)/(after)): open a fresh empty
+    /// paragraph next to the editing/focused block.
+    pub fn insert_paragraph_around(&mut self, before: bool) {
+        if self.editing.is_some() {
+            self.commit_edit();
+        }
+        let Some(idx) = self.active_block() else {
+            self.begin_empty_edit("", 0);
+            return;
+        };
+        let Some(block) = self.parsed.blocks.get(idx).cloned() else {
+            return;
+        };
+        // A paragraph cannot go before YAML front matter (it
+        // would stop being front matter): "before" the first
+        // block then means right after the front matter.
+        let before = before
+            && !matches!(block.kind, openmd_markdown::BlockKind::Yaml);
+        // Open the block editor with an empty paragraph prefixed
+        // (before) or suffixed (after) and the cursor in it.
+        // Typing makes the buffer structural, so the commit
+        // splits it into a real new paragraph at the right
+        // place; blurring without typing normalizes the blank
+        // paragraph away and leaves the document untouched.
+        // (Committing "\n\n" into the document up front, the
+        // old form, only polluted the source with blank lines
+        // and landed the cursor in the original block.)
+        self.start_editing(idx);
+        if self.editing != Some(idx) {
+            return;
+        }
+        if before {
+            self.edit_buf = format!("\n\n{}", block.source);
+            self.set_edit_selection(0, 0);
+        } else {
+            self.edit_buf = format!("{}\n\n", block.source);
+            let end = self.edit_buf.len();
+            self.set_edit_selection(end, end);
+        }
+        self.prev_edit_buf = self.edit_buf.clone();
+        self.scroll_to = Some(idx);
+    }
+
+    /// Edit → Delete: remove the editing/focused block.
+    pub fn delete_current_block(&mut self) {
+        // A live selection deletes the selection, not the whole
+        // block under it (right-click Delete with text selected).
+        if self.doc_sel_range().is_some() {
+            self.replace_doc_selection("");
+            return;
+        }
+        if self.preview_select_all {
+            self.preview_select_all = false;
+            self.commit_whole("");
+            self.focus_block = None;
+            return;
+        }
+        if self.editing.is_some() {
+            // Editor selection: delete just the selected slice.
+            if let Some(sel) = self.edit_cursor.clone() {
+                let (s, e) = (
+                    sel.start.min(self.edit_buf.len()),
+                    sel.end.min(self.edit_buf.len()),
+                );
+                if s < e {
+                    self.edit_buf.replace_range(s..e, "");
+                    self.set_edit_selection(s, s);
+                    return;
+                }
+            }
+            self.commit_edit();
+        }
+        let Some(idx) = self.active_block() else { return };
+        let Some(block) = self.parsed.blocks.get(idx).cloned() else {
+            return;
+        };
+        if block.source_end > self.text.len() || block.source_start > block.source_end {
+            return;
+        }
+        // Swallow one adjoining blank-line separator so no double
+        // gap is left behind.
+        let mut start = block.source_start;
+        let mut end = block.source_end;
+        if self.text[end..].starts_with("\n\n") {
+            end += 2;
+        } else if start >= 2 && self.text[..start].ends_with("\n\n") {
+            start -= 2;
+        }
+        self.commit_range(start..end, "");
+        self.focus_block = None;
+    }
+
     /// Ctrl+] / Ctrl+[: indent/outdent the list lines of the
     /// editing or focused block, or the source cursor/selected
     /// lines in Source/Split.
@@ -4640,14 +6132,23 @@ impl OpenMdApp {
             ) {
                 return;
             }
-            if let Some(new) = crate::util::indent_list_lines(&self.edit_buf.clone(), outdent) {
+            if let Some(new) = crate::util::indent_list_lines_ex(
+                &self.edit_buf.clone(),
+                outdent,
+                self.config.default_indent as usize,
+                self.config.align_indent,
+            ) {
                 self.rewrite_edit_buf(new);
             }
             return;
         }
         if self.on_source_view() {
+            let (width, align) = (
+                self.config.default_indent as usize,
+                self.config.align_indent,
+            );
             self.source_line_rewrite(false, |seg| {
-                crate::util::indent_list_lines(seg, outdent)
+                crate::util::indent_list_lines_ex(seg, outdent, width, align)
             });
             return;
         }
@@ -4655,7 +6156,12 @@ impl OpenMdApp {
             return;
         };
         let block = self.parsed.blocks[idx].clone();
-        if let Some(new) = crate::util::indent_list_lines(&block.source, outdent) {
+        if let Some(new) = crate::util::indent_list_lines_ex(
+            &block.source,
+            outdent,
+            self.config.default_indent as usize,
+            self.config.align_indent,
+        ) {
             self.commit_range(block.source_start..block.source_end, &new);
             self.focus_block = Some(idx);
         }
@@ -4715,23 +6221,79 @@ impl OpenMdApp {
         self.sidebar_focused = true;
     }
 
+    /// Ctrl+Shift+2/3 (Typora Articles / File Tree): open the
+    /// sidebar Files tab in the given display mode.
+    pub fn show_files_mode(&mut self, mode: crate::sidebar::FilesMode) {
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Files;
+        self.files_mode = mode;
+        self.sidebar_focused = true;
+        if mode == crate::sidebar::FilesMode::Articles {
+            self.ensure_articles();
+        }
+    }
+
     pub fn quote_current_block(&mut self) {
         if self.editing.is_none() && self.is_empty_document() {
             self.begin_empty_edit("> ", 2);
             return;
         }
-        if self.editing.is_none() {
-            self.status_msg = self.t("msg.click_edit_quote");
+        // Toggle: an all-quoted block unquotes, anything else
+        // quotes (Ctrl+Shift+Q twice must not nest `> >`).
+        fn toggle_quote(src: &str) -> String {
+            let lines: Vec<&str> = src.lines().collect();
+            let all_quoted = lines
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .all(|l| l.trim_start().starts_with('>'));
+            if all_quoted && lines.iter().any(|l| !l.trim().is_empty()) {
+                lines
+                    .iter()
+                    .map(|l| {
+                        let t = l.trim_start();
+                        let indent = &l[..l.len() - t.len()];
+                        let rest = t.strip_prefix('>').unwrap_or(t);
+                        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                        format!("{indent}{rest}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                lines
+                    .iter()
+                    .map(|l| {
+                        if l.trim().is_empty() {
+                            ">".to_string()
+                        } else {
+                            format!("> {l}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        if self.editing.is_some() {
+            let cursor = self
+                .edit_cursor
+                .clone()
+                .map(|r| r.start)
+                .unwrap_or(self.edit_buf.len());
+            self.edit_buf = toggle_quote(&self.edit_buf.clone());
+            let offset = self.editing_range.start + cursor.min(self.edit_buf.len());
+            self.commit_edit();
+            self.enter_editing_at_offset(offset);
             return;
         }
-        let quoted = self
-            .edit_buf
-            .lines()
-            .map(|l| format!("> {}", l))
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.edit_buf = quoted;
-        self.commit_edit();
+        let Some(idx) = self.format_target_block() else {
+            self.status_msg = self.t("msg.click_edit_quote");
+            return;
+        };
+        let block = self.parsed.blocks[idx].clone();
+        let new_source = toggle_quote(&block.source);
+        if new_source != block.source {
+            self.commit_range(block.source_start..block.source_end, &new_source);
+            self.focus_block = Some(idx);
+        }
     }
 
     /// The block insert actions anchor to when nothing is being
@@ -4951,6 +6513,10 @@ impl OpenMdApp {
     /// Ctrl+T / Paragraph → Table: open the grid size picker
     /// (insertion itself is `insert_table_with_size`).
     pub fn insert_table_snippet(&mut self) {
+        self.table_picker_text = (
+            self.table_picker_custom.0.to_string(),
+            self.table_picker_custom.1.to_string(),
+        );
         self.table_picker_open = true;
     }
 
@@ -4963,6 +6529,13 @@ impl OpenMdApp {
     }
 
     pub fn insert_codeblock_snippet(&mut self) {
+        // Menu / shortcut insertion never auto-adds the
+        // default language (R7 review P1-3): Typora's option
+        // is "Inserting a code block via Markdown" vs "Never
+        // auto-add" — both govern the hand-typed fence path
+        // (see `typing_transform_ctx`), and neither names the
+        // menu. The old code injected on the menu path and
+        // never on the hand-typed path, exactly inverted.
         self.insert_block_after_current("```\n\n```", 4, true);
     }
 
@@ -5179,6 +6752,52 @@ impl OpenMdApp {
         }
     }
 
+    /// Column of the table cursor for the toolbar alignment
+    /// buttons: the editing cell's column, else the recorded
+    /// menu target, else the first column.
+    pub fn table_current_col(&self, idx: usize) -> usize {
+        if self.editing == Some(idx) {
+            if let Some(col) = self.table_editing_col() {
+                return col;
+            }
+        }
+        self.table_menu_target
+            .filter(|(b, _, _)| *b == idx)
+            .and_then(|(_, _, c)| c)
+            .unwrap_or(0)
+    }
+
+    /// Toolbar alignment button: set the cursor column's
+    /// alignment token (D-42).
+    pub fn table_toolbar_align(&mut self, idx: usize, token: &str) {
+        let col = self.table_current_col(idx);
+        let token = token.to_string();
+        self.table_edit(idx, |src| crate::util::table_set_col_align(src, col, &token));
+    }
+
+    /// Toolbar trash button: delete the whole table (D-42).
+    pub fn delete_table_block(&mut self, idx: usize) {
+        self.flush_pending_edits();
+        self.doc_sel = None;
+        self.preview_select_all = false;
+        self.focus_block = Some(idx);
+        self.table_toolbar_menu = None;
+        self.delete_current_block();
+    }
+
+    /// Toolbar ⋮ button: open the table menu for `idx`,
+    /// recording the cursor cell as its target (D-42).
+    pub fn open_table_toolbar_menu(&mut self, idx: usize) {
+        let col = self.table_current_col(idx);
+        let row = if self.editing == Some(idx) {
+            self.table_editing_body_row(true)
+        } else {
+            None
+        };
+        self.table_menu_target = Some((idx, row, Some(col)));
+        self.table_toolbar_menu = Some(idx);
+    }
+
     /// Change a fenced code block's language (floating label
     /// input): rewrites the fence info string in place.
     /// Set the language of a code block identified by its source
@@ -5367,10 +6986,17 @@ impl OpenMdApp {
     /// Ctrl+Alt+Enter while editing a table: insert a column
     /// right of the cursor column.
     pub fn table_insert_col_editing(&mut self) {
+        self.table_insert_col_editing_dir(false);
+    }
+
+    /// Paragraph → Table → Add Column Before/After: insert a
+    /// column left (`before`) or right of the cursor column.
+    pub fn table_insert_col_editing_dir(&mut self, before: bool) {
         let Some(col) = self.table_editing_col() else {
             return;
         };
-        let new_buf = crate::util::table_insert_col_at(&self.edit_buf, col + 1);
+        let at = if before { col } else { col + 1 };
+        let new_buf = crate::util::table_insert_col_at(&self.edit_buf, at);
         if new_buf != self.edit_buf {
             self.edit_buf = new_buf;
         }
@@ -5394,17 +7020,25 @@ impl OpenMdApp {
     /// row the cursor is on (below the header when the cursor is on the
     /// header/separator). The cursor moves to the new row.
     pub fn table_insert_row_editing(&mut self) {
+        self.table_insert_row_editing_dir(false);
+    }
+
+    /// Paragraph → Table → Add Row Above/Below: insert an empty
+    /// row above (`above`) or below the cursor row. Above the
+    /// header/separator inserts the first body row. The cursor
+    /// moves to the new row.
+    pub fn table_insert_row_editing_dir(&mut self, above: bool) {
         let Some(body_row) = self.table_editing_body_row(true) else {
             return;
         };
-        let new_buf = crate::util::table_insert_row_at(&self.edit_buf, body_row + 1);
+        let at = if above { body_row } else { body_row + 1 };
+        let new_buf = crate::util::table_insert_row_at(&self.edit_buf, at);
         if new_buf == self.edit_buf {
             return;
         }
         self.edit_buf = new_buf;
-        // New row is at 1-based line body_row + 4 (header + separator
-        // + body_row + 1).
-        let line = body_row + 3;
+        // New row is 0-based line at + 2 (header + separator).
+        let line = at + 2;
         let byte = Self::line_start_byte(&self.edit_buf, line);
         self.pending_edit_cursor = Some(egui::text::CCursorRange::one(
             egui::text::CCursor::new(self.edit_buf[..byte].chars().count()),
@@ -5434,11 +7068,12 @@ impl OpenMdApp {
         ));
     }
 
-    /// Rewrite the `{width=N}` attribute of one exact image in block
-    /// `block_idx` (insert it when missing). `source_start` is the
-    /// image span's document offset, so a second same-URL image is
-    /// rewritten, not the first; titles (`](url "t")`) and an
-    /// existing `{width height}` (height preserved) work. Returns
+    /// Rewrite one exact image in block `block_idx` as an HTML
+    /// `<img width="N">` (Typora's image-size writeback, D-68;
+    /// the old invented `{width=N}` is only still parsed).
+    /// `source_start` is the image span's document offset, so a
+    /// second same-URL image is rewritten, not the first;
+    /// titles and an existing height are preserved. Returns
     /// false when the image cannot be found in the source — the
     /// caller must drop the live-width override instead of showing
     /// a fake success.
@@ -5515,23 +7150,244 @@ impl OpenMdApp {
         // Span offsets point inside the image syntax (alt/dest),
         // not necessarily at `![`, so address the image by its
         // validated occurrence in this exact block instead.
-        let Some(new_source) =
-            rewrite_image_width_in_source(&block.source, url, None, occurrence, width)
+        // Reference-style images resolve through definitions
+        // elsewhere in the document; without their labels the
+        // rewrite below could not see `![alt][ref]` at all
+        // and every width commit silently reverted (R7).
+        let ref_labels = image_ref_labels_for_url(&self.text, url);
+        let Some(new_source) = rewrite_image_width_in_source(
+            &block.source,
+            url,
+            None,
+            occurrence,
+            width,
+            &ref_labels,
+        )
         else {
             return false;
         };
         if new_source != block.source {
             self.commit_range(block.source_start..block.source_end, &new_source);
+            // The rewrite changes the image syntax (Markdown ->
+            // <img>), so the span offset moves and the old
+            // selection key goes stale: re-select the same
+            // occurrence so handles/source line stay up (D-68).
+            if let Some(block) = self.parsed.blocks.get(idx).cloned() {
+                let mut starts = Vec::new();
+                collect(&block, url, &mut starts);
+                starts.sort_unstable();
+                if let Some(&new_start) = starts.get(occurrence) {
+                    self.images.select(idx, url, new_start);
+                    self.image_src_edit = None;
+                }
+            }
         }
         true
+    }
+
+    /// Ask for px-box keyboard focus for the currently
+    /// selected image (F-43), bound to this document + image
+    /// and expiring after `IMAGE_PENDING_TTL_SECS`. Callers
+    /// that commit a width first must call this *after* the
+    /// commit: it re-selects the image at a moved offset,
+    /// and the request must bind the new identity.
+    pub fn request_image_px_focus(&mut self, now: f64) {
+        self.image_px_focus_requested =
+            self.images.selected_image().map(|(block_idx, url, source_start)| {
+                ImagePxFocusRequest {
+                    expires: now + IMAGE_PENDING_TTL_SECS,
+                    doc_identity: self.doc_identity,
+                    block_idx,
+                    url,
+                    source_start,
+                }
+            });
+    }
+
+    /// Arm the delayed slider track-click jump (D-122) for
+    /// this exact image in this document; it fires after
+    /// the double-click window and is stale after the TTL.
+    pub fn schedule_image_slider_jump(
+        &mut self,
+        now: f64,
+        block_idx: usize,
+        url: String,
+        source_start: usize,
+        width: u32,
+    ) {
+        self.image_slider_jump = Some(ImageSliderJump {
+            deadline: now + 0.35,
+            expires: now + IMAGE_PENDING_TTL_SECS,
+            doc_identity: self.doc_identity,
+            block_idx,
+            url,
+            source_start,
+            width,
+        });
+    }
+
+    /// Drop pending image-controls actions (slider jump /
+    /// px focus). Called on deselect, view switch and
+    /// document replacement so neither can fire later on a
+    /// re-selected image or in another document (R7).
+    pub fn clear_pending_image_controls(&mut self) {
+        self.image_slider_jump = None;
+        self.image_px_focus_requested = None;
+    }
+
+    /// Deselect the image and drop its pending controls
+    /// actions + recorded rects with it.
+    pub fn clear_image_selection(&mut self) {
+        self.images.clear_selection();
+        self.clear_pending_image_controls();
+        self.image_px_rect = None;
+        self.image_slider_rect = None;
+    }
+
+    /// Source range of the image at/near `source_start`
+    /// (Markdown `![alt](url …)`, reference-style
+    /// `![alt][label]` / `![alt][]` / `![alt]`, each plus a
+    /// legacy `{…}` block, or an `<img …>` tag), for the
+    /// expanded source line. Reference forms must expand
+    /// exactly like inline ones (R8 F-43): without the
+    /// source line the selected image and its width
+    /// controls sat one line higher than an inline image's,
+    /// so clicks aimed at the inline geometry landed in the
+    /// following block and Ctrl+A + typing replaced the
+    /// whole document instead of editing the px box.
+    pub fn image_source_range(&self, source_start: usize) -> Option<Range<usize>> {
+        let text = &self.text;
+        let at = source_start.min(text.len());
+        let line_start = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        // Span offset may point exactly at the syntax start.
+        if text[at..].len() >= 4 && text[at + 1..at + 4].eq_ignore_ascii_case("img")
+            && text[at..].starts_with('<')
+        {
+            if let Some(end) = text[at..].find('>') {
+                return Some(at..at + end + 1);
+            }
+        }
+        let before = &text[line_start..at];
+        // HTML image starting before the span offset.
+        if let Some(rel) = before.rfind('<') {
+            let start = line_start + rel;
+            if text[start..].len() >= 4
+                && text[start + 1..start + 4].eq_ignore_ascii_case("img")
+            {
+                if let Some(end) = text[start..].find('>') {
+                    return Some(start..start + end + 1);
+                }
+            }
+        }
+        // Span offset may point exactly at the `![`.
+        let start = if text[at..].starts_with("![") {
+            at
+        } else {
+            line_start + before.rfind("![")?
+        };
+        // Balanced alt, then `(...)` or a reference label.
+        let bytes = text.as_bytes();
+        let mut depth = 0i32;
+        let mut j = start + 1;
+        let mut close = None;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' => j += 1,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let close = close?;
+        // Legacy attribute block rides along, whichever
+        // image form precedes it.
+        let with_attrs = |mut end: usize| {
+            if bytes.get(end) == Some(&b'{') {
+                if let Some(c) = text[end..].find('}') {
+                    end += c + 1;
+                }
+            }
+            start..end
+        };
+        match bytes.get(close + 1) {
+            // Reference-style: full `![alt][label]` and
+            // collapsed `![alt][]` (label = alt).
+            Some(&b'[') => {
+                let mut j = close + 2;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'\\' => j += 1,
+                        b']' => return Some(with_attrs(j + 1)),
+                        // A label cannot contain `[`; this is
+                        // a shortcut image followed by prose.
+                        b'[' => return Some(with_attrs(close + 1)),
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                None
+            }
+            // Inline `![alt](url …)`.
+            Some(&b'(') => {
+                let mut depth = 0i32;
+                let mut j = close + 1;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'\\' => j += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(with_attrs(j + 1));
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                None
+            }
+            // Shortcut reference `![alt]` (label = alt).
+            _ => Some(with_attrs(close + 1)),
+        }
+    }
+
+    /// Commit the expanded image source line (F-23).
+    pub fn commit_image_src_edit(&mut self) {
+        if let Some((_, range, buf)) = self.image_src_edit.take() {
+            let buf = buf.trim().to_string();
+            if !buf.is_empty()
+                && range.end <= self.text.len()
+                && self.text[range.clone()] != buf
+            {
+                self.commit_range(range, &buf);
+            }
+        }
     }
 
     // -- undo / redo ---------------------------------------------------------
 
     pub fn undo(&mut self) {
+        if self.read_only {
+            self.status_msg = self.t("msg.read_only_blocked");
+            return;
+        }
         // Commit in-progress typing first: undo then steps back over
         // exactly that typing instead of discarding it unrecorded.
+        // Typing that is part of an open burst coalesces with
+        // it in push_undo (one Ctrl+Z removes the burst, not
+        // just the last block fragment); plain block typing
+        // pushes its own step and pops exactly that.
         self.flush_pending_edits();
+        self.typing_burst_open = false;
+        self.last_typing_commit = None;
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.text.clone());
             trim_snapshot_stack(&mut self.redo_stack);
@@ -5554,10 +7410,16 @@ impl OpenMdApp {
     }
 
     pub fn redo(&mut self) {
+        if self.read_only {
+            self.status_msg = self.t("msg.read_only_blocked");
+            return;
+        }
         // Flush first so redo never overwrites uncommitted typing
         // (the flush clears the redo stack, as any new edit does;
         // the typing itself is preserved in the document).
         self.flush_pending_edits();
+        self.typing_burst_open = false;
+        self.last_typing_commit = None;
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.text.clone());
             trim_snapshot_stack(&mut self.undo_stack);
@@ -5792,6 +7654,9 @@ impl OpenMdApp {
 
     /// Record `path` in the persisted recent-files list.
     fn note_recent(&mut self, path: &std::path::Path) {
+        if !self.config.record_history {
+            return;
+        }
         crate::config::push_recent(&mut self.config.recent_files, &path.display().to_string());
     }
 
@@ -5853,6 +7718,10 @@ impl OpenMdApp {
     }
 
     pub fn load_file(&mut self, path: PathBuf) {
+        self.read_only = false;
+        if self.config.autosave_on_switch && self.path.is_some() && self.effective_modified() {
+            self.save();
+        }
         if self.guard_doc_replace(PendingDocAction::Load(path.clone())) {
             self.load_file_inner(path);
         }
@@ -5920,6 +7789,7 @@ impl OpenMdApp {
                 // UTF-8 reuses the read buffer, no second copy.
                 self.push_closed_current(Some(&path));
                 self.doc_identity = self.doc_identity.wrapping_add(1);
+                self.clear_pending_image_controls();
                 self.doc_encoding = encoding;
                 self.doc_encoding_suspect = enc_warning.map(|w| w.suspected);
                 self.encoding_save_confirm_open = false;
@@ -5972,7 +7842,7 @@ impl OpenMdApp {
                 let _ = self.stats();
                 crate::startup_prof::mark("load_file_stats_done");
                 self.placeholder_focus_requested = self.is_empty_document();
-                self.status_msg = self.tf("msg.opened", &[&path.display().to_string()]);
+                self.status_msg = self.tf("msg.opened", &[&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())]);
                 if let Some(suspected) = self.doc_encoding_suspect {
                     // Never present a probable mis-decode as a plain
                     // "(GBK)" success: say what it likely is and that
@@ -6226,6 +8096,7 @@ impl OpenMdApp {
         }
         self.push_closed_current(Some(&path));
         self.doc_identity = self.doc_identity.wrapping_add(1);
+        self.clear_pending_image_controls();
         self.doc_encoding = doc.encoding;
         self.doc_encoding_suspect = doc.suspect;
         self.encoding_save_confirm_open = false;
@@ -6279,7 +8150,7 @@ impl OpenMdApp {
         self.stats_cache = None;
         self.stats_job = None;
         self.placeholder_focus_requested = self.is_empty_document();
-        self.status_msg = self.tf("msg.opened", &[&path.display().to_string()]);
+        self.status_msg = self.tf("msg.opened", &[&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())]);
         if let Some(suspected) = self.doc_encoding_suspect {
             self.status_msg = format!(
                 "{} — {}",
@@ -6340,9 +8211,39 @@ impl OpenMdApp {
             self.config.show_hidden_files,
             &self.tree_filter,
         );
+        // Articles scan is recursive + reads file heads; do it
+        // lazily when Articles mode is shown, not on every tree
+        // refresh (and never in Tree mode / sidebar closed).
+        self.articles_dirty = true;
+        if self.sidebar_open
+            && self.files_mode == crate::sidebar::FilesMode::Articles
+        {
+            self.ensure_articles();
+        }
+    }
+
+    /// Rescan the articles list if stale and a folder is open.
+    pub fn ensure_articles(&mut self) {
+        if !self.articles_dirty {
+            return;
+        }
+        self.articles_dirty = false;
+        if let Some(folder) = self.folder.clone() {
+            self.articles = crate::sidebar::scan_articles_limit(
+                &folder,
+                self.config.show_hidden_files,
+                self.config.max_fetch_count as usize,
+            );
+        } else {
+            self.articles.clear();
+        }
     }
 
     pub fn new_document(&mut self) {
+        self.read_only = false;
+        if self.config.autosave_on_switch && self.path.is_some() && self.effective_modified() {
+            self.save();
+        }
         if self.guard_doc_replace(PendingDocAction::New) {
             self.new_document_inner();
         }
@@ -6354,6 +8255,7 @@ impl OpenMdApp {
         self.write_draft();
         self.push_closed_current(None);
         self.doc_identity = self.doc_identity.wrapping_add(1);
+        self.clear_pending_image_controls();
         self.disk_stamp = None;
         self.external_conflict = None;
         self.external_dismissed = None;
@@ -6390,6 +8292,10 @@ impl OpenMdApp {
     }
 
     pub fn close_document(&mut self) {
+        self.read_only = false;
+        if self.config.autosave_on_switch && self.path.is_some() && self.effective_modified() {
+            self.save();
+        }
         if self.guard_doc_replace(PendingDocAction::Close) {
             self.close_document_inner();
         }
@@ -6454,7 +8360,19 @@ impl OpenMdApp {
         // Write back in the document's original encoding (GBK stays
         // GBK, UTF-16 stays UTF-16+BOM, a UTF-8 BOM is preserved),
         // atomically: temp file + rename, never a truncating write.
-        let bytes = crate::util::encode_document(&self.text, self.doc_encoding);
+        // Default line ending applies to new files (first save:
+        // never read from / written to disk this session);
+        // existing files keep the endings they were opened with.
+        let save_text;
+        let text_ref = if self.disk_stamp.is_none()
+            && self.config.default_line_ending == "crlf"
+        {
+            save_text = crate::menu_ops::convert_line_endings(&self.text, true);
+            &save_text
+        } else {
+            &self.text
+        };
+        let bytes = crate::util::encode_document(text_ref, self.doc_encoding);
         match write_atomic(&path, &bytes) {
             Ok(()) => {
                 self.saved_text = self.text.clone();
@@ -6467,7 +8385,7 @@ impl OpenMdApp {
                 let _ = std::fs::remove_file(self.own_draft_path_for(&path));
                 let _ = std::fs::remove_file(Self::draft_path_for(&path));
                 self.last_draft_write = self.text.clone();
-                self.status_msg = self.tf("msg.saved", &[&path.display().to_string()]);
+                self.status_msg = self.tf("msg.saved", &[&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())]);
                 true
             }
             Err(e) => {
@@ -6486,7 +8404,7 @@ impl OpenMdApp {
             DialogReply::File(
                 rfd::FileDialog::new()
                     .set_file_name(default_name)
-                    .add_filter("Markdown", &["md", "markdown", "txt"])
+                    .add_filter("Markdown", &crate::fileindex::MARKDOWN_EXTS)
                     .save_file(),
             )
         });
@@ -6541,6 +8459,16 @@ impl OpenMdApp {
             self.doc_encoding_suspect = None;
             self.encoding_save_confirm_open = false;
             self.doc_encoding = crate::util::DocEncoding::Utf8 { bom: false };
+        }
+        // Default line ending applies to new files (D-09):
+        // a first save of an untitled document writes CRLF
+        // when configured; existing files keep their endings.
+        if prev_path.is_none()
+            && self.config.default_line_ending == "crlf"
+            && !self.text.contains("\r\n")
+        {
+            self.text = self.text.replace('\n', "\r\n");
+            self.reparse();
         }
         if self.save() {
             self.note_recent(&path);
@@ -6693,9 +8621,9 @@ impl OpenMdApp {
     }
 
     /// Idle external-change check (throttled to once a second; the
-    /// 2 s heartbeat frame drives it): a clean document reloads
-    /// automatically, a dirty/editing one gets a Reload / Keep
-    /// prompt. `force` skips the throttle (tests).
+    /// 2 s heartbeat frame drives it): any external rewrite gets
+    /// a Reload / Keep prompt first (Typora). `force` skips
+    /// the throttle (tests).
     pub fn check_external_change(&mut self, force: bool) {
         if self.pending_load.is_some() {
             return;
@@ -6833,18 +8761,16 @@ impl OpenMdApp {
         if self.external_dismissed.is_some_and(|d| d.same_content(&disk)) {
             return;
         }
-        let clean = !self.effective_modified()
-            && self.editing.is_none()
-            && !self.editing_placeholder;
-        if clean {
-            self.reload_from_disk();
-        } else {
-            self.external_conflict = Some(ExternalConflict {
-                disk,
-                pending_save: false,
-            });
-            self.status_msg = self.tf("msg.external_changed", &[&path.display().to_string()]);
-        }
+        // Typora always asks before reloading an externally
+        // changed file, even a clean one: silently swapping
+        // the document under the reader (scroll/selection
+        // gone, undo reset) is never the right default.
+        let _ = self.effective_modified();
+        self.external_conflict = Some(ExternalConflict {
+            disk,
+            pending_save: false,
+        });
+        self.status_msg = self.tf("msg.external_changed", &[&path.display().to_string()]);
     }
 
     /// Replace the document with the file's current on-disk content
@@ -6873,6 +8799,7 @@ impl OpenMdApp {
         let (content, encoding, enc_warning) =
             crate::util::decode_document_report(&bytes);
         self.doc_identity = self.doc_identity.wrapping_add(1);
+        self.clear_pending_image_controls();
         self.doc_encoding = encoding;
         self.doc_encoding_suspect = enc_warning.map(|w| w.suspected);
         self.encoding_save_confirm_open = false;
@@ -7056,7 +8983,7 @@ impl OpenMdApp {
     /// thread; elsewhere it runs on a worker so the egui/winit loop
     /// keeps pumping (File menu Open/Save no longer freezes Windows
     /// as "Not Responding").
-    fn run_native_dialog(
+    pub(crate) fn run_native_dialog(
         &mut self,
         then: DialogThen,
         run: impl FnOnce() -> DialogReply + Send + 'static,
@@ -7173,8 +9100,34 @@ impl OpenMdApp {
                     self.insert_image_file(path);
                 }
             }
+            (DialogThen::ImageTransfer { url, mv, identity }, DialogReply::File(Some(dir))) => {
+                if identity == self.doc_identity {
+                    self.image_transfer_to(dir, url.as_deref(), mv);
+                }
+            }
+            (DialogThen::ImageMoveTo { url, identity }, DialogReply::File(Some(path))) => {
+                if identity == self.doc_identity {
+                    self.image_move_to_path(path, &url);
+                }
+            }
+            (DialogThen::ImageRootDir { identity }, DialogReply::File(Some(dir))) => {
+                if identity == self.doc_identity {
+                    self.image_set_root_dir(dir);
+                }
+            }
+            (DialogThen::PandocPath, DialogReply::File(Some(path))) => {
+                self.config.pandoc_path = path.display().to_string();
+                self.persist_config();
+            }
             _ => {}
         }
+    }
+
+    /// Settings → Export: pick the pandoc executable (D-56).
+    pub fn pick_pandoc_path_dialog(&mut self) {
+        self.run_native_dialog(DialogThen::PandocPath, || {
+            DialogReply::File(rfd::FileDialog::new().pick_file())
+        });
     }
 
     pub fn open_with_dialog(&mut self) {
@@ -7184,7 +9137,7 @@ impl OpenMdApp {
         self.run_native_dialog(DialogThen::OpenFile, || {
             DialogReply::File(
                 rfd::FileDialog::new()
-                    .add_filter("Markdown", &["md", "markdown", "mdown", "txt"])
+                    .add_filter("Markdown", &crate::fileindex::MARKDOWN_EXTS)
                     .pick_file(),
             )
         });
@@ -7307,6 +9260,7 @@ impl OpenMdApp {
     /// Put recovered draft text into this (fresh) window.
     pub fn restore_draft_text(&mut self, draft_text: &str) {
         self.doc_identity = self.doc_identity.wrapping_add(1);
+        self.clear_pending_image_controls();
         self.commit_whole(draft_text);
         self.status_msg = self.t("msg.draft_restored");
     }
@@ -7399,7 +9353,14 @@ impl OpenMdApp {
     }
 
     fn html_of_source(&self, src: &str) -> String {
-        openmd_markdown::render_html_body(src, &self.ext)
+        // Copying is a plain-HTML path: the Math section's
+        // plain-HTML format (SVG/MathML) and auto-numbering
+        // settings apply (R7 review P1-2).
+        openmd_markdown::render_html_body_with_options(
+            src,
+            &self.ext,
+            &self.html_export_options(true),
+        )
     }
 
     /// Put rich text on the clipboard: an HTML target plus a
@@ -7525,9 +9486,9 @@ impl OpenMdApp {
                         .to_string()
                 }
                 openmd_markdown::BlockKind::Math { tex } => tex.clone(),
-                openmd_markdown::BlockKind::Hr | openmd_markdown::BlockKind::Toc => {
-                    String::new()
-                }
+                openmd_markdown::BlockKind::Hr
+                | openmd_markdown::BlockKind::Toc
+                | openmd_markdown::BlockKind::Yaml => String::new(),
                 // Quote/callout/html blocks carry both spans and
                 // child blocks for the same text; children only,
                 // or the plain text doubles.
@@ -7586,6 +9547,34 @@ impl OpenMdApp {
         let end = crate::docsel::floor_boundary(&self.text, range.end);
         self.doc_sel = None;
         self.preview_select_all = false;
+        // Typing at a caret parked past the last structural
+        // block (Down/Right exit, F-02): the blank-line
+        // separator belongs to this edit, not to the navigation
+        // that parked the caret, so insert it now.
+        let owned;
+        let insert = if start == end
+            && start == self.text.len()
+            && !insert.is_empty()
+            && !insert.starts_with('\n')
+            && !self.text.ends_with("\n\n")
+            && self.parsed.blocks.last().is_some_and(|b| {
+                matches!(
+                    b.kind,
+                    openmd_markdown::BlockKind::CodeBlock { .. }
+                        | openmd_markdown::BlockKind::Diagram { .. }
+                        | openmd_markdown::BlockKind::Math { .. }
+                        | openmd_markdown::BlockKind::Table
+                        | openmd_markdown::BlockKind::Hr
+                        | openmd_markdown::BlockKind::Toc
+                        | openmd_markdown::BlockKind::Yaml
+                )
+            }) {
+            let sep = if self.text.ends_with('\n') { "\n" } else { "\n\n" };
+            owned = format!("{sep}{insert}");
+            &owned
+        } else {
+            insert
+        };
         let caret = start + insert.len();
         self.commit_range(start..end, insert);
         self.enter_editing_at_offset(caret);
@@ -7603,11 +9592,21 @@ impl OpenMdApp {
             self.placeholder_focus_requested = true;
             return;
         }
+        // An offset exactly at a block end (cursor after the
+        // last character) belongs to that block, not the next
+        // one; an offset exactly at a block start belongs to
+        // that block even when blocks are adjacent.
         let idx = self
             .parsed
             .blocks
             .iter()
-            .position(|b| offset < b.source_end)
+            .position(|b| b.source_start == offset && offset > 0)
+            .or_else(|| {
+                self.parsed
+                    .blocks
+                    .iter()
+                    .position(|b| offset <= b.source_end)
+            })
             .unwrap_or(self.parsed.blocks.len() - 1);
         let block = self.parsed.blocks[idx].clone();
         self.start_editing(idx);
@@ -7669,32 +9668,73 @@ impl OpenMdApp {
         }
     }
 
+    /// Rendered plain text of the selection (markers stripped,
+    /// YAML front matter excluded), regardless of the
+    /// "copy Markdown source when copying plain text" setting:
+    /// that setting governs the plain flavour of a normal
+    /// rich Copy, while the explicit Copy as Plain Text
+    /// command always yields rendered text (F-37 — it used to
+    /// return the Markdown source, YAML included, identical
+    /// to Copy as Markdown).
+    pub fn selection_plain_rendered(&self) -> Option<String> {
+        let md = self.selection_markdown()?;
+        if self.preview_select_all && self.editing.is_none() {
+            return Some(
+                self.parsed
+                    .blocks
+                    .iter()
+                    .map(Self::block_plain_text)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            );
+        }
+        // Inside a structural block the selection is literal
+        // content (code / math / table source), not Markdown
+        // to render.
+        if self.editing.is_some()
+            && matches!(
+                self.editing_block_kind(),
+                Some(
+                    openmd_markdown::BlockKind::CodeBlock { .. }
+                        | openmd_markdown::BlockKind::Diagram { .. }
+                        | openmd_markdown::BlockKind::Math { .. }
+                        | openmd_markdown::BlockKind::Table
+                        | openmd_markdown::BlockKind::Yaml
+                )
+            )
+        {
+            return Some(md);
+        }
+        if self.doc_sel_range().is_some() && self.editing.is_none() {
+            return Some(self.plain_of_markdown_slice(&md));
+        }
+        if self.editing.is_some() || self.on_source_surface() {
+            // The plain text must be rendered text, not the
+            // raw Markdown (`**para**`) the editor selection holds.
+            let plain = self.plain_of_markdown_slice(&md);
+            let plain = plain.trim().to_string();
+            return Some(if plain.is_empty() { md } else { plain });
+        }
+        Some(self.edit_copy_text().unwrap_or(md))
+    }
+
+    /// Copy as Plain Text command (F-37).
+    pub fn copy_plain_text(&mut self) {
+        self.flush_source_buf();
+        if let Some(text) = self.selection_plain_rendered() {
+            self.copy_text_to_clipboard(&text);
+        }
+    }
+
     /// (html, plain) pair for rich Copy of the selection.
     pub fn selection_rich(&self) -> Option<(String, String)> {
         let md = self.selection_markdown()?;
         let html = self.html_of_source(&md);
-        let plain = if self.doc_sel_range().is_some() && self.editing.is_none() {
-            self.plain_of_markdown_slice(&md)
-        } else if self.preview_select_all && self.editing.is_none() {
-            self.parsed
-                .blocks
-                .iter()
-                .map(Self::block_plain_text)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        } else if self.editing.is_some() || self.on_source_surface() {
-            // The plain alternative must be rendered text, not the
-            // raw Markdown (`**para**`) the editor selection holds.
-            let plain = crate::util::strip_markdown_for_stats(&md);
-            let plain = plain.trim().to_string();
-            if plain.is_empty() {
-                md.clone()
-            } else {
-                plain
-            }
+        let plain = if self.config.copy_plain_as_markdown {
+            md.clone()
         } else {
-            self.edit_copy_text().unwrap_or_else(|| md.clone())
+            self.selection_plain_rendered().unwrap_or_else(|| md.clone())
         };
         Some((html, plain))
     }
@@ -7768,6 +9808,16 @@ impl OpenMdApp {
     /// Rendered plain text of one block (spans / items / table cells
     /// / children), for Preview Copy of the focused block.
     fn block_plain_text(block: &openmd_markdown::Block) -> String {
+        // Front matter / rules / TOC are not rendered text
+        // (F-37: Copy as Plain Text included the YAML source).
+        if matches!(
+            block.kind,
+            openmd_markdown::BlockKind::Yaml
+                | openmd_markdown::BlockKind::Hr
+                | openmd_markdown::BlockKind::Toc
+        ) {
+            return String::new();
+        }
         fn spans_text(spans: &[openmd_markdown::InlineSpan]) -> String {
             spans.iter().map(|s| s.text.as_str()).collect()
         }
@@ -7819,12 +9869,31 @@ impl OpenMdApp {
                 self.source_cursor = Some(chars);
             }
         } else if self.editing.is_some() {
-            let len = self.edit_buf.len();
-            self.edit_cursor = Some(0..len);
-            self.pending_edit_cursor = Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(self.edit_buf.chars().count()),
-            ));
+            // Typora: one Ctrl+A selects the whole document,
+            // even mid-block-edit. Structural blocks (code /
+            // table / math) select their content first and the
+            // whole document on the second press.
+            let structural = matches!(
+                self.editing_block_kind(),
+                Some(
+                    openmd_markdown::BlockKind::CodeBlock { .. }
+                        | openmd_markdown::BlockKind::Diagram { .. }
+                        | openmd_markdown::BlockKind::Math { .. }
+                        | openmd_markdown::BlockKind::Table
+                )
+            );
+            let whole_block_selected = self
+                .edit_cursor
+                .as_ref()
+                .is_some_and(|r| r.start == 0 && r.end == self.edit_buf.len());
+            if structural && !whole_block_selected {
+                let len = self.edit_buf.len();
+                self.set_edit_selection(0, len);
+            } else {
+                self.commit_edit();
+                self.preview_select_all = true;
+                self.doc_sel = None;
+            }
         } else {
             // Preview, nothing being edited: select the document.
             self.preview_select_all = true;
@@ -7897,6 +9966,9 @@ impl OpenMdApp {
                 Some(sel) if sel.start < sel.end && sel.end <= self.source_buf.len() => {
                     sel.clone()
                 }
+                _ if self.config.copy_cut_whole_line => {
+                    Self::line_range_at(&self.source_buf, self.source_cursor_byte())
+                }
                 _ => return None,
             };
             let cut = self.source_buf[range.clone()].to_string();
@@ -7935,6 +10007,10 @@ impl OpenMdApp {
             let range = match &self.edit_cursor {
                 Some(sel) if sel.start < sel.end && sel.end <= self.edit_buf.len() => {
                     sel.clone()
+                }
+                _ if self.config.copy_cut_whole_line => {
+                    let pos = self.edit_cursor.as_ref().map(|r| r.start).unwrap_or(0);
+                    Self::line_range_at(&self.edit_buf, pos)
                 }
                 _ => return None,
             };
@@ -8091,6 +10167,46 @@ impl OpenMdApp {
         }
     }
 
+    /// Menu Paste: smart paste (HTML clipboard converts to
+    /// Markdown, image clipboard pastes the image) like Ctrl+V.
+    pub fn edit_paste_smart(&mut self, ctx: &Context) {
+        if !self.smart_paste_if_html(ctx) {
+            self.edit_paste();
+        }
+    }
+
+    /// Paste as Plain Text (Edit menu / context menu /
+    /// Ctrl+Shift+V): the clipboard's text target only — no HTML
+    /// conversion, no image — inserted literally, with Markdown
+    /// syntax escaped so it renders as typed. In the source
+    /// editor the text is already literal, so it goes in raw.
+    pub fn edit_paste_plain(&mut self) {
+        let Ok(mut clip) = arboard::Clipboard::new() else {
+            self.status_msg = self.t("msg.clipboard_unavailable");
+            return;
+        };
+        match clip.get_text() {
+            Ok(text) if text.len() > 32 * 1024 * 1024 => {
+                self.status_msg = self.t("msg.clipboard_unavailable");
+            }
+            Ok(text) => self.edit_paste_plain_text(&text),
+            Err(_) => {
+                self.status_msg = self.t("msg.clipboard_unavailable");
+            }
+        }
+    }
+
+    /// `edit_paste_plain` with the text already in hand (the
+    /// Ctrl+Shift+V Paste event carries it).
+    pub fn edit_paste_plain_text(&mut self, text: &str) {
+        if self.on_source_surface() {
+            self.edit_paste_text(text);
+        } else {
+            let literal = crate::util::plain_text_literal(text);
+            self.edit_paste_text(&literal);
+        }
+    }
+
     // -- Context-menu clipboard semantics (D1, v17 fix2) -------------
     //
     // The generic block right-click menu used to copy the raw
@@ -8119,6 +10235,23 @@ impl OpenMdApp {
                 .is_some_and(|sel| sel.start < sel.end);
         }
         self.preview_select_all && !self.text.is_empty()
+    }
+
+    /// Plain text of the current selection for the context
+    /// menu's "Search with …" entry (D-38/D-86); `None` when
+    /// nothing (or only whitespace) is selected, so the entry
+    /// only appears for a real selection, as in Typora.
+    pub fn search_selection_text(&self) -> Option<String> {
+        if !self.has_real_selection() {
+            return None;
+        }
+        let text = self.selection_rich().map(|(_, plain)| plain)?;
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
     }
 
     fn has_real_selection(&self) -> bool {
@@ -8223,9 +10356,11 @@ impl OpenMdApp {
         }
     }
 
-    /// Context-menu Select All: the whole document (an
-    /// in-progress block edit is flushed first so the
-    /// selection covers the text the user sees).
+    /// Select All: the whole document (an in-progress block
+    /// edit is flushed first so the selection covers the text
+    /// the user sees). Typora's context menu has no Select All
+    /// entry, so this is currently only exercised by tests.
+    #[allow(dead_code)]
     pub fn context_select_all(&mut self) {
         if self.editing.is_some() {
             self.flush_pending_edits();
@@ -8263,6 +10398,16 @@ impl OpenMdApp {
             // The label input only exists while its floating bar
             // is shown, and focus on it is checked by widget id.
             TextFieldOwner::CodeLang => true,
+            TextFieldOwner::ImageSrc => self.image_src_edit.is_some(),
+            // The px box exists exactly while an image is
+            // selected, reference-style included (it has no
+            // source line, so `image_src_edit` must not gate
+            // it — R7 F-43). Deliberately not keyed on
+            // `image_px_edit`'s source_start: a width commit
+            // re-selects at a moved offset a frame before
+            // the draw refreshes the buffer key, and that
+            // frame's Ctrl+A must stay field-local too.
+            TextFieldOwner::ImagePx => self.images.selected_image().is_some(),
         }
     }
 
@@ -8295,6 +10440,7 @@ impl OpenMdApp {
         egui::text_edit::TextEditState::load(ctx, focused).is_some()
             && (self.settings_open
                 || self.search.open
+                || self.table_picker_open
                 || self.qo_open
                 || self.sidebar_open
                 || self.rename_target.is_some()
@@ -8393,7 +10539,7 @@ impl OpenMdApp {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if target.is_file() && matches!(ext.as_str(), "md" | "markdown" | "mdown" | "txt") {
+        if target.is_file() && crate::fileindex::is_markdown_ext(&ext) {
             self.load_file(target.clone());
             // other.md#heading: jump once the target is open (if an
             // unsaved-changes dialog holds the load, the jump is
@@ -8566,13 +10712,28 @@ impl OpenMdApp {
         self.config.last_export_path = Some(out.to_string_lossy().to_string());
         #[cfg(not(test))]
         self.persist_config();
+        if self.config.export_open_folder_after {
+            if let Some(dir) = out.parent() {
+                let _ = crate::util::open_in_system(dir);
+            }
+        }
     }
 
-    fn html_export_options(&self) -> openmd_markdown::HtmlExportOptions {
+    /// HTML export options. `plain` is the without-styles /
+    /// copy path, the only one Typora's "When copying or
+    /// exporting as plain HTML" format setting governs:
+    /// SVG there when set, MathML otherwise (and always
+    /// MathML for styled export). Auto-numbering applies
+    /// to both. Before this wiring the setting was stored
+    /// but math always exported as MathML while the
+    /// dropdown default showed "Use SVG" (P1-2).
+    fn html_export_options(&self, plain: bool) -> openmd_markdown::HtmlExportOptions {
         openmd_markdown::HtmlExportOptions {
             sanitize_html: self.config.html_sanitize,
             lang: self.config.language.clone(),
             viewport: true,
+            math_svg: plain && self.config.math_plain_html == "svg",
+            math_auto_number: self.config.math_auto_number == "auto",
         }
     }
 
@@ -8626,8 +10787,8 @@ impl OpenMdApp {
             doc_dir.as_deref(),
             out,
             crate::export::HtmlImageMode::from_config(&self.config.html_image_mode),
-            &self.html_export_options(),
-            self.theme.dark,
+            &self.html_export_options(!styled),
+            &self.theme,
             styled,
         ) {
             Ok(warnings) => {
@@ -8654,7 +10815,7 @@ impl OpenMdApp {
         };
         let parsed = self.parsed.clone();
         let doc_dir = self.doc_dir();
-        match crate::export::export_png_doc(&parsed, out, doc_dir.as_deref()) {
+        match crate::export::export_png_doc(&parsed, out, doc_dir.as_deref(), &self.theme) {
             Ok(()) => {
                 self.record_last_export("png", None, out);
                 self.status_msg = self.tf("msg.exported_png", &[&out.display().to_string()]);
@@ -9079,6 +11240,13 @@ impl OpenMdApp {
             .and_then(|f| f.rsplit_once('.').map(|(stem, _)| stem.to_string()))
             .filter(|stem| !stem.is_empty())
             .unwrap_or_else(|| "image".to_string());
+        let url_owned;
+        let url = if self.config.image_apply_network && self.config.image_escape_url {
+            url_owned = url.replace(' ', "%20").replace('(', "%28").replace(')', "%29");
+            &url_owned
+        } else {
+            url
+        };
         let snippet = crate::images::image_markdown(&alt, url);
         self.insert_snippet(&snippet);
         self.status_msg = self.t("msg.image_url_inserted");
@@ -9131,12 +11299,13 @@ impl OpenMdApp {
 
     /// Upload through the configured uploader (PicGo or a custom
     /// command).
-    fn upload_image(&self, path: &std::path::Path) -> Result<String, String> {
-        if self.config.image_uploader.eq_ignore_ascii_case("custom") {
-            upload_via_custom_command(&self.config.image_uploader_command, path)
-        } else {
-            upload_via_picgo(path)
-        }
+    pub(crate) fn upload_image(&self, path: &std::path::Path) -> Result<String, String> {
+        upload_with(
+            &self.config.image_uploader,
+            &self.config.image_uploader_command,
+            &self.config.image_github_repo,
+            path,
+        )
     }
 
     /// Upload every local image referenced by the document and
@@ -9271,6 +11440,7 @@ impl OpenMdApp {
         // never silently overwrites a different same-named file (it
         // lands at pic-1.png instead); see images::copy_image_to_folder.
         let mut final_path = path.clone();
+        if self.config.image_apply_local {
         if let Some((folder, target_dir)) = self.copy_images_target() {
             if already_placed {
                 if path.parent() == Some(target_dir.as_path())
@@ -9292,6 +11462,7 @@ impl OpenMdApp {
                 }
             }
         }
+        }
         // 2. Display path: relative when the setting is on.
         let mut display = final_path.to_string_lossy().to_string();
         if self.config.image_use_relative_path {
@@ -9300,6 +11471,12 @@ impl OpenMdApp {
                 // document directory stay relative (movable doc).
                 if let Some(rel) = crate::images::relative_path(&dir, &final_path) {
                     display = rel.to_string_lossy().replace('\\', "/");
+                    if self.config.image_relative_prefix
+                        && !display.starts_with("./")
+                        && !display.starts_with("../")
+                    {
+                        display = format!("./{display}");
+                    }
                 }
             }
         }
@@ -9307,6 +11484,13 @@ impl OpenMdApp {
         // at the edit cursor while typing in a text block, else as
         // a new paragraph after the current block (last focused,
         // else document end), opened for editing.
+        if self.config.image_escape_url {
+            display = display
+                .replace('%', "%25")
+                .replace(' ', "%20")
+                .replace('(', "%28")
+                .replace(')', "%29");
+        }
         let snippet = crate::images::image_markdown(&alt, &display);
         if self.editing.is_some() && !self.editing_lone_image() {
             self.insert_at_edit_cursor(&snippet);
@@ -9315,17 +11499,19 @@ impl OpenMdApp {
         }
         // 4. PicGo upload in the background; on success the local
         // reference is rewritten to the remote URL (poll_picgo).
-        if self.config.image_upload_on_insert {
+        if self.config.image_apply_local
+            && (self.config.image_upload_on_insert
+                || (self.config.image_yaml_upload
+                    && crate::menu_ops::yaml_upload_enabled(&self.text)))
+        {
             let (tx, rx) = std::sync::mpsc::channel();
             let upload_path = final_path.clone();
             let uploader = self.config.image_uploader.clone();
             let uploader_command = self.config.image_uploader_command.clone();
+            let github_repo = self.config.image_github_repo.clone();
             std::thread::spawn(move || {
-                let result = if uploader.eq_ignore_ascii_case("custom") {
-                    upload_via_custom_command(&uploader_command, &upload_path)
-                } else {
-                    upload_via_picgo(&upload_path)
-                };
+                let result =
+                    upload_with(&uploader, &uploader_command, &github_repo, &upload_path);
                 let _ = tx.send(result);
             });
             self.picgo_jobs.push(PicGoJob {
@@ -9645,6 +11831,33 @@ impl OpenMdApp {
         if self.view == mode {
             return;
         }
+        // A pending slider jump / px focus request belongs
+        // to the old view's controls; it must not fire
+        // after the switch (R7).
+        self.clear_pending_image_controls();
+        // Source cursor starts where the Preview caret was
+        // (D-40: entering Source used to resurrect a stale
+        // TextEdit cursor, e.g. line 2, so the sparse line
+        // numbers and current-line wash sat on the wrong line).
+        let entering_source = matches!(mode, ViewMode::Source | ViewMode::Split)
+            && matches!(self.view, ViewMode::Preview);
+        // Only a real Preview caret (selection / editing /
+        // focused block) overrides the restored Source
+        // selection; with none, the previous Source selection
+        // is restored as before.
+        let preview_offset = if entering_source
+            && (self.doc_sel_range().is_some()
+                || self.editing.is_some()
+                || self.focus_block.is_some())
+        {
+            Some(self.cursor_doc_offset())
+        } else if entering_source && self.source_sel.is_none() {
+            // No caret anywhere yet: start at the top instead
+            // of resurrecting a stale TextEdit cursor.
+            Some(0)
+        } else {
+            None
+        };
         // Ctrl+/ and friends: commit whichever editor is active
         // (block edit in Preview, source debounce in Source/Split)
         // instead of dropping it on the floor.
@@ -9665,6 +11878,15 @@ impl OpenMdApp {
         self.view = mode;
         if matches!(mode, ViewMode::Source | ViewMode::Split) {
             self.set_source_buf(self.text.clone());
+            if let Some(offset) = preview_offset {
+                let offset = floor_char_boundary(&self.text, offset.min(self.text.len()));
+                let chars = self.text[..offset].chars().count();
+                self.source_cursor = Some(chars);
+                self.source_sel = Some(offset..offset);
+                if !self.source_virtual() {
+                    self.pending_source_sel = Some((chars, chars));
+                }
+            }
             if self.source_virtual() {
                 // Virtualized editor: no prev-buffer copy (see
                 // note_source_buf_edited). Cursor starts at the
@@ -9777,6 +11999,10 @@ impl OpenMdApp {
     }
 
     pub fn commit_source(&mut self) {
+        self.as_typing_commit(|s| s.commit_source_inner());
+    }
+
+    fn commit_source_inner(&mut self) {
         if self.source_buf != self.text {
             if self.source_virtual() {
                 // One clone (the new `text`); source_buf stays
@@ -9789,6 +12015,30 @@ impl OpenMdApp {
             }
         }
         self.source_dirty_since = None;
+    }
+
+    /// Document byte offset of the caret/selection start,
+    /// wherever it currently lives.
+    pub fn cursor_doc_offset(&self) -> usize {
+        if let Some(range) = self.doc_sel_range() {
+            return range.start;
+        }
+        if self.editing.is_some() {
+            if let Some(cursor) = &self.edit_cursor {
+                return self.editing_range.start
+                    + cursor.start.min(self.edit_buf.len());
+            }
+            return self.editing_range.start;
+        }
+        if let Some(sel) = &self.source_sel {
+            return sel.start.min(self.text.len());
+        }
+        if let Some(idx) = self.focus_block {
+            if let Some(block) = self.parsed.blocks.get(idx) {
+                return block.source_start;
+            }
+        }
+        0
     }
 
     pub fn jump_to_current_match(&mut self) {
@@ -9833,6 +12083,76 @@ impl OpenMdApp {
         }
     }
 
+    /// Close the find bar keeping the current match selected
+    /// in the document (Typora): typing then replaces the
+    /// match instead of going nowhere with focus lost.
+    pub fn close_search_select_match(&mut self) {
+        self.search.open = false;
+        self.search.show_replace = false;
+        if !matches!(self.view, ViewMode::Preview) {
+            return;
+        }
+        if self.editing.is_some() || self.editing_placeholder {
+            // Commit first so the match becomes a document
+            // selection typing can replace (F-15).
+            self.flush_pending_edits();
+            let text = self.text.clone();
+            self.search.refresh(&text);
+        }
+        if let Some((s, e)) = self.search.current_match() {
+            let s = floor_char_boundary(&self.text, s);
+            let e = floor_char_boundary(&self.text, e).max(s);
+            if s < e {
+                self.preview_select_all = false;
+                // F-15: land in the block editor with the match
+                // selected, like Typora's contenteditable
+                // selection — typing replaces it, arrows
+                // collapse inside the editor, Ctrl+B formats
+                // just the match. The old document-selection
+                // landing made formatting act on the whole
+                // focused block. Matches spanning blocks (or
+                // read-only) keep the document selection.
+                let single_block = self.block_index_at(s).filter(|&idx| {
+                    self.parsed
+                        .blocks
+                        .get(idx)
+                        .is_some_and(|b| s >= b.source_start && e <= b.source_end)
+                });
+                match single_block {
+                    Some(idx) if !self.read_only => {
+                        let block = self.parsed.blocks[idx].clone();
+                        self.doc_sel = None;
+                        self.start_editing(idx);
+                        if self.editing == Some(idx) {
+                            self.set_edit_selection(
+                                s - block.source_start,
+                                e - block.source_start,
+                            );
+                            self.scroll_to = Some(idx);
+                            return;
+                        }
+                        self.doc_sel = Some(crate::docsel::DocSelection {
+                            anchor: s,
+                            focus: e,
+                        });
+                        self.focus_block = Some(idx);
+                        self.scroll_to = Some(idx);
+                    }
+                    _ => {
+                        self.doc_sel = Some(crate::docsel::DocSelection {
+                            anchor: s,
+                            focus: e,
+                        });
+                        if let Some(idx) = self.block_index_at(s) {
+                            self.focus_block = Some(idx);
+                            self.scroll_to = Some(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn replace_current(&mut self) {
         self.flush_pending_edits();
         self.search.refresh(&self.text.clone());
@@ -9843,6 +12163,28 @@ impl OpenMdApp {
             return;
         };
         let replacement = self.search.replace.clone();
+        // Regex mode expands $1-style capture references
+        // (Typora); literal mode inserts verbatim.
+        let replacement = if self.search.regex {
+            match crate::util::build_search_regex(
+                &self.search.query,
+                self.search.case_sensitive,
+                self.search.whole_word,
+            ) {
+                Ok(re) => match crate::util::regex_expand_at(
+                    &re,
+                    &self.text,
+                    s..e,
+                    replacement.as_str(),
+                ) {
+                    Some(expanded) => expanded,
+                    None => return,
+                },
+                Err(()) => return,
+            }
+        } else {
+            replacement
+        };
         self.commit_range(s..e, &replacement);
         self.search.refresh(&self.text);
     }
@@ -9852,25 +12194,40 @@ impl OpenMdApp {
         if self.search.query.is_empty() {
             return;
         }
-        let matches = crate::util::find_matches_ex(
-            &self.text,
-            &self.search.query,
-            self.search.case_sensitive,
-            self.search.whole_word,
-        );
+        self.search.refresh(&self.text.clone());
+        let matches = self.search.matches.clone();
         if matches.is_empty() {
             return;
         }
         let count = matches.len();
         let replacement = self.search.replace.clone();
-        let mut out = String::with_capacity(self.text.len());
-        let mut cursor = 0usize;
-        for (s, e) in matches {
-            out.push_str(&self.text[cursor..s]);
-            out.push_str(&replacement);
-            cursor = e;
-        }
-        out.push_str(&self.text[cursor..]);
+        let out = if self.search.regex {
+            match crate::util::build_search_regex(
+                &self.search.query,
+                self.search.case_sensitive,
+                self.search.whole_word,
+            ) {
+                Ok(re) => match crate::util::regex_replace_all(
+                    &re,
+                    &self.text,
+                    replacement.as_str(),
+                ) {
+                    Ok(out) => out,
+                    Err(()) => return,
+                },
+                Err(()) => return,
+            }
+        } else {
+            let mut out = String::with_capacity(self.text.len());
+            let mut cursor = 0usize;
+            for (s, e) in matches {
+                out.push_str(&self.text[cursor..s]);
+                out.push_str(&replacement);
+                cursor = e;
+            }
+            out.push_str(&self.text[cursor..]);
+            out
+        };
         self.commit_whole(&out);
         self.status_msg = self.tf("msg.replaced", &[&count.to_string()]);
     }
@@ -9992,7 +12349,15 @@ impl OpenMdApp {
     }
 
     fn apply_config_live_persist(&mut self, ctx: &Context, persist: bool) {
-        let ext_changed = self.ext != self.config.extensions;
+        let mut effective = self.config.extensions;
+        effective.autolink = self.config.autolink;
+        effective.strict = self.config.markdown_strict;
+        effective.unicode_punct = self.config.unicode_punctuation;
+        effective.latex_delimiters = self.config.math_latex_delimiters;
+        effective.code_block_math = self.config.math_code_block;
+        effective.physics = self.config.math_physics;
+        effective.legacy_inline_math = self.config.math_legacy_inline;
+        let ext_changed = self.ext != effective;
         self.apply_config_inner(ctx);
         if persist {
             self.persist_config();
@@ -10007,9 +12372,33 @@ impl OpenMdApp {
 
     fn apply_config_inner(&mut self, ctx: &Context) {
         self.ext = self.config.extensions;
+        self.ext.autolink = self.config.autolink;
+        self.ext.strict = self.config.markdown_strict;
+        self.ext.unicode_punct = self.config.unicode_punctuation;
+        self.ext.latex_delimiters = self.config.math_latex_delimiters;
+        self.ext.code_block_math = self.config.math_code_block;
+        self.ext.physics = self.config.math_physics;
+        self.ext.legacy_inline_math = self.config.math_legacy_inline;
         self.lang = Lang::from_code(&self.config.language);
-        self.theme_name = self.config.theme.clone();
-        self.theme = theme::theme_by_name(&self.config.theme);
+        // Migrate codes no longer in the picker (D-64) so the
+        // language dropdown never shows a raw unknown code.
+        if self.config.language != "system"
+            && !self.config.language.eq_ignore_ascii_case(self.lang.code())
+        {
+            self.config.language = self.lang.code().to_string();
+        }
+        // Separate dark-mode theme: when the chosen theme is a
+        // dark one, the dedicated dark theme takes over.
+        let effective_theme = if self.config.dark_theme_separate
+            && theme::theme_by_name(&self.config.theme).dark
+            && !self.config.dark_theme.is_empty()
+        {
+            self.config.dark_theme.clone()
+        } else {
+            self.config.theme.clone()
+        };
+        self.theme_name = effective_theme;
+        self.theme = theme::theme_by_name(&self.theme_name);
         // The theme was just (re)loaded: refresh the live-reload
         // stamp for the (possibly new) name, or check_theme_reload
         // sees a stale stamp and reloads + drops the highlight
@@ -10021,7 +12410,7 @@ impl OpenMdApp {
     }
 
     pub fn set_theme(&mut self, name: &str, ctx: &Context) {
-        self.config.theme = name.to_string();
+        self.config.theme = crate::theme::normalize_theme_name(name);
         self.apply_config(ctx);
     }
 }
@@ -10032,6 +12421,10 @@ impl OpenMdApp {
 
 impl eframe::App for OpenMdApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // F-11: a typing pause ends the undo burst. Before
+        // shortcuts/rendering, so the event that woke the app
+        // (next keystroke, Ctrl+Z) sees the split.
+        self.checkpoint_typing_burst_if_paused();
         let frame_t0 = crate::startup_prof::frame_begin();
         if !self.profiled_first_frame {
             crate::startup_prof::mark("first_update_enter");
@@ -10100,6 +12493,36 @@ impl eframe::App for OpenMdApp {
         if !self.confirm_modal_open() {
             self.handle_shortcuts(ctx);
         }
+        // Ctrl+wheel zoom (Appearance setting).
+        if self.config.ctrl_wheel_zoom {
+            let zd = ctx.input(|i| i.zoom_delta());
+            if (zd - 1.0).abs() > f32::EPSILON {
+                self.set_zoom(self.zoom * zd);
+            }
+        }
+        // Instant rendering: show the focused block's Markdown
+        // source as soon as focus lands on it.
+        if self.config.instant_render
+            && !self.read_only
+            && !self.settings_open
+            && self.editing.is_none()
+            && matches!(self.view, ViewMode::Preview)
+        {
+            if let Some(idx) = self.focus_block {
+                let last_id = egui::Id::new("instant-render-block");
+                let last: Option<usize> = ctx.data(|d| d.get_temp(last_id).unwrap_or(None));
+                if last != Some(idx) && idx < self.parsed.blocks.len() {
+                    ctx.data_mut(|d| d.insert_temp(last_id, Some(idx)));
+                    self.start_editing(idx);
+                }
+            }
+        }
+        // Always-on-top restored from config.
+        if self.config.always_on_top {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+        }
         // Drag-and-drop: image files are inserted, .md files are
         // opened (ignored while a confirmation holds the document).
         let dropped = if self.confirm_modal_open()
@@ -10122,11 +12545,22 @@ impl eframe::App for OpenMdApp {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_lowercase();
+                if path.is_dir() {
+                    // File-page drop rule for folders.
+                    if self.config.drop_folder_action != "ignore" {
+                        self.load_folder(path);
+                        self.show_sidebar_panel(SidebarTab::Files);
+                    }
+                    continue;
+                }
                 match ext.as_str() {
                     "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "svgz" | "bmp" | "avif" => {
                         self.insert_image_file(path)
                     }
-                    "md" | "markdown" | "mdown" | "txt" => {
+                    e if crate::fileindex::is_markdown_ext(e) => {
+                        if self.config.drop_markdown_action == "ignore" {
+                            continue;
+                        }
                         if doc_taken {
                             self.window_requests.push(WindowRequest::OpenFile(path));
                         } else {
@@ -10135,6 +12569,9 @@ impl eframe::App for OpenMdApp {
                         }
                     }
                     _ if crate::pandoc::reader_for_extension(&ext).is_some() => {
+                        if self.config.drop_importable_action == "ignore" {
+                            continue;
+                        }
                         if doc_taken {
                             self.window_requests
                                 .push(WindowRequest::ImportFile(path));
@@ -10202,11 +12639,20 @@ impl eframe::App for OpenMdApp {
             true
         };
         if menu_visible {
-            // Settings disables the main UI like a confirm modal
-            // (v19): Tab focus used to escape the settings window
-            // into the document/menu behind it.
-            let modal = self.confirm_modal_open() || self.pending_load.is_some() || self.settings_open;
-            egui::TopBottomPanel::top("menu-bar").show(ctx, |ui| {
+            // Typora keeps the menu bar enabled while Preferences
+            // is open (D-77); only confirm modals disable it.
+            let modal = self.confirm_modal_open() || self.pending_load.is_some();
+            // Typora's menu bar sits flush: no panel margin, no
+            // bottom rule, warm-grey fill on light themes.
+            let bar_fill = if self.theme.dark {
+                self.theme.panel
+            } else {
+                egui::Color32::from_rgb(0xf6, 0xf5, 0xf4)
+            };
+            egui::TopBottomPanel::top("menu-bar")
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(bar_fill).inner_margin(egui::Margin::ZERO))
+                .show(ctx, |ui| {
                 if modal {
                     ui.disable();
                 }
@@ -10225,9 +12671,15 @@ impl eframe::App for OpenMdApp {
             }
             let modal = self.confirm_modal_open() || self.pending_load.is_some() || self.settings_open;
             let panel = egui::SidePanel::left("sidebar")
-                .default_width(self.config.sidebar_width.unwrap_or(240.0))
-                .width_range(180.0..=360.0)
+                .default_width(self.config.sidebar_width.unwrap_or(270.0))
+                .width_range(180.0..=480.0)
                 .resizable(true)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(self.theme.panel)
+                        .inner_margin(egui::Margin::ZERO),
+                )
                 .show(ctx, |ui| {
                     if modal {
                         ui.disable();
@@ -10242,16 +12694,6 @@ impl eframe::App for OpenMdApp {
                 }
             }
         }
-        let modal = self.confirm_modal_open() || self.pending_load.is_some() || self.settings_open;
-        egui::TopBottomPanel::bottom("status-bar").show(ctx, |ui| {
-            if modal {
-                ui.disable();
-            }
-            self.show_status_bar(ui);
-        });
-        if !self.profiled_first_frame {
-            crate::startup_prof::mark("first_status_done");
-        }
         let modal = self.confirm_modal_open() || self.settings_open;
         // The editing area paints with the theme `--bg`; `--panel`
         // is only the chrome (menu/sidebar/status) around it.
@@ -10265,7 +12707,12 @@ impl eframe::App for OpenMdApp {
                     // so content never slides under it.
                     right: 0,
                     top: 8,
-                    bottom: 8,
+                    // Editor-toolbar pill (when enabled) gets a
+                    // reserved strip so it never covers document
+                    // text (D-80); otherwise the document runs
+                    // to the window bottom under the floating
+                    // status clusters, as in Typora.
+                    bottom: if self.config.floating_toolbar { 56 } else { 8 },
                 }),
             )
             .show(ctx, |ui| {
@@ -10276,6 +12723,12 @@ impl eframe::App for OpenMdApp {
         });
         if !self.profiled_first_frame {
             crate::startup_prof::mark("first_central_done");
+        }
+        // Floating status clusters over the document (D-22),
+        // drawn after the central panel, before windows/popovers.
+        self.show_status_bar(ctx);
+        if !self.profiled_first_frame {
+            crate::startup_prof::mark("first_status_done");
         }
         self.show_windows(ctx);
         // Drag-and-drop hover feedback (Typora shows a drop
@@ -10369,205 +12822,379 @@ impl eframe::App for OpenMdApp {
 }
 
 impl OpenMdApp {
-    fn show_status_bar(&mut self, ui: &mut egui::Ui) {
-        // Narrow windows (or an open sidebar) must not overlap
-        // status items: low-priority stats hide first, and the
-        // status message (often a long path) middle-truncates.
-        let bar_w = ui.available_width();
-        let show_read = bar_w > 980.0;
-        let show_lines = bar_w > 860.0;
-        let show_chars = bar_w > 740.0;
-        let show_spell = bar_w > 760.0;
-        // File deleted externally: mark it in the status bar.
-        // Single source of truth is the flag maintained by
-        // check_external_change (v19 fix2 I5): the badge used to
-        // stat the path itself once a second and could disagree
-        // with the close-confirmation flag.
-        let file_deleted = self.file_deleted_on_disk;
-        ui.horizontal(|ui| {
-            // Flat chrome buttons (Typora's status bar is bare
-            // icons/text, no boxed buttons) with hover tooltips.
-            let flat = |ui: &mut egui::Ui, label: String, tip: String| {
-                ui.add(egui::Button::new(RichText::new(label).small()).frame(false))
-                    .on_hover_text(tip)
-            };
-            if flat(ui, self.t("status.sidebar"), self.t("status.sidebar_tip")).clicked() {
+    /// Status bar, Typora-shaped (1400x900 sampling): 28px,
+    /// editor-width only, bare icons on the left (sidebar
+    /// toggle ○/<, source </>), and on the right only the word
+    /// count; hovering the right end reveals the spellcheck
+    /// language and the expand chevron. No Saved/Unsaved label
+    /// (the window-title dot carries that), no resident stats.
+    /// View → Toggle Word Count Popover: the popover anchors to
+    /// the status bar, so opening it while the bar is hidden
+    /// shows the bar too (never a floating card with no anchor).
+    pub fn toggle_word_count(&mut self) {
+        if self.word_count_open {
+            self.word_count_open = false;
+        } else {
+            self.config.show_status_bar = true;
+            self.persist_config();
+            self.word_count_open = true;
+        }
+    }
+
+    /// Floating status clusters (Typora, D-22): no resident
+    /// bar — the sidebar/source icons float at the bottom
+    /// left of the editing area and the word count at the
+    /// bottom right, over the document. Only the two small
+    /// clusters intercept clicks; the document between and
+    /// under them stays live.
+    fn show_status_bar(&mut self, ctx: &Context) {
+        if !self.config.show_status_bar
+            || self.settings_open
+            || self.confirm_modal_open()
+            || self.pending_load.is_some()
+        {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let sidebar_w = if self.sidebar_open {
+            self.config.sidebar_width.unwrap_or(270.0)
+        } else {
+            0.0
+        };
+        let y = screen.bottom() - 28.0;
+        egui::Area::new(egui::Id::new("openmd-status-left"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(screen.left() + sidebar_w, y))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(460.0, 28.0),
+                    egui::Sense::hover(),
+                );
+                self.draw_status_left(ui, rect);
+            });
+        egui::Area::new(egui::Id::new("openmd-status-right"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(screen.right() - 300.0, y))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(300.0, 28.0),
+                    egui::Sense::hover(),
+                );
+                self.draw_status_right(ui, rect);
+            });
+    }
+
+    fn draw_status_left(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let pal_rest = crate::theme::blend(self.theme.bg, self.theme.text, 0.55);
+        let pal_strong = crate::theme::blend(self.theme.bg, self.theme.text, 0.88);
+        let cy = rect.center().y;
+        let mut x = rect.left() + 12.0;
+        let in_source = self.view == ViewMode::Source;
+        // Sidebar toggle: ○ when closed, < when open. Hidden
+        // in source mode, where the exit button takes the left.
+        if !in_source {
+            let btn = egui::Rect::from_center_size(
+                egui::pos2(x + 8.0, cy),
+                egui::vec2(22.0, 28.0),
+            );
+            let resp = ui.interact(btn, ui.id().with("status-sidebar"), egui::Sense::click());
+            let color = if resp.hovered() { pal_strong } else { pal_rest };
+            if self.sidebar_open {
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        egui::pos2(btn.center().x + 2.5, cy - 5.0),
+                        egui::pos2(btn.center().x - 2.5, cy),
+                        egui::pos2(btn.center().x + 2.5, cy + 5.0),
+                    ],
+                    egui::Stroke::new(1.4_f32, color),
+                ));
+            } else {
+                ui.painter().circle_stroke(
+                    btn.center(),
+                    5.0,
+                    egui::Stroke::new(1.3_f32, color),
+                );
+            }
+            if resp
+                .on_hover_text(self.t("status.sidebar_tip"))
+                .clicked()
+            {
                 self.sidebar_open = !self.sidebar_open;
             }
-            if flat(ui, self.t("status.source"), self.t("status.source_tip")).clicked() {
+            x += 28.0;
+        }
+        // Source-mode toggle: bare </> icon, or the grey
+        // "</> Exit Source Code Mode" button while in source.
+        if in_source {
+            let label = format!("</> {}", self.t("status.exit_source"));
+            let galley = status_text(ui, &label, pal_rest, 260.0);
+            let btn = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.top()),
+                egui::vec2(galley.size().x + 24.0, 28.0),
+            );
+            let resp = ui.interact(btn, ui.id().with("status-source"), egui::Sense::click());
+            let fill = crate::theme::blend(self.theme.bg, self.theme.text, 0.07);
+            ui.painter().rect_filled(btn, 0.0, fill);
+            let color = if resp.hovered() { pal_strong } else { pal_rest };
+            let galley = status_text(ui, &label, color, 260.0);
+            ui.painter().galley(
+                egui::pos2(btn.left() + 12.0, cy - galley.size().y / 2.0),
+                galley,
+                color,
+            );
+            if resp.clicked() {
                 self.toggle_source_mode();
             }
-            let stats = self.stats();
-            if self.stats_job.is_some() {
-                // Fresh stats are counting in the background;
-                // wake soon to show them (see `stats`).
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(20));
+            x = btn.right() + 12.0;
+        } else {
+            let btn = egui::Rect::from_center_size(
+                egui::pos2(x + 9.0, cy),
+                egui::vec2(26.0, 28.0),
+            );
+            let resp = ui.interact(btn, ui.id().with("status-source"), egui::Sense::click());
+            let color = if resp.hovered() { pal_strong } else { pal_rest };
+            let galley = status_text(ui, "</>", color, 40.0);
+            ui.painter().galley(
+                egui::pos2(btn.center().x - galley.size().x / 2.0, cy - galley.size().y / 2.0),
+                galley,
+                color,
+            );
+            if resp
+                .on_hover_text(self.t("status.source_tip"))
+                .clicked()
+            {
+                self.toggle_source_mode();
             }
-            let is_modified = self.effective_modified();
-            let modified = if is_modified {
-                self.t("status.unsaved")
-            } else {
-                self.t("status.saved")
-            };
-            ui.label(RichText::new(modified).small().color(if is_modified {
-                egui::Color32::from_rgb(0xcb, 0x44, 0x3a)
-            } else {
-                self.theme.muted
-            }));
-            if file_deleted {
-                ui.label(
-                    RichText::new(self.t("status.file_deleted"))
-                        .small()
-                        .strong()
-                        .color(egui::Color32::from_rgb(0xcb, 0x44, 0x3a)),
-                )
-                .on_hover_text(
-                    self.path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default(),
-                );
+            x += 34.0;
+        }
+        // Exception badges (no Typora counterpart, kept small):
+        // externally deleted file, large file, focus/typewriter.
+        let badge = |ui: &egui::Ui, x: &mut f32, text: &str, color: egui::Color32| {
+            let galley = status_text(ui, text, color, 240.0);
+            let w = galley.size().x;
+            ui.painter()
+                .galley(egui::pos2(*x, cy - galley.size().y / 2.0), galley, color);
+            *x += w + 14.0;
+        };
+        if self.file_deleted_on_disk {
+            badge(
+                ui,
+                &mut x,
+                &self.t("status.file_deleted"),
+                egui::Color32::from_rgb(0xcb, 0x44, 0x3a),
+            );
+        }
+        let large_bytes = match &self.pending_load {
+            Some(p) => Some(p.size),
+            None if self.text.len() as u64 > crate::bigfile::LARGE_FILE_BYTES => {
+                Some(self.text.len() as u64)
             }
-            // Large-file indication (v18): shown instead of any
-            // warning dialog, like the reference editor's status
-            // badge. Pending load size wins over current text.
-            let large_bytes = match &self.pending_load {
-                Some(p) => Some(p.size),
-                None if self.text.len() as u64 > crate::bigfile::LARGE_FILE_BYTES => {
-                    Some(self.text.len() as u64)
-                }
-                None => None,
-            };
-            if let Some(bytes) = large_bytes {
-                ui.label(
-                    RichText::new(self.tf(
-                        "status.large_file",
-                        &[&crate::bigfile::size_text(bytes)],
-                    ))
-                    .small()
-                    .color(self.theme.muted),
-                );
-            }
-            if self.focus_mode {
-                ui.label(
-                    RichText::new(self.t("status.focus"))
-                        .small()
-                        .strong()
-                        .color(self.theme.accent),
-                );
-            }
-            if self.typewriter_mode {
-                ui.label(
-                    RichText::new(self.t("status.typewriter"))
-                        .small()
-                        .strong()
-                        .color(self.theme.accent),
-                );
-            }
-            if self.pdf_export_job.is_some()
-                && ui.small_button(self.t("dlg.cancel")).clicked()
+            None => None,
+        };
+        if let Some(bytes) = large_bytes {
+            let text = self.tf(
+                "status.large_file",
+                &[&crate::bigfile::size_text(bytes)],
+            );
+            badge(ui, &mut x, &text, self.theme.muted);
+        }
+        if self.focus_mode {
+            badge(ui, &mut x, &self.t("status.focus"), self.theme.accent);
+        }
+        if self.typewriter_mode {
+            badge(ui, &mut x, &self.t("status.typewriter"), self.theme.accent);
+        }
+        if self.pdf_export_job.is_some() {
+            let btn = egui::Rect::from_min_size(
+                egui::pos2(x, rect.top() + 3.0),
+                egui::vec2(64.0, 22.0),
+            );
+            if ui
+                .put(btn, egui::Button::new(self.t("dlg.cancel")).small())
+                .clicked()
             {
                 self.cancel_pdf_export();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if show_read {
-                    ui.label(
-                        RichText::new(self.tf("status.read", &[&stats.reading_minutes.max(0.0).round().to_string()]))
-                            .small(),
-                    );
-                }
-                if show_lines {
-                    ui.label(RichText::new(self.tf("status.lines", &[&stats.lines.to_string()])).small());
-                }
-                if show_chars {
-                    ui.label(RichText::new(self.tf("status.chars", &[&stats.chars.to_string()])).small());
-                }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(
-                                self.tf("status.words", &[&stats.words.to_string()]),
-                            )
-                            .small(),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_text(self.t("status.words_tip"))
-                    .clicked()
-                {
-                    // Toggle, like Typora's word-count popover.
-                    self.word_count_open = !self.word_count_open;
-                }
-                // Status message budget: whatever width remains
-                // after the fixed items, middle-truncated so a
-                // long path keeps its file name visible.
-                let reserved = 430.0
-                    + if file_deleted { 160.0 } else { 0.0 }
-                    + if self.focus_mode { 60.0 } else { 0.0 }
-                    + if self.typewriter_mode { 80.0 } else { 0.0 };
-                let msg_budget = ((bar_w - reserved) / 7.0).clamp(0.0, 90.0) as usize;
-                if msg_budget >= 20 {
-                    // Transient status (v19): a changed message
-                    // restarts its clock; after its TTL the bar
-                    // falls back to Ready instead of showing a
-                    // stale full path forever. Hover still shows
-                    // the full current message while it is up.
-                    if self.status_seen.0 != self.status_msg {
-                        self.status_seen = (self.status_msg.clone(), Instant::now());
-                    }
-                    let ttl = status_ttl(&self.status_msg);
-                    let age = self.status_seen.1.elapsed();
-                    let display = if age >= ttl {
-                        self.t("msg.ready")
-                    } else {
-                        ui.ctx().request_repaint_after(ttl - age);
-                        self.status_msg.clone()
-                    };
-                    let msg = crate::sidebar::truncate_middle(&display, msg_budget);
-                    ui.label(RichText::new(msg).small().color(self.theme.muted))
-                        .on_hover_text(display);
-                }
-                if !show_spell {
-                    return;
-                }
-                // Spell status (Typora §3.4): click to toggle spellcheck.
-                let spell_lang = self.spell.language.clone();
-                let spell_label = if !self.config.spellcheck {
-                    self.t("status.spell_off")
-                } else if self.spell.is_pending() {
-                    // First frame only: engine builds next frame.
-                    // Show "loading", not spell_ok — the dictionary
-                    // may turn out to be missing.
-                    self.tf("status.spell_loading", &[&spell_lang])
-                } else if !self.spell.available() {
-                    // Selected language has no usable dictionary:
-                    // say which one, spellcheck is paused.
-                    self.tf("status.spell_missing_lang", &[&spell_lang])
-                } else {
-                    match self.spell_error_count() {
-                        // Count still running (chunked): show the
-                        // dictionary name and keep frames coming.
-                        None => {
-                            ui.ctx().request_repaint();
-                            self.tf("status.spell_ok", &[&spell_lang])
-                        }
-                        Some(0) => self.tf("status.spell_ok", &[&spell_lang]),
-                        Some(n) => self.tf(
-                            "status.spell_errors",
-                            &[&spell_lang, &n.to_string()],
-                        ),
-                    }
-                };
-                if ui
-                    .add(egui::Button::new(RichText::new(spell_label).small()).frame(false))
-                    .on_hover_text(self.t("status.spell_tip"))
-                    .clicked()
-                {
-                    self.toggle_spellcheck();
-                }
-            });
+            x += 72.0;
+        }
+        // Transient status message: shown while fresh, then
+        // gone (Typora has no resident message / Ready label).
+        if self.status_seen.0 != self.status_msg {
+            self.status_seen = (self.status_msg.clone(), Instant::now());
+        }
+        let ttl = status_ttl(&self.status_msg);
+        let age = self.status_seen.1.elapsed();
+        let right_reserve = 8.0;
+        // Typora shows no toast for a routine open/save (D-22);
+        // only errors and notable events surface here.
+        let routine = ["msg.opened", "msg.saved"].iter().any(|key| {
+            let template = self.t(key);
+            let prefix = template.split("{}").next().unwrap_or("");
+            !prefix.is_empty() && self.status_msg.starts_with(prefix)
         });
+        if !routine && age < ttl && rect.right() - right_reserve > x + 60.0 {
+            ui.ctx().request_repaint_after(ttl - age);
+            let budget = ((rect.right() - right_reserve - x) / 7.0).max(0.0) as usize;
+            let msg = crate::sidebar::truncate_middle(&self.status_msg, budget);
+            let galley = status_text(ui, &msg, self.theme.muted, rect.right() - x);
+            // Floating over the document: a soft pill keeps the
+            // transient message readable over text (Typora has
+            // no resident bar to sit on).
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(x - 4.0, cy - 11.0),
+                    egui::vec2(galley.size().x + 12.0, 22.0),
+                ),
+                4.0,
+                crate::theme::blend(self.theme.bg, self.theme.text, 0.07),
+            );
+            ui.painter()
+                .galley(egui::pos2(x + 2.0, cy - galley.size().y / 2.0), galley, self.theme.muted);
+        }
+    }
+
+    fn draw_status_right(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        if self.view == ViewMode::Source {
+            return;
+        }
+        let pal_rest = crate::theme::blend(self.theme.bg, self.theme.text, 0.55);
+        let pal_strong = crate::theme::blend(self.theme.bg, self.theme.text, 0.88);
+        // Typora-measured (D-22): word-count ink ends 37px from
+        // the window's right edge, baseline 3px above centre.
+        let cy = rect.center().y - 3.0;
+        // Right end: word count; hover reveals the spellcheck
+        // icon + chevron on a short grey segment (Typora's
+        // expanding footer group).
+        let stats = self.stats();
+        if self.stats_job.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(20));
+        }
+        // Typora shows "selected / total" while a selection
+        // exists (F-08), plain total otherwise.
+        let words_label = match self.selected_word_count() {
+            Some(sel) if sel > 0 => self.tf(
+                "status.words_selected",
+                &[&sel.to_string(), &stats.words.to_string()],
+            ),
+            _ => self.tf("status.words", &[&stats.words.to_string()]),
+        };
+        let words_galley = status_text(ui, &words_label, pal_rest, 160.0);
+        let words_w = words_galley.size().x;
+        let hover_zone = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 260.0, rect.top()),
+            rect.max,
+        );
+        let hovering = self.word_count_open
+            || ui
+                .input(|i| i.pointer.hover_pos())
+                .map(|p| hover_zone.contains(p))
+                .unwrap_or(false);
+        let rx = rect.right() - 37.0;
+        if hovering {
+            // Grey segment behind words + chevron only
+            // (Typora: #F0F0F0, words stay put, D-22).
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rx - words_w - 12.0, rect.top() + 1.0),
+                    egui::pos2(rect.right() - 9.0, rect.bottom()),
+                ),
+                0.0,
+                crate::theme::blend(self.theme.bg, self.theme.text, 0.075),
+            );
+            // Chevron (expand/collapse) at the far right.
+            let chev_c = egui::pos2(rect.right() - 25.0, cy);
+            let pts = if self.word_count_open {
+                vec![
+                    egui::pos2(chev_c.x - 4.0, cy - 2.0),
+                    egui::pos2(chev_c.x + 4.0, cy - 2.0),
+                    egui::pos2(chev_c.x, cy + 3.0),
+                ]
+            } else {
+                vec![
+                    egui::pos2(chev_c.x - 4.0, cy + 2.0),
+                    egui::pos2(chev_c.x + 4.0, cy + 2.0),
+                    egui::pos2(chev_c.x, cy - 3.0),
+                ]
+            };
+            ui.painter().add(egui::Shape::convex_polygon(
+                pts,
+                pal_rest,
+                egui::Stroke::NONE,
+            ));
+        }
+        let words_rect = egui::Rect::from_min_max(
+            egui::pos2(rx - words_w - 6.0, rect.top()),
+            egui::pos2(rect.right() - 9.0, rect.bottom()),
+        );
+        let resp = ui.interact(words_rect, ui.id().with("status-words"), egui::Sense::click());
+        let color = if resp.hovered() || self.word_count_open {
+            pal_strong
+        } else {
+            pal_rest
+        };
+        let galley = status_text(ui, &words_label, color, 160.0);
+        ui.painter().galley(
+            egui::pos2(rx - words_w, cy - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+        // Long hover shows the "Word Count" tooltip (D-22,
+        // R5-measured above the bar); a short hover only
+        // expands the grey segment.
+        if resp
+            .on_hover_text(self.t("settings.word_count_sec"))
+            .clicked()
+        {
+            self.word_count_open = !self.word_count_open;
+        }
+        if hovering {
+            // Spellcheck icon (Typora's A✓, no text label),
+            // click toggles spellcheck; the state text lives
+            // in the tooltip.
+            let spell_label = self.spell_status_label();
+            let galley = status_text(ui, "A✓", pal_rest, 40.0);
+            let w = galley.size().x;
+            let spell_rect = egui::Rect::from_min_max(
+                egui::pos2(rx - words_w - 12.0 - w - 14.0, rect.top()),
+                egui::pos2(rx - words_w - 12.0, rect.bottom()),
+            );
+            let resp = ui.interact(spell_rect, ui.id().with("status-spell"), egui::Sense::click());
+            let color = if resp.hovered() { pal_strong } else { pal_rest };
+            let galley = status_text(ui, "A✓", color, 40.0);
+            ui.painter().galley(
+                egui::pos2(spell_rect.right() - 7.0 - w, cy - galley.size().y / 2.0),
+                galley,
+                color,
+            );
+            if resp.on_hover_text(spell_label).clicked() {
+                self.toggle_spellcheck();
+            }
+        }
+    }
+
+    /// Footer spell label in Typora's shape: the dictionary
+    /// language ("EN-US"), with the error count appended when
+    /// there are any; explicit text when off/unavailable.
+    fn spell_status_label(&mut self) -> String {
+        let lang = self.spell.language.replace('_', "-").to_uppercase();
+        if !self.config.spellcheck {
+            return self.t("status.spell_off");
+        }
+        if self.spell.is_pending() {
+            return self.tf("status.spell_loading", &[&lang]);
+        }
+        if !self.spell.available() {
+            return self.tf("status.spell_missing_lang", &[&lang]);
+        }
+        match self.spell_error_count() {
+            None => {
+                // Count still running (chunked): keep frames coming.
+                lang
+            }
+            Some(0) => lang,
+            Some(n) => format!("{lang}: {n}"),
+        }
     }
 
     /// Loading state for a large file opening in the background
@@ -10632,40 +13259,136 @@ impl OpenMdApp {
             self.show_loading(ui);
             return;
         }
-        if self.search.open {
-            self.show_search_bar(ctx, ui);
-        }
+        // The find bar overlays the document top instead of
+        // pushing it down (R5 D-36: Typora's bar covers the
+        // YAML block; content does not move). Drawn after the
+        // document, below, in a floating Area.
+        let central_rect = ui.available_rect_before_wrap();
         match self.view {
             ViewMode::Preview => {
-                self.doc_scroll_area()
+                let rect = ui.available_rect_before_wrap();
+                let out = self
+                    .doc_scroll_area()
                     .id_salt("doc-scroll")
                     .show_viewport(ui, |ui, viewport| {
+                        self.doc_viewport_h = viewport.height();
+                        self.doc_scroll_y = viewport.min.y;
                         ui.set_width(ui.available_width());
                         render::render_blocks(self, ui, true, viewport);
                     });
+                let scrollable = out.content_size.y > out.inner_rect.height() + 1.0;
+                self.paint_scroll_track_wash(ui, rect, scrollable);
             }
             ViewMode::Source => {
-                self.show_source_editor(ui, ui.available_width());
+                // The centred source column lives inside the
+                // editor's own ScrollArea (F-32/D-85: wrapping
+                // the ScrollArea in horizontal/vertical here
+                // collapsed its viewport to a few lines).
+                let rect = ui.available_rect_before_wrap();
+                let avail = ui.available_width();
+                self.show_source_editor(ui, avail);
+                let lines = self
+                    .source_line_count_cache
+                    .map(|(_, _, _, n)| n)
+                    .unwrap_or(usize::MAX);
+                let scrollable =
+                    lines as f32 * self.font_size() * 1.6 > rect.height() * 0.5;
+                self.paint_scroll_track_wash(ui, rect, scrollable);
             }
             ViewMode::Split => {
                 ui.columns(2, |cols| {
                     let w0 = cols[0].available_width();
                     self.show_source_editor(&mut cols[0], w0);
-                    self.doc_scroll_area()
+                    let rect = cols[1].available_rect_before_wrap();
+                    let out = self
+                        .doc_scroll_area()
                         .id_salt("split-preview")
                         .show_viewport(&mut cols[1], |ui, viewport| {
                             ui.set_width(ui.available_width());
                             render::render_blocks(self, ui, false, viewport);
                         });
+                    let scrollable =
+                        out.content_size.y > out.inner_rect.height() + 1.0;
+                    self.paint_scroll_track_wash(&cols[1], rect, scrollable);
                 });
             }
         }
+        if self.search.open && !self.settings_open && !self.confirm_modal_open() {
+            // Overlay strip across the central panel top,
+            // starting where the in-flow bar used to start
+            // (panel margin 8/8, no right inset) so the
+            // input keeps its measured x98/y36 position.
+            let pos = central_rect.min - egui::vec2(8.0, 8.0);
+            let width = central_rect.width() + 8.0;
+            let bar_h = if self.search.show_replace { 74.0 } else { 42.0 };
+            let fill = self.theme.bg;
+            egui::Area::new(egui::Id::new("openmd-find-bar"))
+                .order(egui::Order::Middle)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    // Swallow clicks on the strip's empty parts
+                    // so they do not fall through to the block
+                    // underneath; widgets drawn after win.
+                    ui.interact(
+                        egui::Rect::from_min_size(pos, egui::vec2(width, bar_h)),
+                        egui::Id::new("openmd-find-bar-bg"),
+                        egui::Sense::click(),
+                    );
+                    egui::Frame::new()
+                        .fill(fill)
+                        .inner_margin(egui::Margin {
+                            left: 8,
+                            right: 0,
+                            top: 8,
+                            bottom: 2,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(central_rect.width());
+                            self.show_search_bar(ctx, ui);
+                        });
+                });
+        }
+    }
+
+    /// Typora's document scrollbar track is 12px wide with an
+    /// 8px handle flush right (D-23); egui paints track and
+    /// handle at one width (8px), so paint the extra 4px of
+    /// track wash left of the bar while the pointer is over
+    /// the bar strip itself — the same wash egui uses for
+    /// its 8px. R6: painting it on any document hover left
+    /// the track showing at rest, where Typora has none.
+    fn paint_scroll_track_wash(&self, ui: &egui::Ui, rect: egui::Rect, scrollable: bool) {
+        if !scrollable {
+            return;
+        }
+        let strip_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 12.0, rect.top()),
+            rect.max,
+        );
+        let hovering = ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| strip_rect.contains(p));
+        if !hovering {
+            return;
+        }
+        let strip = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 12.0, rect.top()),
+            egui::pos2(rect.right() - 8.0, rect.bottom()),
+        );
+        ui.painter().rect_filled(
+            strip,
+            0.0,
+            crate::theme::blend(self.theme.bg, self.theme.text, 0.065),
+        );
     }
 
     /// The document ScrollArea, with any pending scroll-anchor
     /// correction applied (see `virt_scroll_adjust`).
     fn doc_scroll_area(&mut self) -> egui::ScrollArea {
         let area = egui::ScrollArea::vertical();
+        if let Some(offset) = self.preview_scroll_offset.take() {
+            return area.vertical_scroll_offset(offset.max(0.0));
+        }
         if self.virt_scroll_adjust.abs() > 0.5 {
             let target = (self.scroll_offset_y + self.virt_scroll_adjust).max(0.0);
             self.virt_scroll_adjust = 0.0;
@@ -10731,7 +13454,7 @@ impl OpenMdApp {
         let cursor_y = cursor_line as f32 * row_h;
         let (vp_top, vp_bottom) = self.vsource.last_viewport;
         let mut scroll_offset: Option<f32> = None;
-        if self.typewriter_mode && self.source_focused {
+        if self.typewriter_mode && self.config.typewriter_center && self.source_focused {
             scroll_offset = Some((cursor_y - avail.y / 2.0).max(0.0));
         } else if self.vsource.scroll_to_cursor
             && (cursor_y < vp_top || cursor_y + row_h > vp_bottom)
@@ -10843,6 +13566,7 @@ impl OpenMdApp {
                     edited = self.vsource_handle_keys(ui, viewport.height(), row_h);
                 }
                 if edited {
+                    self.note_typing();
                     // Typing past the right edge must scroll
                     // with the cursor next frame.
                     self.vsource.scroll_to_cursor = true;
@@ -11297,7 +14021,15 @@ impl OpenMdApp {
                             {
                                 edited |= self.vsource_indent_selection();
                             } else {
-                                let spaces = " ".repeat(self.config.tab_width.max(1) as usize);
+                                let w = if crate::util::in_fenced_code(
+                                    &self.source_buf,
+                                    self.vsource.cursor,
+                                ) {
+                                    self.config.code_indent
+                                } else {
+                                    self.config.tab_width
+                                };
+                                let spaces = " ".repeat(w.max(1) as usize);
                                 self.vsource.insert(&mut self.source_buf, &spaces);
                                 edited = true;
                             }
@@ -11329,10 +14061,17 @@ impl OpenMdApp {
     /// code fences, and smart punctuation silently stopped
     /// applying at the threshold (v19-a).
     fn vsource_insert_text(&mut self, text: &str) -> bool {
+        if self.read_only {
+            self.status_msg = self.t("msg.read_only_blocked");
+            return false;
+        }
         if text.chars().count() == 1 {
             let c = text.chars().next().unwrap();
             let auto_pair = self.config.auto_pair_brackets;
-            let smart = self.config.smart_punctuation;
+            let smart = crate::util::SmartPunct {
+                quotes: self.config.smart_punctuation && self.config.smart_quotes,
+                dashes: self.config.smart_punctuation && self.config.smart_dashes,
+            };
             let pair = match c {
                 '(' => Some(')'),
                 '[' => Some(']'),
@@ -11340,6 +14079,12 @@ impl OpenMdApp {
                 '"' => Some('"'),
                 '\'' => Some('\''),
                 '`' => Some('`'),
+                // Match Markdown characters (Typora Editor page).
+                '*' | '_' | '~' | '=' | '$'
+                    if self.config.match_markdown_chars =>
+                {
+                    Some(c)
+                }
                 _ => None,
             };
             let sel = self.vsource.selection();
@@ -11347,7 +14092,7 @@ impl OpenMdApp {
             // touch; ordinary typing never pays for it.
             let transformable = pair.is_some()
                 || matches!(c, ')' | ']' | '}' | '-' | '.');
-            if (auto_pair || smart)
+            if (auto_pair || smart.any() || self.config.match_markdown_chars)
                 && transformable
                 && !crate::util::in_fenced_code(&self.source_buf, sel.start)
             {
@@ -11356,17 +14101,17 @@ impl OpenMdApp {
                     let prev = self.source_buf[..cursor].chars().next_back();
                     // Smart punctuation runs first, as in the
                     // small editor: `--`/`---`/`...` collapse.
-                    if smart && c == '-' && prev == Some('-') {
+                    if smart.dashes && c == '-' && prev == Some('-') {
                         self.vsource.anchor = Some(cursor - 1);
                         self.vsource.insert(&mut self.source_buf, "\u{2013}");
                         return true;
                     }
-                    if smart && c == '-' && prev == Some('\u{2013}') {
+                    if smart.dashes && c == '-' && prev == Some('\u{2013}') {
                         self.vsource.anchor = Some(cursor - '\u{2013}'.len_utf8());
                         self.vsource.insert(&mut self.source_buf, "\u{2014}");
                         return true;
                     }
-                    if smart
+                    if smart.dashes
                         && c == '.'
                         && self.source_buf[..cursor].ends_with("..")
                     {
@@ -11374,7 +14119,20 @@ impl OpenMdApp {
                         self.vsource.insert(&mut self.source_buf, "\u{2026}");
                         return true;
                     }
-                    if auto_pair {
+                    // Smart-quote skip-over (F-35), as in util.
+                    if smart.quotes
+                        && ((c == '"' && self.source_buf[cursor..].starts_with('\u{201d}'))
+                            || (c == '\'' && self.source_buf[cursor..].starts_with('\u{2019}')))
+                        && prev.is_some_and(|p| !p.is_whitespace())
+                    {
+                        self.vsource.cursor += '\u{201d}'.len_utf8();
+                        self.vsource.anchor = None;
+                        return false;
+                    }
+                    let pair_enabled = auto_pair
+                        || (self.config.match_markdown_chars
+                            && matches!(c, '*' | '_' | '~' | '=' | '$'));
+                    if pair_enabled {
                         // Typing a closer over the auto-inserted
                         // one just moves past it.
                         if matches!(c, ')' | ']' | '}' | '"' | '\'' | '`')
@@ -11393,9 +14151,9 @@ impl OpenMdApp {
                             pair
                         };
                         if let Some(close) = pair {
-                            let both = if smart && c == '"' {
+                            let both = if smart.quotes && c == '"' {
                                 "\u{201c}\u{201d}".to_string()
-                            } else if smart && c == '\'' {
+                            } else if smart.quotes && c == '\'' {
                                 "\u{2018}\u{2019}".to_string()
                             } else {
                                 format!("{c}{close}")
@@ -11406,7 +14164,7 @@ impl OpenMdApp {
                             return true;
                         }
                     }
-                    if smart && (c == '"' || c == '\'') {
+                    if smart.quotes && (c == '"' || c == '\'') {
                         let opening = match prev {
                             None => true,
                             Some(p) => {
@@ -11453,7 +14211,7 @@ impl OpenMdApp {
         {
             let (before, after) = self.source_buf.split_at(sel.start);
             if let Some((delete_before, insert, cursor_in_insert)) =
-                crate::util::enter_continuation_edit(before, after)
+                crate::util::enter_continuation_edit(before, after, false)
             {
                 let edit_start = sel.start - delete_before;
                 self.vsource.anchor = Some(edit_start);
@@ -11623,8 +14381,12 @@ impl OpenMdApp {
         // the version says it is stale (programmatic change),
         // not by comparing the whole text every frame.
         self.sync_prev_source_buf_if_stale();
-        let numbers_font_size = self.font_size() - 1.0;
-        let numbers_color = self.theme.muted;
+        // Typora source geometry (D-40, measured at 16px):
+        // 800px centred column (50em), 58px gutter, 1.6 line
+        // height, sparse line numbers, current-line grey wash.
+        let base = self.font_size();
+        let row_h = base * 1.6;
+        let gutter_w = (base * 3.625).round();
         let line_count = match self.source_line_count_cache {
             Some((v, len, ptr, count)) if (v, len, ptr) == buf_key => count,
             _ => {
@@ -11640,92 +14402,80 @@ impl OpenMdApp {
                 count
             }
         };
-        let numbers_row_h = ui.fonts(|f| {
-            f.row_height(&FontId::monospace(numbers_font_size))
-        });
         let viewport_h = ui.available_height();
-        let mut area = egui::ScrollArea::vertical().id_salt("source-scroll");
-        if self.typewriter_mode {
+        self.source_viewport_h = viewport_h;
+        let avail_w = ui.available_width();
+        let col_w = (base * 50.0).min(avail_w);
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("source-scroll")
+            .auto_shrink([false, false]);
+        if let Some(offset) = self.source_scroll_offset.take() {
+            area = area.vertical_scroll_offset(offset.max(0.0));
+        } else if self.typewriter_mode {
             if let Some(offset) = self.typewriter_source_scroll {
                 area = area.vertical_scroll_offset(offset);
             }
         }
         area.show_viewport(ui, |ui, viewport| {
-                ui.horizontal(|ui| {
-                    // Visible line numbers only (see the cache
-                    // field): allocate the full column height so
-                    // scrolling geometry is unchanged, but lay
-                    // out and paint just the viewport's slice.
-                    let first_line = ((viewport.min.y / numbers_row_h).floor() as i64 - 1)
-                        .max(0) as usize;
-                    let first_line = first_line.min(line_count.saturating_sub(1));
-                    let visible = (viewport.height() / numbers_row_h).ceil() as usize + 3;
-                    let last_line = (first_line + visible).min(line_count);
-                    let (numbers_width, numbers_galley) = match &self.source_numbers_cache {
-                        Some((count, first, last, font_bits, color, width, galley))
-                            if *count == line_count
-                                && *first == first_line
-                                && *last == last_line
-                                && *font_bits == numbers_font_size.to_bits()
-                                && *color == numbers_color =>
-                        {
-                            (*width, galley.clone())
-                        }
-                        _ => {
-                            use std::fmt::Write as _;
-                            let digits = line_count.to_string().len();
-                            let width = ui.fonts(|f| {
-                                f.layout_job(egui::text::LayoutJob::simple_singleline(
-                                    "0".repeat(digits),
-                                    FontId::monospace(numbers_font_size),
-                                    numbers_color,
-                                ))
-                                .size()
-                                .x
-                            });
-                            let mut numbers =
-                                String::with_capacity((last_line - first_line) * 4);
-                            for n in first_line + 1..=last_line {
-                                if n > first_line + 1 {
-                                    numbers.push('\n');
-                                }
-                                let _ = write!(numbers, "{n}");
-                            }
-                            let galley = ui.fonts(|f| {
-                                f.layout_job(egui::text::LayoutJob::simple(
-                                    numbers,
-                                    FontId::monospace(numbers_font_size),
-                                    numbers_color,
-                                    f32::INFINITY,
-                                ))
-                            });
-                            self.source_numbers_cache = Some((
-                                line_count,
-                                first_line,
-                                last_line,
-                                numbers_font_size.to_bits(),
-                                numbers_color,
-                                width,
-                                galley.clone(),
-                            ));
-                            (width, galley)
-                        }
-                    };
-                    let (numbers_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(numbers_width, line_count as f32 * numbers_row_h),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().galley(
-                        numbers_rect.min
-                            + egui::vec2(0.0, first_line as f32 * numbers_row_h),
-                        numbers_galley,
-                        numbers_color,
-                    );
-                    ui.separator();
-                    let font = FontId::monospace(self.font_size());
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            // Top padding (D-40, R4-measured): first line ink
+            // at y100 in Typora vs y109 with 3.625em; 3.0em
+            // (48px at 16px) lands it on Typora's line.
+            ui.add_space(base * 3.0);
+            // Top-aligned: the gutter placeholder is taller than
+            // the text in short documents, and a centred row
+            // would sink the first line (D-40).
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let margin = ((viewport.width() - col_w) / 2.0).max(0.0);
+                ui.add_space(margin);
+                // Gutter placeholder: its height sets the
+                // scroll content height (plus half a viewport
+                // of bottom padding, like Typora); the numbers
+                // themselves are painted from the text galley
+                // rows below so they can never drift from the
+                // text (F-32 double-counted blank lines).
+                let content_h = line_count as f32 * row_h + viewport.height() * 0.5;
+                let (gutter_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(gutter_w, content_h),
+                    egui::Sense::hover(),
+                );
+                // Reserve a paint slot under the TextEdit for
+                // the current-line wash.
+                let bg_idx = ui.painter().add(egui::Shape::Noop);
+                    // Proportional body font like Typora's
+                    // source mode (not full-width monospace,
+                    // F-18/D-40). The virtual large-file
+                    // editor keeps monospace for its column
+                    // math.
+                    let font = FontId::proportional(self.font_size());
                     let theme = self.theme.clone();
                     let theme_name = self.theme.name;
                     let font_bits = self.font_size().to_bits();
+                    // Find highlights paint into the source
+                    // galley (F-15); the stamp busts the cache
+                    // when the query/current match changes.
+                    let search_highlights: Vec<(usize, usize, bool)> =
+                        if self.search.open && !self.search.query.is_empty() {
+                            self.search
+                                .matches
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &(ms, me))| {
+                                    // Replace mode: current match
+                                    // peach like the rest (D-36).
+                                    (ms, me, i == self.search.current && !self.search.show_replace)
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    let search_stamp = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        search_highlights.hash(&mut h);
+                        h.finish()
+                    };
                     let galley_cache = &mut self.source_galley_cache;
                     let mut layouter_calls = 0usize;
                     let mut layouter = |ui: &egui::Ui,
@@ -11742,13 +14492,22 @@ impl OpenMdApp {
                         // markdown_layout_job), so the cache is
                         // the whole win there.
                         if layouter_calls == 1 {
-                            if let Some((v, len, ptr, wrap_bits, fbits, tname, galley)) =
-                                galley_cache.as_ref()
+                            if let Some((
+                                v,
+                                len,
+                                ptr,
+                                wrap_bits,
+                                fbits,
+                                tname,
+                                sstamp,
+                                galley,
+                            )) = galley_cache.as_ref()
                             {
                                 if (*v, *len, *ptr) == buf_key
                                     && *wrap_bits == wrap_width.to_bits()
                                     && *fbits == font_bits
                                     && *tname == theme_name
+                                    && *sstamp == search_stamp
                                 {
                                     return galley.clone();
                                 }
@@ -11756,6 +14515,10 @@ impl OpenMdApp {
                         }
                         let mut job = markdown_layout_job(buf.as_str(), &theme, font.clone());
                         job.wrap.max_width = wrap_width;
+                        crate::render::apply_search_highlight(
+                            &mut job,
+                            &search_highlights,
+                        );
                         let galley = ui.fonts(|f| f.layout_job(job));
                         *galley_cache = Some((
                             buf_key.0,
@@ -11764,6 +14527,7 @@ impl OpenMdApp {
                             wrap_width.to_bits(),
                             font_bits,
                             theme_name,
+                            search_stamp,
                             galley.clone(),
                         ));
                         galley
@@ -11772,24 +14536,135 @@ impl OpenMdApp {
                     // used to end at 20 rows with a dead zone
                     // below where clicks/typing went nowhere.
                     let viewport_rows =
-                        (viewport_h / numbers_row_h).ceil() as usize + 1;
+                        (viewport_h / row_h).ceil() as usize + 1;
                     let out = egui::TextEdit::multiline(&mut self.source_buf)
+                        .interactive(!self.read_only)
+                        .frame(false)
+                        .margin(egui::Margin::ZERO)
                         .font(font.clone())
                         .layouter(&mut layouter)
-                        .desired_width(f32::INFINITY)
+                        // R6 D-40: wrap ink right edge sat at
+                        // x1073 vs Typora's 1051 (+22 at 16px,
+                        // left edge already aligned at x359);
+                        // narrow the wrap column by that much
+                        // (0.94em + 1.375em) without moving the
+                        // column or the paragraph top.
+                        .desired_width((col_w - gutter_w - base * 2.315).max(80.0))
                         .desired_rows(line_count.max(viewport_rows))
                         .show(ui);
+                    // Current-line wash + sparse line numbers,
+                    // painted from the galley rows so numbers
+                    // always align with their text line (D-40):
+                    // Typora shows line 1, every tenth line, the
+                    // cursor line and the last line.
+                    {
+                        let cursor_char = out
+                            .cursor_range
+                            .map(|r| r.primary.index)
+                            .or(self.source_cursor)
+                            .unwrap_or(0);
+                        // Exact cursor line (R5 D-40: the
+                        // inclusive row-range test also lit the
+                        // neighbouring lines 8/10 around 9).
+                        let cursor_line = {
+                            let mut line = 1usize;
+                            let mut pos = 0usize;
+                            for row in &out.galley.rows {
+                                let next = pos
+                                    + row.glyphs.len()
+                                    + usize::from(row.ends_with_newline);
+                                if cursor_char < next {
+                                    break;
+                                }
+                                pos = next;
+                                if row.ends_with_newline {
+                                    line += 1;
+                                }
+                            }
+                            line
+                        };
+                        let numbers_color =
+                            crate::theme::blend(self.theme.bg, self.theme.text, 0.3);
+                        let clip = ui.clip_rect();
+                        let mut line_no = 1usize;
+                        let mut char_pos = 0usize;
+                        let mut at_line_start = true;
+                        let mut current_rect: Option<egui::Rect> = None;
+                        for row in &out.galley.rows {
+                            let row_rect = row.rect().translate(out.galley_pos.to_vec2());
+                            if at_line_start {
+                                if char_pos <= cursor_char {
+                                    current_rect = Some(row_rect);
+                                }
+                                let sparse = line_no == 1
+                                    || line_no % 10 == 0
+                                    || line_no == line_count
+                                    || line_no == cursor_line;
+                                if sparse && row_rect.intersects(clip) {
+                                    let galley = ui.fonts(|f| {
+                                        f.layout_job(
+                                            egui::text::LayoutJob::simple_singleline(
+                                                line_no.to_string(),
+                                                FontId::proportional(base * 0.75),
+                                                numbers_color,
+                                            ),
+                                        )
+                                    });
+                                    ui.painter().galley(
+                                        egui::pos2(
+                                            gutter_rect.left() + base * 0.875,
+                                            row_rect.center().y - galley.size().y / 2.0,
+                                        ),
+                                        galley,
+                                        numbers_color,
+                                    );
+                                }
+                            }
+                            char_pos += row.glyphs.len() + usize::from(row.ends_with_newline);
+                            if row.ends_with_newline {
+                                line_no += 1;
+                                at_line_start = true;
+                            } else {
+                                at_line_start = false;
+                            }
+                        }
+                        if let Some(r) = current_rect {
+                            ui.painter().set(
+                                bg_idx,
+                                egui::Shape::rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(gutter_rect.left(), r.top()),
+                                        egui::pos2(gutter_rect.left() + col_w, r.bottom()),
+                                    ),
+                                    0.0,
+                                    crate::theme::blend(
+                                        self.theme.bg,
+                                        self.theme.text,
+                                        0.05,
+                                    ),
+                                ),
+                            );
+                        }
+                    }
                     // Typing transforms (auto-pair / smart punctuation
                     // / tab width): rewrite the buffer and cursor.
                     if out.response.changed() {
+                        self.note_typing();
                         // The TextEdit mutated `source_buf` in
                         // place; this bump covers that edit and
                         // the transform rewrite below (one version
                         // per keystroke, `prev` re-mirrored after).
                         self.bump_source_version();
-                        let transformed = self.typing_transform_source(
-                            &self.prev_source_buf,
-                            &self.source_buf,
+                        let batched = !ui.input(|i| {
+                            i.events
+                                .iter()
+                                .any(|e| matches!(e, egui::Event::Paste(_)))
+                        });
+                        let transformed = self.typing_transform_source_ctx(
+                            &self.prev_source_buf.clone(),
+                            &self.source_buf.clone(),
+                            out.cursor_range.map(|r| r.primary.index),
+                            batched,
                         );
                         if let Some((text, cursor)) = transformed {
                             self.source_buf = text;
@@ -11900,114 +14775,275 @@ impl OpenMdApp {
     }
 
     fn show_search_bar(&mut self, ctx: &Context, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(self.t("search.find"));
-            let find_hint = self.t("search.hint");
-            let resp = egui::TextEdit::singleline(&mut self.search.query)
-                .hint_text(find_hint)
-                .desired_width(220.0)
-                .show(ui)
-                .response;
-            self.register_other_text_field(resp.id, TextFieldOwner::Search);
-            if self.search_focus_requested {
-                resp.request_focus();
-                self.search_focus_requested = false;
-            }
-            if self.search.query != self.last_search_query {
-                self.last_search_query = self.search.query.clone();
-                self.search.refresh(&self.text);
-                self.jump_to_current_match();
-            }
-            // A single-line TextEdit surrenders focus on Enter, so
-            // has_focus() is already false in the Enter frame —
-            // checking it alone made Enter-in-find a dead key
-            // (v17-c). Accept the lost-focus frame and take focus
-            // back so Enter can repeat.
-            if (resp.has_focus() || resp.lost_focus())
-                && !self.ime_composing
-                && ui.input(|i| i.key_pressed(Key::Enter))
+        // Typora find bar (measured 1400x900): a full-width strip
+        // under the menu bar — "Search ▾" label, a flex-width input
+        // with Aa / whole-word toggles at its right end, prev/next
+        // chevrons, "1 / 2" count and × at the far right. Replace
+        // adds a second row: "Replace ▴", flex input, "All" and
+        // "Replace" text buttons at the right.
+        let label_w = 83.0;
+        if self.search.show_replace {
+            // Replace mode (D-36): the current match paints
+            // peach like the others, not as a blue-grey document
+            // selection left over from closing Find.
+            if let (Some(range), Some((ms, me))) =
+                (self.doc_sel_range(), self.search.current_match())
             {
-                resp.request_focus();
-                // Enter = next match, Shift+Enter = previous.
-                if ui.input(|i| i.modifiers.shift) {
-                    self.search.prev();
-                } else {
-                    self.search.next();
+                if range.start == ms && range.end == me {
+                    self.doc_sel = None;
                 }
-                self.jump_to_current_match();
             }
-            // Typora find bar: prev/next chevrons, a red
-            // "No results" when nothing matches (instead of a
-            // grey 0/0), and Aa / whole-word as toggle chips
-            // rather than labelled checkboxes.
-            let has_matches = !self.search.matches.is_empty();
-            if ui
-                .add_enabled(has_matches, egui::Button::new("↑").small())
-                .on_hover_text(self.t("search.previous"))
-                .clicked()
-            {
-                self.search.prev();
-                self.jump_to_current_match();
-            }
-            if ui
-                .add_enabled(has_matches, egui::Button::new("↓").small())
-                .on_hover_text(self.t("search.next_match"))
-                .clicked()
-            {
-                self.search.next();
-                self.jump_to_current_match();
-            }
-            if !self.search.query.is_empty() && !has_matches {
-                ui.label(
-                    RichText::new(self.t("search.no_results"))
-                        .color(egui::Color32::from_rgb(0xcb, 0x44, 0x3a)),
+        }
+        if self.search_text_version != self.text_version {
+            self.search_text_version = self.text_version;
+            self.search.refresh(&self.text);
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(label_w, 22.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        // Typora hides the 查找 label once the
+                        // replace row is open (D-36).
+                        if !self.search.show_replace {
+                            ui.label(RichText::new(format!("{} ▾", self.t("search.find"))).size(13.0));
+                        }
+                    },
                 );
-            } else {
-                ui.label(self.search.counter_text());
-            }
-            let case_tip = self.t("search.case_sensitive");
-            if ui
-                .selectable_label(self.search.case_sensitive, "Aa")
-                .on_hover_text(case_tip)
-                .clicked()
-            {
-                self.search.case_sensitive = !self.search.case_sensitive;
-                self.search.refresh(&self.text);
-                self.jump_to_current_match();
-            }
-            let whole_tip = self.t("search.whole_word");
-            if ui
-                .selectable_label(self.search.whole_word, whole_tip.clone())
-                .on_hover_text(whole_tip)
-                .clicked()
-            {
-                self.search.whole_word = !self.search.whole_word;
-                self.search.refresh(&self.text);
-                self.jump_to_current_match();
-            }
-            if self.search.show_replace {
-                ui.label(self.t("search.replace"));
-                let resp = egui::TextEdit::singleline(&mut self.search.replace)
-                    .desired_width(140.0)
+                let input_w = (ui.available_width() - 180.0).max(160.0);
+                ui.style_mut().visuals.extreme_bg_color = self.theme.bg;
+                let find_hint = self.t("search.hint");
+                let resp = egui::TextEdit::singleline(&mut self.search.query)
+                    .hint_text(find_hint)
+                    .font(egui::FontId::proportional(13.0))
+                    .margin(egui::vec2(6.0, 2.0))
+                    .desired_width(input_w)
                     .show(ui)
                     .response;
                 self.register_other_text_field(resp.id, TextFieldOwner::Search);
-                if ui.small_button(self.t("search.replace_btn")).clicked() {
-                    self.replace_current();
+                // Tab is find->replace navigation, never egui
+                // focus traversal to the toggle buttons.
+                ui.ctx().memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        resp.id,
+                        egui::EventFilter {
+                            tab: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+                if self.search_focus_requested {
+                    resp.request_focus();
+                    self.search_focus_requested = false;
                 }
-                if ui.small_button(self.t("search.replace_all")).clicked() {
-                    self.replace_all();
+                if self.search.query != self.last_search_query {
+                    self.last_search_query = self.search.query.clone();
+                    self.search.refresh(&self.text);
+                    // Current = first match at/after the caret
+                    // position where find opened (Typora), not
+                    // always the document's first match (F-15).
+                    self.search.current = self
+                        .search
+                        .matches
+                        .iter()
+                        .position(|(_, e)| *e > self.search_anchor)
+                        .unwrap_or(0);
+                    self.jump_to_current_match();
                 }
-            }
-            if ui
-                .small_button("×")
-                .on_hover_text(self.t("search.close"))
-                .clicked()
-            {
-                self.search.open = false;
-                self.search.show_replace = false;
+                // Tab moves find -> replace directly (Typora),
+                // not through the toggle buttons.
+                if resp.has_focus()
+                    && self.search.show_replace
+                    && ui.input(|i| {
+                        i.key_pressed(Key::Tab) && !i.modifiers.shift
+                    })
+                {
+                    self.search_replace_focus_requested = true;
+                }
+                if (resp.has_focus() || resp.lost_focus())
+                    && !self.ime_composing
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                {
+                    resp.request_focus();
+                    if ui.input(|i| i.modifiers.shift) {
+                        self.search.prev();
+                    } else {
+                        self.search.next();
+                    }
+                    self.jump_to_current_match();
+                }
+                // Aa / whole-word / regex toggles sit inside the
+                // input's right end in Typora (D-36), not after it.
+                {
+                    let input_rect = resp.rect;
+                    let chips: [(&str, bool, String); 3] = [
+                        ("Aa", self.search.case_sensitive, self.t("search.case_sensitive")),
+                        ("W", self.search.whole_word, self.t("search.whole_word")),
+                        ("(.*)", self.search.regex, self.t("search.regex")),
+                    ];
+                    let widths = [24.0_f32, 22.0, 34.0];
+                    let mut x = input_rect.right() - 4.0 - widths.iter().sum::<f32>() - 8.0;
+                    let mut toggled: Option<usize> = None;
+                    for (i, (label, on, tip)) in chips.iter().enumerate() {
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(x, input_rect.center().y - 8.0),
+                            egui::vec2(widths[i], 16.0),
+                        );
+                        let chip = ui.interact(
+                            rect,
+                            ui.id().with(("find-toggle", i)),
+                            egui::Sense::click(),
+                        );
+                        // Boxed toggles (R5 D-36): Typora draws
+                        // a bordered chip around each switch
+                        // even when off; on-state fills darker.
+                        ui.painter().rect(
+                            rect,
+                            2.0,
+                            if *on {
+                                crate::theme::blend(self.theme.bg, self.theme.text, 0.16)
+                            } else {
+                                self.theme.bg
+                            },
+                            egui::Stroke::new(
+                                1.0_f32,
+                                crate::theme::blend(self.theme.bg, self.theme.text, 0.28),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        if *label == "W" {
+                            draw_whole_word_icon(ui.painter(), rect.center(), self.theme.text);
+                        } else {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                egui::FontId::proportional(12.0),
+                                self.theme.text,
+                            );
+                        }
+                        if chip.on_hover_text(tip.clone()).clicked() {
+                            toggled = Some(i);
+                        }
+                        x += widths[i] + 4.0;
+                    }
+                    if let Some(i) = toggled {
+                        match i {
+                            0 => self.search.case_sensitive = !self.search.case_sensitive,
+                            1 => self.search.whole_word = !self.search.whole_word,
+                            _ => self.search.regex = !self.search.regex,
+                        }
+                        self.search.refresh(&self.text);
+                        self.jump_to_current_match();
+                    }
+                }
+                let has_matches = !self.search.matches.is_empty();
+                if ui
+                    .add_enabled(has_matches, egui::Button::new("∧").frame(false))
+                    .on_hover_text(self.t("search.previous"))
+                    .clicked()
+                {
+                    self.search.prev();
+                    self.jump_to_current_match();
+                }
+                if ui
+                    .add_enabled(has_matches, egui::Button::new("∨").frame(false))
+                    .on_hover_text(self.t("search.next_match"))
+                    .clicked()
+                {
+                    self.search.next();
+                    self.jump_to_current_match();
+                }
+                // Count + close sit at the far right in
+                // Typora (R6 D-36: count ink x1329-1352 vs
+                // Typora's 1333-1355, close x1364-1373 vs
+                // 1379-1387): the 180px reserve after the
+                // input leaves slack — spend 44 of it before
+                // the count and 10 more before the close, so
+                // both land on Typora's x (the count/close
+                // gap itself was 12px vs Typora's 24px).
+                ui.add_space(44.0);
+                if self.search.regex_error {
+                    ui.label(
+                        RichText::new(self.t("search.invalid_regex"))
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(0xcb, 0x44, 0x3a)),
+                    );
+                } else if !self.search.query.is_empty() && !has_matches {
+                    ui.label(
+                        RichText::new(self.t("search.no_results"))
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(0xcb, 0x44, 0x3a)),
+                    );
+                } else {
+                    ui.label(RichText::new(self.search.counter_text()).size(13.0));
+                }
+                // Extra count→close gap (R6 D-36, see above).
+                ui.add_space(10.0);
+                if ui
+                    .add(egui::Button::new("×").frame(false))
+                    .on_hover_text(self.t("search.close"))
+                    .clicked()
+                {
+                    self.close_search_select_match();
+                }
+            });
+            if self.search.show_replace {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(label_w, 22.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(format!("{} ▴", self.t("search.replace"))).size(13.0));
+                        },
+                    );
+                    let input_w = (ui.available_width() - 330.0).max(160.0);
+                    ui.style_mut().visuals.extreme_bg_color = self.theme.bg;
+                    let replace_hint = self.t("search.replace_hint");
+                    let resp = egui::TextEdit::singleline(&mut self.search.replace)
+                        .hint_text(replace_hint)
+                        .font(egui::FontId::proportional(13.0))
+                        .margin(egui::vec2(6.0, 2.0))
+                        .desired_width(input_w)
+                        .show(ui)
+                        .response;
+                    self.register_other_text_field(resp.id, TextFieldOwner::Search);
+                    ui.ctx().memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            resp.id,
+                            egui::EventFilter {
+                                tab: true,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                    if self.search_replace_focus_requested {
+                        resp.request_focus();
+                        self.search_replace_focus_requested = false;
+                    }
+                    if resp.has_focus()
+                        && ui.input(|i| {
+                            i.key_pressed(Key::Tab) && i.modifiers.shift
+                        })
+                    {
+                        self.search_focus_requested = true;
+                    }
+                    if ui.add(egui::Button::new(RichText::new(self.t("search.replace_all")).size(13.0)).frame(false)).clicked() {
+                        self.replace_all();
+                    }
+                    // Typora spreads All / Replace apart (D-36).
+                    ui.add_space(140.0);
+                    if ui.add(egui::Button::new(RichText::new(self.t("search.replace_btn")).size(13.0)).frame(false)).clicked() {
+                        self.replace_current();
+                    }
+                });
             }
         });
+        ui.separator();
         let _ = ctx;
     }
 
@@ -12026,6 +15062,16 @@ impl OpenMdApp {
     fn handle_table_picker_keys(&mut self, ctx: &Context) {
         if self.other_text_field_focused(ctx) {
             return;
+        }
+        // A DragValue in keyboard-edit mode owns Text/Backspace/
+        // Tab/Enter: consuming them here made the Columns/Rows
+        // number boxes impossible to type into. (The picker is
+        // not in other_text_field_focused's panel list, and the
+        // DragValue is not a registered field.)
+        if let Some(focused) = ctx.memory(|m| m.focused()) {
+            if egui::text_edit::TextEditState::load(ctx, focused).is_some() {
+                return;
+            }
         }
         let events = ctx.input(|i| i.events.clone());
         let pressed = |key: Key| {
@@ -12066,18 +15112,19 @@ impl OpenMdApp {
         }
         let (mut rows, mut cols) = self.table_picker_hover;
         if pressed(Key::ArrowRight) {
-            cols = (cols + 1).min(10);
+            cols = (cols + 1).min(20);
         }
         if pressed(Key::ArrowLeft) {
             cols = cols.saturating_sub(1).max(1);
         }
         if pressed(Key::ArrowDown) {
-            rows = (rows + 1).min(8);
+            rows = (rows + 1).min(50);
         }
         if pressed(Key::ArrowUp) {
             rows = rows.saturating_sub(1).max(2);
         }
         self.table_picker_hover = (rows, cols);
+        self.table_picker_custom = (rows, cols);
         if pressed(Key::Enter) {
             self.insert_table_with_size(rows, cols);
         }
@@ -12087,114 +15134,169 @@ impl OpenMdApp {
         if !self.table_picker_open {
             return;
         }
-        // Keyboard sizing lives in handle_table_picker_keys,
-        // called from handle_shortcuts before the editor renders
-        // (see there for why).
+        // Typora Ctrl+T (measured, D-78): dimmed backdrop, white
+        // card ~420px wide hanging near the top of the window
+        // (y≈100 at 1400x900, not vertically centred), "Insert
+        // Table" title, Columns [3] Rows [4] on one line,
+        // Cancel (grey) / 确定 (#428bca) at the bottom right.
         let l = self.lang;
-        let (accent, panel_alt, border) =
-            (self.theme.accent, self.theme.panel_alt, self.theme.border);
-        let mut open = true;
-        let mut hover = self.table_picker_hover;
-        let mut custom = self.table_picker_custom;
+        let accent = self.theme.accent;
+        let fill = self.theme.bg;
+        let mut custom = self.table_picker_custom; // (rows, cols)
         let mut chosen: Option<(usize, usize)> = None;
         let mut cancelled = false;
-        egui::Window::new(tr(l, "table.insert_title")).id(egui::Id::new(("openmd-window", "table.insert_title", 1)))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -30.0))
+        let mut cols_resp: Option<egui::Response> = None;
+        let screen = ctx.screen_rect();
+        // Backdrop.
+        let backdrop = egui::Area::new(egui::Id::new("insert-table-backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                ui.label(tr_fmt(
-                    l,
-                    "table.size",
-                    &[&hover.0.to_string(), &hover.1.to_string()],
-                ));
-                ui.label(
-                    RichText::new(tr(l, "table.rows_incl_header"))
-                        .small()
-                        .weak(),
+                let (rect, resp) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_black_alpha(37),
                 );
-                ui.add_space(4.0);
-                for r in 1..=8usize {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for c in 1..=10usize {
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(24.0, 24.0),
-                                egui::Sense::click(),
-                            );
-                            // Screen-reader label + keyboard focus
-                            // drives the size preview like hover
-                            // does (v19-c): the cells were unnamed
-                            // and focus was invisible.
-                            resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
-                                    true,
-                                    format!("{} × {}", r.max(2), c),
-                                )
-                            });
-                            if resp.hovered() || resp.has_focus() {
-                                // At least header + one body row.
-                                hover = (r.max(2), c);
-                            }
-                            if resp.clicked() {
-                                chosen = Some((r.max(2), c));
-                            }
-                            let selected = r <= hover.0 && c <= hover.1;
-                            let fill = if selected && r == 1 {
-                                accent
-                            } else if selected {
-                                accent.gamma_multiply(0.45)
-                            } else {
-                                panel_alt
-                            };
-                            let painter = ui.painter();
-                            painter.rect_filled(rect, 3.0, fill);
-                            painter.rect_stroke(
-                                rect,
-                                3.0,
-                                egui::Stroke::new(1.0_f32, border),
-                                egui::StrokeKind::Inside,
-                            );
-                            if resp.has_focus() {
-                                painter.rect_stroke(
-                                    rect.shrink(1.0),
-                                    3.0,
-                                    egui::Stroke::new(2.0_f32, accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(tr(l, "table.custom"));
-                    ui.label(tr(l, "table.rows"));
-                    ui.add(
-                        egui::DragValue::new(&mut custom.0)
-                            .range(2..=50)
-                            .speed(0.2),
-                    );
-                    ui.label(tr(l, "table.columns"));
-                    ui.add(
-                        egui::DragValue::new(&mut custom.1)
-                            .range(1..=20)
-                            .speed(0.2),
-                    );
-                    if ui.button(tr(l, "table.insert_btn")).clicked() {
-                        chosen = Some(custom);
-                    }
-                    if ui.button(tr(l, "dlg.cancel")).clicked() {
-                        cancelled = true;
-                    }
-                });
+                resp
             });
-        self.table_picker_hover = hover;
+        if backdrop.inner.clicked() {
+            cancelled = true;
+        }
+        let card_w = 420.0_f32.min(screen.width() - 32.0);
+        let pos = egui::pos2(
+            screen.center().x - card_w / 2.0,
+            screen.min.y + 100.0,
+        );
+        egui::Area::new(egui::Id::new("insert-table"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(fill)
+                    // R5 D-78: Typora's card is 178px tall
+                    // (y100-277) vs OpenMD's 160. Title ink
+                    // sits higher (118 vs 125) and the button
+                    // row lower (232 vs 210), so the extra
+                    // height is gap, not padding: top margin
+                    // 20->13, bottom 20->14, wider gaps below.
+                    .inner_margin(egui::Margin {
+                        left: 20,
+                        right: 20,
+                        top: 13,
+                        bottom: 14,
+                    })
+                    .corner_radius(2.0)
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 28,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(70),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 40.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                        ui.spacing_mut().interact_size.y = 32.0;
+                        ui.spacing_mut().button_padding = egui::vec2(16.0, 6.0);
+                        // Both number inputs white at rest (D-78:
+                        // the unfocused Rows box was grey).
+                        {
+                            let v = &mut ui.style_mut().visuals;
+                            let field = if self.theme.dark {
+                                self.theme.panel_alt
+                            } else {
+                                egui::Color32::WHITE
+                            };
+                            v.extreme_bg_color = field;
+                            v.widgets.inactive.weak_bg_fill = field;
+                            v.widgets.inactive.bg_fill = field;
+                            v.widgets.hovered.weak_bg_fill = field;
+                            v.widgets.hovered.bg_fill = field;
+                        }
+                        modal_title(ui, tr(l, "table.insert_title"));
+                        // Title -> inputs gap (D-78: Typora
+                        // input top y168 vs OpenMD y158).
+                        ui.add_space(17.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            // Left-aligned number fields (D-78);
+                            // DragValue centres its text.
+                            ui.label(RichText::new(tr(l, "table.columns")).size(13.0));
+                            let resp = ui.add_sized(
+                                [140.0, 28.0],
+                                egui::TextEdit::singleline(
+                                    &mut self.table_picker_text.1,
+                                )
+                                .font(egui::FontId::proportional(13.0))
+                                .margin(egui::vec2(8.0, 6.0)),
+                            );
+                            if let Ok(n) =
+                                self.table_picker_text.1.trim().parse::<usize>()
+                            {
+                                custom.1 = n.clamp(1, 20);
+                            }
+                            cols_resp = Some(resp);
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(tr(l, "table.rows")).size(13.0));
+                            ui.add_sized(
+                                [140.0, 28.0],
+                                egui::TextEdit::singleline(
+                                    &mut self.table_picker_text.0,
+                                )
+                                .font(egui::FontId::proportional(13.0))
+                                .margin(egui::vec2(8.0, 6.0)),
+                            );
+                            if let Ok(n) =
+                                self.table_picker_text.0.trim().parse::<usize>()
+                            {
+                                custom.0 = n.clamp(2, 50);
+                            }
+                        });
+                        // Inputs -> buttons gap (D-78: Typora
+                        // button top y232 vs OpenMD y210).
+                        ui.add_space(19.0);
+                        dialog_button_row(ui, |ui| {
+                            if dialog_primary_button(ui, accent, tr(l, "dlg.ok"))
+                                .clicked()
+                            {
+                                chosen = Some(custom);
+                            }
+                            // Typora's cancel is a flat grey
+                            // square button (D-78), not a white
+                            // outlined one.
+                            let cancel_fill = if self.theme.dark {
+                                crate::theme::blend(self.theme.bg, self.theme.text, 0.16)
+                            } else {
+                                egui::Color32::from_rgb(0xe6, 0xe6, 0xe6)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(tr(l, "dlg.cancel")).size(13.0),
+                                    )
+                                    .fill(cancel_fill)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(0.0),
+                                )
+                                .clicked()
+                            {
+                                cancelled = true;
+                            }
+                        });
+                    });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancelled = true;
+        }
+        if let Some(resp) = &cols_resp {
+            self.dialog_autofocus("table-picker", resp);
+        }
         self.table_picker_custom = custom;
-        self.table_picker_open = open && !cancelled;
+        self.table_picker_hover = custom;
+        if cancelled {
+            self.table_picker_open = false;
+        }
         if let Some((rows, cols)) = chosen {
             self.insert_table_with_size(rows, cols);
         }
@@ -12202,11 +15304,13 @@ impl OpenMdApp {
 
     fn show_windows(&mut self, ctx: &Context) {
         self.show_table_picker(ctx);
+        crate::menu_ops::show_dev_tools(self, ctx);
         // Language used by every label in this fn. `tr(l, …)` takes
         // no borrow of self, so labels can be built next to
         // `&mut self.config.…` widget arguments.
         let l = self.lang;
         let accent = self.theme.accent;
+        let modal_fill = self.theme.bg;
         // External-change conflict: the file changed on disk under
         // us. Modal (confirm_modal_open disables the document UI)
         // until the user picks Reload / Keep / Overwrite / Cancel.
@@ -12218,11 +15322,8 @@ impl OpenMdApp {
                 .unwrap_or_default();
             let mut action: Option<&str> = None;
             let mut cancel_resp: Option<egui::Response> = None;
-            egui::Window::new(tr(l, "dlg.external_title")).id(egui::Id::new(("openmd-window", "dlg.external_title", 1)))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
+            modal_card(ctx, "dlg.external_title", 420.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.external_title"));
                     ui.label(tr_fmt(
                         l,
                         if conflict.pending_save {
@@ -12277,11 +15378,8 @@ impl OpenMdApp {
             let encoding_label = self.doc_encoding.label();
             let mut action: Option<&str> = None;
             let mut cancel_resp: Option<egui::Response> = None;
-            egui::Window::new(tr(l, "dlg.encoding_title")).id(egui::Id::new(("openmd-window", "dlg.encoding_title", 1)))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
+            modal_card(ctx, "dlg.encoding_title", 420.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.encoding_title"));
                     ui.set_max_width(520.0);
                     ui.label(tr_fmt(
                         l,
@@ -12335,12 +15433,8 @@ impl OpenMdApp {
             let current = self.doc_encoding;
             let mut choice: Option<Option<DocEncoding>> = None;
             let mut cancel_resp: Option<egui::Response> = None;
-            egui::Window::new(tr(l, "dlg.save_as_encoding_title"))
-                .id(egui::Id::new(("openmd-window", "dlg.save_as_encoding_title", 1)))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
+            modal_card(ctx, "dlg.save_as_encoding_title", 420.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.save_as_encoding_title"));
                     ui.set_max_width(460.0);
                     ui.label(tr_fmt(
                         l,
@@ -12410,11 +15504,8 @@ impl OpenMdApp {
         if let Some((target, _fragment)) = self.pending_link_open.clone() {
             let mut action: Option<bool> = None;
             let mut cancel_resp: Option<egui::Response> = None;
-            egui::Window::new(tr(l, "dlg.link_title")).id(egui::Id::new(("openmd-window", "dlg.link_title", 1)))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
+            modal_card(ctx, "dlg.link_title", 420.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.link_title"));
                     ui.label(tr_fmt(
                         l,
                         "dlg.link_body",
@@ -12610,10 +15701,8 @@ impl OpenMdApp {
                 }
             };
             let mut cancel_resp: Option<egui::Response> = None;
-            egui::Window::new(tr(l, "dlg.exit_title")).id(egui::Id::new(("openmd-window", "dlg.exit_title", 1)))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
+            modal_card(ctx, "dlg.exit_title", 420.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.exit_title"));
                     ui.label(body);
                     dialog_button_row(ui, |ui| {
                         if dialog_primary_button(ui, accent, tr(l, "dlg.save")).clicked() {
@@ -12658,10 +15747,8 @@ impl OpenMdApp {
         if self.exit_confirm_open && self.external_conflict.is_none() {
             let mut action: Option<&str> = None;
             let mut cancel_resp: Option<egui::Response> = None;
-            egui::Window::new(tr(l, "dlg.exit_title")).id(egui::Id::new(("openmd-window", "dlg.exit_title", 2)))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
+            modal_card(ctx, "exit-confirm", 420.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.exit_title"));
                     ui.label(tr(l, "dlg.exit_body"));
                     dialog_button_row(ui, |ui| {
                         if dialog_primary_button(ui, accent, tr(l, "dlg.save")).clicked() {
@@ -12706,20 +15793,35 @@ impl OpenMdApp {
                 _ => {}
             }
         }
-        // About.
+        // About: Typora-style modal card (dim backdrop, no title
+        // bar, Close at the bottom right).
         if self.about_open {
-            let mut about_open = true;
-            egui::Window::new(tr(l, "dlg.about_title")).id(egui::Id::new(("openmd-window", "dlg.about_title", 1)))
-                .open(&mut about_open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.heading(concat!("OpenMD ", env!("CARGO_PKG_VERSION")));
-                    ui.label(tr(l, "dlg.about_body1"));
-                    ui.label(tr(l, "dlg.about_body2"));
-                    ui.label(tr(l, "dlg.about_body3"));
+            let fill = self.theme.bg;
+            let modal = modal_card(ctx, "about-openmd", 480.0, fill, |ui| {
+                ui.label(
+                    RichText::new(concat!("OpenMD ", env!("CARGO_PKG_VERSION")))
+                        .size(20.0)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(tr(l, "dlg.about_body1")).size(13.0));
+                ui.label(RichText::new(tr(l, "dlg.about_body2")).size(13.0));
+                ui.label(RichText::new(tr(l, "dlg.about_body3")).size(13.0));
+                ui.add_space(10.0);
+                let mut close = false;
+                dialog_button_row(ui, |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new(tr(l, "dlg.close")).size(13.0)).frame(false))
+                        .clicked()
+                    {
+                        close = true;
+                    }
                 });
-            self.about_open = about_open;
+                close
+            });
+            if modal.inner || modal.should_close() {
+                self.about_open = false;
+            }
         }
 
         // Help → Markdown Reference: built-in cheat sheet.
@@ -12735,69 +15837,136 @@ impl OpenMdApp {
                             crate::i18n::Lang::En => MD_REFERENCE_EN,
                             crate::i18n::Lang::ZhCn => MD_REFERENCE_ZH_CN,
                             crate::i18n::Lang::ZhTw => MD_REFERENCE_ZH_TW,
+                            _ => MD_REFERENCE_EN,
                         };
                         ui.label(egui::RichText::new(body).monospace().size(13.0));
                     });
                 });
             self.md_reference_open = open;
         }
-        // Status-bar word count detail.
+        // Status-bar word count popover, Typora-shaped: a
+        // small card anchored above the footer's right end,
+        // "Word Count" header, then Minutes/Lines/Words/
+        // Characters with right-aligned numbers. Clicking the
+        // footer count again (or Escape) closes it.
         if self.word_count_open
             && ctx.input(|i| i.key_pressed(Key::Escape))
         {
             self.word_count_open = false;
         }
-        if self.word_count_open {
-            let mut open = true;
-            // One口径 with the status bar, uncommitted buffers
-            // included, cached (B4).
-            let (stats, chars_no_spaces, paragraphs, headings) =
+        if self.word_count_open && self.config.show_status_bar {
+            // One basis with the status bar, uncommitted
+            // buffers included, cached (B4).
+            let (stats, _chars_no_spaces, _paragraphs, _headings) =
                 self.word_count_detail();
-            egui::Window::new(tr(l, "status.detail_title")).id(egui::Id::new(("openmd-window", "status.detail_title", 1)))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                // Anchored to the status bar it was opened from.
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -40.0))
+            let minutes = if stats.reading_minutes < 1.0 {
+                "≤ 1".to_string()
+            } else {
+                stats.reading_minutes.round().to_string()
+            };
+            let rows = [
+                (minutes, tr(l, "status.minutes")),
+                (stats.lines.to_string(), tr(l, "status.lines_label")),
+                (stats.words.to_string(), tr(l, "status.words_label")),
+                (stats.chars.to_string(), tr(l, "status.characters")),
+            ];
+            let theme = self.theme.clone();
+            egui::Area::new(egui::Id::new("openmd-word-count"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -36.0))
+                .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    ui.label(tr_fmt(l, "status.detail_words", &[&stats.words.to_string()]));
-                    ui.label(tr_fmt(l, "status.detail_chars", &[&stats.chars.to_string()]));
-                    ui.label(tr_fmt(
-                        l,
-                        "status.detail_chars_no_spaces",
-                        &[&chars_no_spaces.to_string()],
-                    ));
-                    ui.label(tr_fmt(l, "status.detail_lines", &[&stats.lines.to_string()]));
-                    ui.label(tr_fmt(
-                        l,
-                        "status.detail_paragraphs",
-                        &[&paragraphs.to_string()],
-                    ));
-                    ui.label(tr_fmt(
-                        l,
-                        "status.detail_headings",
-                        &[&headings.to_string()],
-                    ));
-                    ui.label(tr_fmt(
-                        l,
-                        "status.detail_reading",
-                        &[&stats.reading_minutes.max(0.0).round().to_string()],
-                    ));
+                    egui::Frame::new()
+                        .fill(theme.bg)
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            crate::theme::blend(theme.bg, theme.text, 0.10),
+                        ))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::ZERO)
+                        .shadow(egui::Shadow {
+                            offset: [0, 2],
+                            blur: 12,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(28),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(168.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                            // Header
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(168.0, 34.0),
+                                egui::Sense::hover(),
+                            );
+                            let title = tr(l, "status.detail_title");
+                            let galley = status_text(
+                                ui,
+                                &title,
+                                crate::theme::blend(theme.bg, theme.text, 0.55),
+                                140.0,
+                            );
+                            ui.painter().galley(
+                                egui::pos2(
+                                    rect.center().x - galley.size().x / 2.0,
+                                    rect.center().y - galley.size().y / 2.0,
+                                ),
+                                galley,
+                                theme.muted,
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(rect.left(), rect.bottom() - 0.5),
+                                    egui::pos2(rect.right(), rect.bottom() - 0.5),
+                                ],
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    crate::theme::blend(theme.bg, theme.text, 0.08),
+                                ),
+                            );
+                            for (num, label) in &rows {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(168.0, 25.0),
+                                    egui::Sense::hover(),
+                                );
+                                let num_galley =
+                                    status_text(ui, num, theme.text, 70.0);
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        rect.left() + 78.0 - num_galley.size().x,
+                                        rect.center().y - num_galley.size().y / 2.0,
+                                    ),
+                                    num_galley,
+                                    theme.text,
+                                );
+                                let label_galley =
+                                    status_text(ui, label, theme.text, 76.0);
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        rect.left() + 90.0,
+                                        rect.center().y - label_galley.size().y / 2.0,
+                                    ),
+                                    label_galley,
+                                    theme.text,
+                                );
+                            }
+                            ui.add_space(6.0);
+                        });
                 });
-            self.word_count_open = open;
         }
         // Pandoc missing: install instructions (File → Export/Import
         // with Pandoc). The dialog is the notice — never a silent fail.
         if let Some(notice) = self.pandoc_notice.clone() {
-            let mut open = true;
-            egui::Window::new(tr(l, "dlg.pandoc_missing_title")).id(egui::Id::new(("openmd-window", "dlg.pandoc_missing_title", 1)))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(notice);
+            let modal = modal_card(ctx, "dlg.pandoc_missing_title", 460.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.pandoc_missing_title"));
+                ui.label(RichText::new(notice).size(13.0));
+                let mut close = false;
+                dialog_button_row(ui, |ui| {
+                    if dialog_primary_button(ui, accent, tr(l, "dlg.close")).clicked() {
+                        close = true;
+                    }
                 });
-            if !open {
+                close
+            });
+            if modal.inner || modal.should_close() {
                 self.pandoc_notice = None;
             }
         }
@@ -12805,148 +15974,325 @@ impl OpenMdApp {
         // settings.rs). Changes apply immediately and are written
         // to config.json — there is no Save/Cancel.
         crate::settings::show(self, ctx, l);
-        // Quick Open (Ctrl+P): fuzzy file picker over the current
-        // folder and its subfolders.
+        // Quick Open (Ctrl+P): Typora's top-centre picker — no
+        // backdrop dim, no title, a ~420px white card hanging from
+        // under the menu bar with a soft shadow; each result is
+        // the file name over its small grey folder path, the
+        // selected row filled light grey.
         if self.qo_open {
-            let modal = egui::Modal::new(egui::Id::new("quick-open")).show(ctx, |ui| {
-                    ui.set_width(540.0);
-                    ui.heading(tr(l, "qo.title"));
-                    ui.label(tr(l, "qo.hint"));
-                    let resp = egui::TextEdit::singleline(&mut self.qo_query)
-                        .desired_width(f32::INFINITY)
-                        .show(ui)
-                        .response;
-                    self.register_other_text_field(resp.id, TextFieldOwner::QuickOpen);
-                    if self.qo_focus_requested {
-                        resp.request_focus();
-                        self.qo_focus_requested = false;
-                    }
-                    if resp.changed() {
-                        self.qo_refresh();
-                    }
-                    // Same lost-focus-on-Enter trap as the find bar:
-                    // Quick Open's headline "Enter opens the first
-                    // match" never fired (v17-c).
-                    if (resp.has_focus() || resp.lost_focus())
-                        && !self.ime_composing
-                        && ui.input(|i| i.key_pressed(Key::Enter))
-                    {
-                        self.qo_open_selected();
-                    }
-                    if !self.ime_composing
-                        && ui.input(|i| i.key_pressed(Key::ArrowDown))
-                        && !self.qo_results.is_empty()
-                    {
-                        self.qo_selected = (self.qo_selected + 1) % self.qo_results.len();
-                    }
-                    if !self.ime_composing
-                        && ui.input(|i| i.key_pressed(Key::ArrowUp))
-                        && !self.qo_results.is_empty()
-                    {
-                        self.qo_selected = if self.qo_selected == 0 {
-                            self.qo_results.len() - 1
-                        } else {
-                            self.qo_selected - 1
-                        };
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt("quick-open-list")
-                        .max_height(300.0)
+            let screen = ctx.screen_rect();
+            let card_w = 420.0_f32.min(screen.width() - 32.0);
+            let pos = egui::pos2(screen.center().x + 10.0 - card_w / 2.0, screen.min.y + 30.0);
+            let fill = self.theme.bg;
+            let muted = self.theme.muted;
+            let border = self.theme.border;
+            // Visible grey selected row (panel_alt #f8f8f8 on
+            // white was nearly invisible).
+            let selected_fill = if self.theme.dark {
+                crate::theme::blend(self.theme.bg, self.theme.text, 0.10)
+            } else {
+                egui::Color32::from_rgb(0xee, 0xee, 0xee)
+            };
+            let area = egui::Area::new(egui::Id::new("quick-open"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0_f32, border))
+                        .corner_radius(3.0)
+                        .inner_margin(egui::Margin::same(6))
+                        .shadow(egui::Shadow {
+                            offset: [0, 6],
+                            blur: 20,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(70),
+                        })
                         .show(ui, |ui| {
-                            if self.folder.is_none() && self.doc_dir().is_none() {
-                                ui.label(tr(l, "qo.empty_folder"));
-                            } else if self.qo_results.is_empty() {
-                                ui.label(tr(l, "qo.no_results"));
-                            } else {
-                                let root = self
-                                    .qo_index_root
-                                    .clone()
-                                    .or_else(|| self.folder.clone())
-                                    .unwrap_or_default();
-                                for (i, path) in self.qo_results.clone().iter().enumerate() {
-                                    let rel = path
-                                        .strip_prefix(&root)
-                                        .map(|r| r.display().to_string())
-                                        .unwrap_or_else(|_| path.display().to_string());
-                                    let selected = i == self.qo_selected;
-                                    if ui.selectable_label(selected, rel).clicked() {
-                                        self.qo_selected = i;
-                                        self.qo_open_selected();
-                                    }
-                                }
+                            ui.set_width(card_w - 12.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.spacing_mut().interact_size.y = 23.0;
+                            // Grey focus border, not blue (D-37);
+                            // white input fill (extreme_bg_color
+                            // is the scrollbar track wash, D-23).
+                            ui.style_mut().visuals.widgets.active.bg_stroke =
+                                egui::Stroke::new(1.0_f32, border);
+                            ui.style_mut().visuals.selection.stroke.color = border;
+                            ui.style_mut().visuals.extreme_bg_color = fill;
+                            let resp = egui::TextEdit::singleline(&mut self.qo_query)
+                                .hint_text(tr(l, "qo.placeholder"))
+                                .font(egui::FontId::proportional(13.0))
+                                .margin(egui::vec2(6.0, 2.0))
+                                .desired_width(card_w - 12.0)
+                                .show(ui)
+                                .response;
+                            self.register_other_text_field(resp.id, TextFieldOwner::QuickOpen);
+                            if self.qo_focus_requested {
+                                resp.request_focus();
+                                self.qo_focus_requested = false;
                             }
+                            if resp.changed() {
+                                self.qo_refresh();
+                            }
+                            if (resp.has_focus() || resp.lost_focus())
+                                && !self.ime_composing
+                                && ui.input(|i| i.key_pressed(Key::Enter))
+                            {
+                                self.qo_open_selected();
+                            }
+                            if !self.ime_composing
+                                && ui.input(|i| i.key_pressed(Key::ArrowDown))
+                                && !self.qo_results.is_empty()
+                            {
+                                self.qo_selected = (self.qo_selected + 1) % self.qo_results.len();
+                            }
+                            if !self.ime_composing
+                                && ui.input(|i| i.key_pressed(Key::ArrowUp))
+                                && !self.qo_results.is_empty()
+                            {
+                                self.qo_selected = if self.qo_selected == 0 {
+                                    self.qo_results.len() - 1
+                                } else {
+                                    self.qo_selected - 1
+                                };
+                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("quick-open-list")
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    if self.folder.is_none() && self.doc_dir().is_none() {
+                                        ui.label(RichText::new(tr(l, "qo.empty_folder")).size(13.0).color(muted));
+                                    } else if self.qo_results.is_empty() {
+                                        ui.label(RichText::new(tr(l, "qo.no_results")).size(13.0).color(muted));
+                                    } else {
+                                        let root = self
+                                            .qo_index_root
+                                            .clone()
+                                            .or_else(|| self.folder.clone())
+                                            .unwrap_or_default();
+                                        for (i, path) in self.qo_results.clone().iter().enumerate() {
+                                            let rel = path
+                                                .strip_prefix(&root)
+                                                .map(|r| r.to_path_buf())
+                                                .unwrap_or_else(|_| path.clone());
+                                            let name = rel
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| rel.display().to_string());
+                                            let dir = rel
+                                                .parent()
+                                                .map(|d| {
+                                                    let root_name = root
+                                                        .file_name()
+                                                        .map(|n| n.to_string_lossy().into_owned())
+                                                        .unwrap_or_default();
+                                                    if d.as_os_str().is_empty() {
+                                                        format!("{root_name}/")
+                                                    } else {
+                                                        format!("{root_name}/{}/", d.display())
+                                                    }
+                                                })
+                                                .unwrap_or_default();
+                                            let selected = i == self.qo_selected;
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                egui::vec2(ui.available_width(), 40.0),
+                                                egui::Sense::click(),
+                                            );
+                                            resp.widget_info(|| {
+                                                egui::WidgetInfo::selected(
+                                                    egui::WidgetType::SelectableLabel,
+                                                    true,
+                                                    selected,
+                                                    &name,
+                                                )
+                                            });
+                                            if selected || resp.hovered() {
+                                                ui.painter().rect_filled(rect, 2.0, selected_fill);
+                                            }
+                                            let text_col = ui.style().visuals.text_color();
+                                            // Typora bolds the matched
+                                            // characters (D-37):
+                                            // subsequence match of the
+                                            // query against the name.
+                                            {
+                                                let query: Vec<char> = self
+                                                    .qo_query
+                                                    .chars()
+                                                    .flat_map(|c| c.to_lowercase())
+                                                    .collect();
+                                                let mut qi = 0usize;
+                                                let mut x = rect.left() + 12.0;
+                                                for ch in name.chars() {
+                                                    let matched = qi < query.len()
+                                                        && ch
+                                                            .to_lowercase()
+                                                            .eq(std::iter::once(query[qi]));
+                                                    if matched {
+                                                        qi += 1;
+                                                    }
+                                                    let family = if matched {
+                                                        crate::cjk_fonts::bold_family_of(
+                                                            &self.body_font_family(),
+                                                        )
+                                                    } else {
+                                                        egui::FontFamily::Proportional
+                                                    };
+                                                    let font =
+                                                        egui::FontId::new(13.0, family);
+                                                    let w = ui
+                                                        .painter()
+                                                        .layout_no_wrap(
+                                                            ch.to_string(),
+                                                            font.clone(),
+                                                            text_col,
+                                                        )
+                                                        .size()
+                                                        .x;
+                                                    ui.painter().text(
+                                                        egui::Pos2::new(x, rect.top() + 12.0),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        ch.to_string(),
+                                                        font,
+                                                        text_col,
+                                                    );
+                                                    x += w;
+                                                }
+                                            }
+                                            ui.painter().text(
+                                                egui::Pos2::new(rect.left() + 12.0, rect.top() + 28.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                &dir,
+                                                egui::FontId::new(11.0, egui::FontFamily::Proportional),
+                                                muted,
+                                            );
+                                            if resp.clicked() {
+                                                self.qo_selected = i;
+                                                self.qo_open_selected();
+                                            }
+                                        }
+                                    }
+                                });
                         });
-                    ui.label(tr_fmt(l, "qo.files_indexed", &[&self.qo_index.len().to_string()]));
                 });
-            if modal.should_close() {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !area.response.rect.contains(p))
+            });
+            if clicked_outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.qo_open = false;
             }
         }
-        // Floating format toolbar (Typora 1.14): appears above the
-        // editor while text is selected in the block being edited.
+        // Editor toolbar (Typora 1.14, Appearance → Show editor
+        // toolbar, default off): a bottom-centre pill — block-type
+        // label, B / I / code / link, divider, image / quote /
+        // strikethrough — floating above the status bar, shown
+        // whenever enabled (not only on selection).
         let show_toolbar = self.config.floating_toolbar
-            && self.editing.is_some()
-            && self
-                .edit_cursor
-                .clone()
-                .map(|r| r.start < r.end)
-                .unwrap_or(false);
+            && !self.settings_open
+            && !self.confirm_modal_open()
+            && !self.table_picker_open
+            && (self.editing.is_some() || self.focus_block.is_some());
         if show_toolbar {
-            // Follow the selection: centred above it, clamped to
-            // the window; below it when there is no room above.
             let screen = ctx.screen_rect();
-            let pos = match self.edit_selection_rect {
-                Some(sel) => floating_toolbar_pos(sel, screen),
-                None => egui::pos2(screen.center().x - 110.0, screen.min.y + 44.0),
+            let block_label = {
+                use openmd_markdown::BlockKind::*;
+                let idx = self.editing.or(self.focus_block);
+                match idx.and_then(|i| self.parsed.blocks.get(i)).map(|b| &b.kind) {
+                    Some(Heading(n)) => tr_fmt(l, "para.heading", &[&n.to_string()]),
+                    Some(Table { .. }) => tr(l, "para.table"),
+                    Some(CodeBlock { .. }) => tr(l, "para.code_block"),
+                    Some(BlockQuote) => tr(l, "para.quote"),
+                    Some(List { ordered: true, .. }) => tr(l, "para.ordered_list"),
+                    Some(List { .. }) => tr(l, "para.unordered_list"),
+                    _ => tr(l, "para.paragraph"),
+                }
             };
-            egui::Window::new("openmd-format-bar")
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .fixed_pos(pos)
+            let fill = self.theme.bg;
+            let border = self.theme.border;
+            let muted = self.theme.muted;
+            egui::Area::new(egui::Id::new("openmd-editor-toolbar"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -12.0))
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        // Flat icon-style buttons with named
-                        // tooltips (Typora's selection toolbar);
-                        // "</>" instead of an English "Code" label
-                        // in every interface language.
-                        let mut action: Option<FormatKind> = None;
-                        let mut fmt_btn = |ui: &mut egui::Ui,
-                                           label: RichText,
-                                           tip_key: &str,
-                                           kind: FormatKind| {
-                            if ui
-                                .add(egui::Button::new(label).frame(false))
-                                .on_hover_text(tr(l, tip_key))
-                                .clicked()
-                            {
-                                action = Some(kind);
-                            }
-                        };
-                        fmt_btn(ui, RichText::new("B").strong(), "fmt.bold", FormatKind::Bold);
-                        fmt_btn(ui, RichText::new("I"), "fmt.italic", FormatKind::Italic);
-                        fmt_btn(ui, RichText::new("</>"), "fmt.inline_code", FormatKind::Code);
-                        fmt_btn(ui, RichText::new(tr(l, "fmt.link")), "fmt.link", FormatKind::Link);
-                        fmt_btn(
-                            ui,
-                            RichText::new("S").strikethrough(),
-                            "fmt.strikethrough",
-                            FormatKind::Strikethrough,
-                        );
-                        if let Some(kind) = action {
-                            self.apply_format_floating(kind);
-                        }
-                    });
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0_f32, border))
+                        .corner_radius(18.0)
+                        .inner_margin(egui::Margin::symmetric(14, 5))
+                        .shadow(egui::Shadow {
+                            offset: [0, 3],
+                            blur: 14,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(45),
+                        })
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().interact_size.y = 26.0;
+                                ui.label(RichText::new(format!("{block_label} ▾")).size(13.0).color(muted));
+                                ui.separator();
+                                let mut action: Option<FormatKind> = None;
+                                let mut image = false;
+                                let mut quote = false;
+                                let mut fmt_btn = |ui: &mut egui::Ui,
+                                                   label: RichText,
+                                                   tip_key: &str,
+                                                   kind: FormatKind| {
+                                    if ui
+                                        .add(egui::Button::new(label.size(13.0)).frame(false))
+                                        .on_hover_text(tr(l, tip_key))
+                                        .clicked()
+                                    {
+                                        action = Some(kind);
+                                    }
+                                };
+                                fmt_btn(ui, RichText::new("B").strong(), "fmt.bold", FormatKind::Bold);
+                                fmt_btn(ui, RichText::new("I").italics(), "fmt.italic", FormatKind::Italic);
+                                fmt_btn(ui, RichText::new("</>"), "fmt.inline_code", FormatKind::Code);
+                                fmt_btn(ui, RichText::new("🔗"), "fmt.link", FormatKind::Link);
+                                ui.separator();
+                                if ui
+                                    .add(egui::Button::new(RichText::new("🖼").size(13.0)).frame(false))
+                                    .on_hover_text(tr(l, "fmt.image"))
+                                    .clicked()
+                                {
+                                    image = true;
+                                }
+                                if ui
+                                    .add(egui::Button::new(RichText::new("❝").size(13.0)).frame(false))
+                                    .on_hover_text(tr(l, "para.quote"))
+                                    .clicked()
+                                {
+                                    quote = true;
+                                }
+                                fmt_btn(
+                                    ui,
+                                    RichText::new("S").strikethrough(),
+                                    "fmt.strikethrough",
+                                    FormatKind::Strikethrough,
+                                );
+                                if let Some(kind) = action {
+                                    self.apply_format_floating(kind);
+                                }
+                                if image {
+                                    self.insert_image_dialog();
+                                }
+                                if quote {
+                                    self.quote_current_block();
+                                }
+                            });
+                        });
                 });
+            let _ = screen;
         }
         // Rename file.
         if let Some(target) = self.rename_target.clone() {
             let mut done: Option<bool> = None;
             let mut field_resp: Option<egui::Response> = None;
-            egui::Window::new(tr(l, "dlg.rename_title")).id(egui::Id::new(("openmd-window", "dlg.rename_title", 1)))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
+            modal_card(ctx, "dlg.rename_title", 420.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.rename_title"));
                     let resp = egui::TextEdit::singleline(&mut self.rename_buf).show(ui).response;
                     self.register_other_text_field(resp.id, TextFieldOwner::Dialog);
                     if (resp.has_focus() || resp.lost_focus())
@@ -13020,10 +16366,8 @@ impl OpenMdApp {
         if self.new_file_open {
             let mut done: Option<bool> = None;
             let mut field_resp: Option<egui::Response> = None;
-            egui::Window::new(tr(l, "dlg.new_file_title")).id(egui::Id::new(("openmd-window", "dlg.new_file_title", 1)))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
+            modal_card(ctx, "dlg.new_file_title", 420.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.new_file_title"));
                     ui.label(tr(l, "dlg.new_file_label"));
                     let resp = egui::TextEdit::singleline(&mut self.new_file_name).show(ui).response;
                     self.register_other_text_field(resp.id, TextFieldOwner::Dialog);
@@ -13101,10 +16445,8 @@ impl OpenMdApp {
         if let Some(target) = self.delete_target.clone() {
             let mut done: Option<bool> = None;
             let mut cancel_resp: Option<egui::Response> = None;
-            egui::Window::new(tr(l, "dlg.delete_title")).id(egui::Id::new(("openmd-window", "dlg.delete_title", 1)))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
+            modal_card(ctx, "dlg.delete_title", 420.0, modal_fill, |ui| {
+                modal_title(ui, tr(l, "dlg.delete_title"));
                     ui.label(tr_fmt(l, "dlg.delete_body", &[&target.display().to_string()]));
                     dialog_button_row(ui, |ui| {
                         if ui.button(tr(l, "dlg.delete_btn")).clicked() {
@@ -13218,6 +16560,7 @@ impl OpenMdApp {
             return;
         }
         if pressed {
+            'press: {
             self.sel_suppress_click = false;
             if egui::Popup::is_any_open(ui.ctx()) {
                 return;
@@ -13232,6 +16575,18 @@ impl OpenMdApp {
             // Press on the floating table toolbar: its click
             // route owns it; do not arm a selection drag.
             if self.table_toolbar_hit(pos, ui.ctx().cumulative_frame_nr()).is_some() {
+                return;
+            }
+            // Press on the no-wrap code editor's horizontal
+            // scrollbar (D-10): the editor drives the scroll
+            // offset itself; arming a selection drag here
+            // turned scrollbar drags into text selections.
+            if self
+                .code_hscroll_bar
+                .is_some_and(|(bidx, rect, _, _)| {
+                    Some(bidx) == self.editing && rect.contains(pos)
+                })
+            {
                 return;
             }
             let in_editor = self.editing_placeholder
@@ -13291,13 +16646,21 @@ impl OpenMdApp {
                     pending_anchor: !in_editor,
                     press_offset,
                 });
-                return;
+                break 'press;
             }
             if self.editing_placeholder {
-                return;
+                // Empty document: a click anywhere in the document
+                // area (above/below/beside the placeholder line)
+                // puts the caret back in the placeholder editor
+                // (Typora, F-28). The click itself surrendered the
+                // TextEdit's focus, so typing went nowhere.
+                if ui.ctx().layer_id_at(pos) == Some(ui.layer_id()) {
+                    self.placeholder_focus_requested = true;
+                }
+                break 'press;
             }
             let Some(offset) = self.hit_test_offset(ui, pos) else {
-                return;
+                break 'press;
             };
             if count == 1 {
                 self.record_first_click_offset(offset);
@@ -13314,9 +16677,17 @@ impl OpenMdApp {
                 pending_anchor: false,
                 press_offset: Some(offset),
             });
-            return;
+            }
+            // A press and release in the same frame (fast
+            // double-click, slow frame) must still finish the
+            // click below instead of dropping the release and
+            // leaving the TextEdit's own word selection (whole
+            // CJK run) in charge (F-08).
+            if !released {
+                return;
+            }
         }
-        if down {
+        if down && !released {
             let Some(mut drag) = self.sel_drag.clone() else {
                 return;
             };
@@ -13362,6 +16733,34 @@ impl OpenMdApp {
             let Some(mut drag) = self.sel_drag.take() else {
                 return;
             };
+            // Double/triple click inside an already-open block
+            // editor: egui's TextEdit selects the whole CJK
+            // run (F-08); override with ICU word segmentation
+            // / paragraph range, staying in the editor.
+            if !drag.moved
+                && pos.distance(drag.press_pos) <= 4.0
+                && drag.from_editor
+                && drag.click_count >= 2
+                && self.editing.is_some()
+            {
+                if let Some(geom) = self.editor_geom.clone() {
+                    let byte = self.editor_press_byte(&drag, &geom);
+                    let range = match drag.granularity {
+                        crate::docsel::SelGranularity::Word => {
+                            crate::docsel::word_range_at(&self.edit_buf, byte)
+                        }
+                        crate::docsel::SelGranularity::Paragraph => {
+                            self.editor_paragraph_range(byte)
+                        }
+                        crate::docsel::SelGranularity::Char => byte..byte,
+                    };
+                    if range.start < range.end {
+                        self.set_edit_selection(range.start, range.end);
+                        self.sel_suppress_click = true;
+                        return;
+                    }
+                }
+            }
             if !drag.moved
                 && pos.distance(drag.press_pos) <= 4.0
                 && self.finish_multi_click(&drag)
@@ -13422,6 +16821,85 @@ impl OpenMdApp {
                 // Plain click in the document clears the selection;
                 // row click handling does the rest.
                 self.doc_sel = None;
+                // Click in the blank area around the text (above
+                // the first block, below the last, in a block gap
+                // or the side margin): no row is under the pointer,
+                // so nothing opened an editor and typing went
+                // nowhere (F-28). Typora lands the caret in the
+                // nearest block; below a trailing structural block
+                // it parks in the virtual paragraph under it, like
+                // the Down-exit path.
+                let press = drag.press_pos;
+                let in_block = self
+                    .sel_block_rects
+                    .iter()
+                    .any(|b| b.rect.contains(press));
+                let in_editor = self.editor_geom.as_ref().is_some_and(|g| {
+                    Some(g.block_idx) == self.editing && g.rect.contains(press)
+                }) || (self.editing.is_some()
+                    && self
+                        .table_layouts
+                        .values()
+                        .any(|l| l.table_rect.expand(4.0).contains(press)));
+                // Overlay widgets (floating toolbar, popovers)
+                // live on other layers; their clicks are not
+                // document blank clicks.
+                let on_doc_layer =
+                    ui.ctx().layer_id_at(press) == Some(ui.layer_id());
+                if !in_block && !in_editor && on_doc_layer {
+                    let below_last = self.sel_block_rects.last().is_some_and(|b| {
+                        b.idx + 1 == self.parsed.blocks.len()
+                            && press.y > b.rect.bottom() + 4.0
+                    });
+                    let last_structural = self.parsed.blocks.last().is_some_and(|b| {
+                        matches!(
+                            b.kind,
+                            openmd_markdown::BlockKind::CodeBlock { .. }
+                                | openmd_markdown::BlockKind::Diagram { .. }
+                                | openmd_markdown::BlockKind::Math { .. }
+                                | openmd_markdown::BlockKind::Table
+                                | openmd_markdown::BlockKind::Hr
+                                | openmd_markdown::BlockKind::Toc
+                        )
+                    });
+                    if below_last && last_structural {
+                        if self.editing.is_some() {
+                            self.commit_edit();
+                        }
+                        let last = self.parsed.blocks.len() - 1;
+                        self.focus_block = Some(last);
+                        let end = self.text.len();
+                        self.doc_sel = Some(crate::docsel::DocSelection {
+                            anchor: end,
+                            focus: end,
+                        });
+                    } else if let Some(offset) = self.hit_test_offset(ui, press).or_else(|| {
+                        // F-28 residual: while a block is being
+                        // edited it records no selection geometry,
+                        // so in a one-block document hit_test has
+                        // nothing to hit and returns None — the
+                        // click above/below then just surrendered
+                        // focus and typing went nowhere (first
+                        // click below worked, second click above
+                        // lost the word). Fall back to the nearer
+                        // edge of the editing block.
+                        let geom = self.editor_geom.as_ref()?;
+                        if self.editing != Some(geom.block_idx) {
+                            return None;
+                        }
+                        Some(if press.y < geom.rect.center().y {
+                            self.editing_range.start
+                        } else {
+                            self.editing_range.end
+                        })
+                    }) {
+                        if self.editing.is_some() {
+                            self.commit_edit();
+                        }
+                        let offset = offset.min(self.text.len());
+                        self.enter_editing_at_offset(offset);
+                    }
+                }
             }
         }
     }
@@ -13712,7 +17190,44 @@ impl OpenMdApp {
         if drag.click_count < 2 || !drag.multi_click_select || drag.moved {
             return false;
         }
-        let range = if self.editing.is_some() {
+        let range = if self.editing.is_some()
+            && matches!(
+                self.editing_block_kind(),
+                Some(openmd_markdown::BlockKind::Table)
+            )
+        {
+            // F-33: table cell editing never sets editor_geom
+            // (only the whole-block editor does), so the geom
+            // path below returned false and the release fell
+            // into blank-area click handling, which re-entered
+            // editing at the hit-test offset — the header cell.
+            // The press offset snapshot (first click's cell
+            // cursor) is the exact landing point instead.
+            let src_start = self.editing_range.start;
+            let byte = drag
+                .press_offset
+                .and_then(|o| o.checked_sub(src_start))
+                .filter(|b| *b <= self.edit_buf.len())
+                .or_else(|| self.edit_cursor.as_ref().map(|r| r.start))
+                .unwrap_or(0);
+            let byte = crate::docsel::floor_boundary(
+                &self.edit_buf,
+                byte.min(self.edit_buf.len()),
+            );
+            let range = match drag.granularity {
+                SelGranularity::Char => return false,
+                SelGranularity::Word => {
+                    let r = crate::docsel::word_range_at(&self.edit_buf, byte);
+                    (src_start + r.start)..(src_start + r.end)
+                }
+                SelGranularity::Paragraph => {
+                    let r = self.editor_paragraph_range(byte);
+                    (src_start + r.start)..(src_start + r.end)
+                }
+            };
+            self.commit_edit();
+            range
+        } else if self.editing.is_some() {
             let Some(geom) = self.editor_geom.clone() else {
                 return false;
             };
@@ -14014,7 +17529,17 @@ impl OpenMdApp {
                 let submenu_open = ctx
                     .data(|d| d.get_temp::<u64>(egui::Id::new("openmd-submenu-open-frame")))
                     .is_some_and(|f| ctx.cumulative_frame_nr().saturating_sub(f) <= 1);
-                if submenu_open {
+                // Right on a focused submenu row expands it
+                // and Left inside a submenu returns to the
+                // parent row — neither switches top menus.
+                // The submenu need not be open yet (keyboard
+                // Down to Image, then Right), which the
+                // open-frame check alone missed (R6 F-40).
+                let arrow_in_submenu = crate::menus::menu_arrow_belongs_to_submenu(
+                    ctx,
+                    key == Key::ArrowRight,
+                );
+                if submenu_open || arrow_in_submenu {
                     None
                 } else {
                     let n = self.menu_button_ids.len();
@@ -14148,12 +17673,1292 @@ impl OpenMdApp {
         false
     }
 
+    /// Cell content ranges (byte ranges in `buf`, trimmed) of a
+    /// table source, row by row, skipping the delimiter row.
+    pub(crate) fn table_cell_ranges(buf: &str) -> Vec<Vec<Range<usize>>> {
+        let mut rows = Vec::new();
+        let mut offset = 0usize;
+        for (i, line) in buf.split('\n').enumerate() {
+            let line_start = offset;
+            offset += line.len() + 1;
+            if i == 1
+                && line.contains("---")
+                && line
+                    .bytes()
+                    .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+            {
+                continue; // delimiter row
+            }
+            if !line.contains('|') {
+                continue;
+            }
+            let mut cells = Vec::new();
+            let bytes = line.as_bytes();
+            let mut seg_start = 0usize;
+            let mut j = 0usize;
+            while j <= line.len() {
+                let at_pipe = j < line.len()
+                    && bytes[j] == b'|'
+                    && (j == 0 || bytes[j - 1] != b'\\');
+                if at_pipe || j == line.len() {
+                    // Skip the empty segments outside outer pipes.
+                    let is_outer = (seg_start == 0 && line.starts_with('|'))
+                        || (j == line.len() && line.ends_with('|'));
+                    if !is_outer {
+                        let mut s = seg_start;
+                        let mut e = j;
+                        while s < e && matches!(bytes[s], b' ' | b'\t') {
+                            s += 1;
+                        }
+                        while e > s && matches!(bytes[e - 1], b' ' | b'\t') {
+                            e -= 1;
+                        }
+                        if s == e {
+                            // Empty cell: cursor between the
+                            // padding spaces.
+                            s = (seg_start + 1).min(j);
+                            e = s;
+                        }
+                        cells.push(line_start + s..line_start + e);
+                    }
+                    seg_start = j + 1;
+                }
+                j += 1;
+            }
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        }
+        rows
+    }
+
+    /// Tab / Enter inside a table block editor: move between
+    /// cells (selecting the target cell's content), adding a
+    /// row past the last cell. Returns true when handled.
+    fn table_cell_navigate(&mut self, forward: bool, down: bool, up: bool) -> bool {
+        let rows = Self::table_cell_ranges(&self.edit_buf);
+        if rows.is_empty() {
+            return false;
+        }
+        let cursor = self
+            .edit_cursor
+            .clone()
+            .map(|r| r.start)
+            .unwrap_or(0)
+            .min(self.edit_buf.len());
+        // Current cell: the one containing the cursor, else the
+        // nearest preceding cell.
+        let mut cur = (0usize, 0usize);
+        for (ri, row) in rows.iter().enumerate() {
+            for (ci, cell) in row.iter().enumerate() {
+                if cursor >= cell.start.saturating_sub(2) {
+                    cur = (ri, ci);
+                }
+            }
+        }
+        let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
+        let target = if up {
+            if cur.0 > 0 {
+                Some((cur.0 - 1, cur.1.min(rows[cur.0 - 1].len() - 1)))
+            } else {
+                return true; // header row: stay
+            }
+        } else if down {
+            if cur.0 + 1 < rows.len() {
+                Some((cur.0 + 1, cur.1.min(rows[cur.0 + 1].len() - 1)))
+            } else {
+                None
+            }
+        } else if forward {
+            if cur.1 + 1 < rows[cur.0].len() {
+                Some((cur.0, cur.1 + 1))
+            } else if cur.0 + 1 < rows.len() {
+                Some((cur.0 + 1, 0))
+            } else {
+                None
+            }
+        } else if cur.1 > 0 {
+            Some((cur.0, cur.1 - 1))
+        } else if cur.0 > 0 {
+            Some((cur.0 - 1, rows[cur.0 - 1].len() - 1))
+        } else {
+            return true; // first cell: stay
+        };
+        match target {
+            Some((ri, ci)) => {
+                let cell = rows[ri][ci].clone();
+                self.set_edit_selection(cell.start, cell.end);
+            }
+            None => {
+                // Past the last cell/row: append an empty row.
+                let empty = format!("|{}|", vec!["  "; ncols].join("|"));
+                if !self.edit_buf.ends_with('\n') {
+                    self.edit_buf.push('\n');
+                }
+                let row_start = self.edit_buf.len();
+                self.edit_buf.push_str(&empty);
+                let col = if down { cur.1 } else { 0 };
+                let cell_start = row_start + 2 + col * 3;
+                self.set_edit_selection(
+                    cell_start.min(self.edit_buf.len()),
+                    cell_start.min(self.edit_buf.len()),
+                );
+            }
+        }
+        // Commit + re-enter so the cell just left re-renders
+        // parsed (its typed text must not show stale, F-22);
+        // the target selection is restored in the fresh buffer
+        // (table offsets are stable across the commit).
+        if let Some(idx) = self.editing {
+            let sel = self.edit_cursor.clone();
+            self.commit_edit();
+            self.start_editing(idx);
+            if self.editing.is_some() {
+                if let Some(sel) = sel {
+                    let start = sel.start.min(self.edit_buf.len());
+                    let end = sel.end.min(self.edit_buf.len());
+                    self.set_edit_selection(start, end);
+                }
+            }
+        }
+        true
+    }
+
+    /// Enter the adjacent block (`delta` -1/+1) after committing
+    /// the current edit, landing at its end/start or at the
+    /// same column of its last/first line for Up/Down.
+    fn move_to_adjacent_block(
+        &mut self,
+        delta: i32,
+        column: Option<usize>,
+        at_line_edge: Option<bool>, // Some(true)=line end, Some(false)=line start
+    ) -> bool {
+        let Some(idx) = self.editing else {
+            return false;
+        };
+        let cursor = self
+            .edit_cursor
+            .clone()
+            .map(|r| r.start)
+            .unwrap_or(self.edit_buf.len());
+        let doc_offset = self.editing_range.start + cursor.min(self.edit_buf.len());
+        self.commit_edit();
+        if self.parsed.blocks.is_empty() {
+            self.enter_editing_at_offset(0);
+            return true;
+        }
+        // Re-resolve the current block after the commit (the
+        // buffer may have split into several blocks).
+        let cur = self
+            .parsed
+            .blocks
+            .iter()
+            .rposition(|b| b.source_start <= doc_offset)
+            .unwrap_or(idx.min(self.parsed.blocks.len() - 1));
+        let target = cur as i32 + delta;
+        if target < 0 {
+            self.enter_editing_at_offset(self.parsed.blocks[0].source_start);
+            return true;
+        }
+        if target as usize >= self.parsed.blocks.len() {
+            // Past the last block: structural blocks (code /
+            // table / hr / toc / math) exit into a fresh
+            // paragraph below; prose just stays at the end.
+            let last = self.parsed.blocks.len() - 1;
+            let structural = matches!(
+                self.parsed.blocks[last].kind,
+                openmd_markdown::BlockKind::CodeBlock { .. }
+                    | openmd_markdown::BlockKind::Diagram { .. }
+                    | openmd_markdown::BlockKind::Math { .. }
+                    | openmd_markdown::BlockKind::Table
+                    | openmd_markdown::BlockKind::Hr
+                    | openmd_markdown::BlockKind::Toc
+            );
+            if structural && delta > 0 {
+                // Fresh paragraph below: a document caret at the
+                // end. Navigation alone must not modify the
+                // document (no "\n\n" commit, no dirty flag);
+                // the separator is inserted by
+                // replace_doc_selection when typing actually
+                // starts the new paragraph. Keeping the trailing
+                // blank lines inside the structural block's
+                // editor wedged focus after the first character.
+                self.focus_block = Some(last);
+                let end = self.text.len();
+                self.doc_sel = Some(crate::docsel::DocSelection {
+                    anchor: end,
+                    focus: end,
+                });
+            } else {
+                let end = self.parsed.blocks[last].source_end;
+                self.enter_editing_at_offset(end);
+            }
+            return true;
+        }
+        let block = self.parsed.blocks[target as usize].clone();
+        let byte = match column {
+            None => {
+                if delta > 0 {
+                    0
+                } else {
+                    block.source.len()
+                }
+            }
+            Some(col) => {
+                let src = &block.source;
+                let (line_start, line_end) = if delta > 0 {
+                    (0, src.find('\n').unwrap_or(src.len()))
+                } else {
+                    (
+                        src.rfind('\n').map(|i| i + 1).unwrap_or(0),
+                        src.len(),
+                    )
+                };
+                let line = &src[line_start..line_end];
+                let (prefix, _) = crate::util::split_line_prefix(line);
+                match at_line_edge {
+                    Some(true) => line_end,
+                    Some(false) => line_start + prefix.len(),
+                    None => {
+                        let mut pos = line_start;
+                        let mut chars = 0usize;
+                        while pos < line_end && chars < col {
+                            pos += src[pos..].chars().next().unwrap().len_utf8();
+                            chars += 1;
+                        }
+                        pos.max(line_start + prefix.len()).min(line_end)
+                    }
+                }
+            }
+        };
+        self.start_editing(target as usize);
+        if self.editing.is_some() {
+            self.set_edit_selection(byte, byte);
+            self.scroll_to = Some(target as usize);
+        }
+        true
+    }
+
+    /// Editor boundary keys (Preview block editor): arrows
+    /// cross into adjacent blocks at the buffer edges,
+    /// Backspace at a list/quote/heading content start demotes
+    /// it and at the block start merges with the previous
+    /// block, Delete at the end merges the next, Tab moves
+    /// between table cells / indents list items, Enter in a
+    /// table moves down a row. Everything else is left to the
+    /// TextEdit.
+    /// True when Up/Down should leave a fenced block: cursor
+    /// on the first content line (Up, opener above) or last
+    /// content line (Down, closing fence below). The fence
+    /// lines are source syntax, not cursor stops (Typora).
+    fn fence_edge_exit(&self, down: bool, s: usize) -> bool {
+        let buf = &self.edit_buf;
+        let mut lines = buf.split('\n');
+        let Some(first) = lines.next() else {
+            return false;
+        };
+        let first = first.trim();
+        let fence = if first.starts_with("```") {
+            "```"
+        } else if first.starts_with("~~~") {
+            "~~~"
+        } else if first == "$$" {
+            "$$"
+        } else {
+            return false;
+        };
+        let line_start = buf[..s].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if down {
+            let rest = &buf[s..];
+            let Some(nl) = rest.find('\n') else {
+                return false;
+            };
+            let next_line = rest[nl + 1..].split('\n').next().unwrap_or("");
+            next_line.trim() == fence
+                || (fence != "$$" && next_line.trim().starts_with(fence))
+        } else {
+            // Cursor on first content line: only the opener
+            // line precedes it.
+            line_start > 0 && !buf[..line_start - 1].contains('\n')
+        }
+    }
+
+    fn handle_editor_boundary_keys(&mut self, ctx: &Context) -> bool {
+        if self.editing.is_none() {
+            self.pending_boundary_arrow = None;
+        }
+        if self.editing.is_none()
+            || self.editing_placeholder
+            || !matches!(self.view, ViewMode::Preview)
+            || self.completion.is_some()
+            || self.search.open
+            || self.any_modal_dialog_open()
+        {
+            return false;
+        }
+        // egui's focus traversal already moved focus on Tab
+        // before this runs, so "another field focused" must not
+        // veto table-cell Tab navigation (F-22); it still vetoes
+        // every other boundary key.
+        let other_focused = self.other_text_field_focused(ctx);
+        let mut events = ctx.input(|i| i.events.clone());
+        // Replay an arrow deferred from last frame (below) now
+        // that the edit buffer/cursor reflect the Enter/typing
+        // that preceded it.
+        if let Some(key) = self.pending_boundary_arrow.take() {
+            events.insert(
+                0,
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            );
+        } else {
+            // Enter/typing and an arrow in the same frame: the
+            // buffer and cursor here are still pre-Enter, so
+            // acting on the arrow now exits from the wrong place
+            // (Enter creating a fence + Down stranded the next
+            // typing inside the fence). Consume the arrow and
+            // replay it next frame; the Enter/typing stays for
+            // the editor this frame.
+            let mut edited_first = false;
+            for event in &events {
+                match event {
+                    egui::Event::Text(_)
+                    | egui::Event::Ime(_)
+                    | egui::Event::Paste(_) => edited_first = true,
+                    egui::Event::Key {
+                        key: Key::Enter | Key::Backspace | Key::Delete,
+                        pressed: true,
+                        ..
+                    } => edited_first = true,
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if edited_first
+                        && matches!(
+                            key,
+                            Key::ArrowUp
+                                | Key::ArrowDown
+                                | Key::ArrowLeft
+                                | Key::ArrowRight
+                        )
+                        && !modifiers.command
+                        && !modifiers.alt
+                        && !modifiers.shift =>
+                    {
+                        let key = *key;
+                        ctx.input_mut(|i| {
+                            i.events.retain(|ev| {
+                                !matches!(ev, egui::Event::Key { key: k, pressed: true, .. } if *k == key)
+                            })
+                        });
+                        self.pending_boundary_arrow = Some(key);
+                        ctx.request_repaint();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for event in &events {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if other_focused
+                && !matches!(key, Key::Tab)
+            {
+                continue;
+            }
+            if egui::Popup::is_any_open(ctx) && !matches!(key, Key::Tab) {
+                continue;
+            }
+            let (key, modifiers) = (*key, *modifiers);
+            if modifiers.command || modifiers.alt {
+                continue;
+            }
+            let cursor = self
+                .edit_cursor
+                .clone()
+                .unwrap_or(self.edit_buf.len()..self.edit_buf.len());
+            let (s, e) = (
+                cursor.start.min(self.edit_buf.len()),
+                cursor.end.min(self.edit_buf.len()),
+            );
+            let kind = self.editing_block_kind();
+            let is_table = matches!(kind, Some(openmd_markdown::BlockKind::Table));
+            let mut handled = false;
+            match key {
+                Key::Tab if is_table => {
+                    handled = self.table_cell_navigate(!modifiers.shift, false, false);
+                }
+                Key::Enter if is_table && !modifiers.shift => {
+                    handled = self.table_cell_navigate(true, true, false);
+                }
+                Key::ArrowDown if is_table && !modifiers.shift => {
+                    handled = self.table_cell_navigate(true, true, false);
+                }
+                Key::ArrowUp if is_table && !modifiers.shift => {
+                    handled = self.table_cell_navigate(false, false, true);
+                }
+                Key::ArrowLeft | Key::ArrowRight
+                    if is_table && !modifiers.shift && s == e =>
+                {
+                    // At a cell edge, arrows cross into the
+                    // neighbouring cell instead of the pipes.
+                    let rows = Self::table_cell_ranges(&self.edit_buf);
+                    let flat: Vec<Range<usize>> =
+                        rows.into_iter().flatten().collect();
+                    if key == Key::ArrowLeft {
+                        if let Some(pos) =
+                            flat.iter().position(|c| c.start == s)
+                        {
+                            if pos > 0 {
+                                let prev = flat[pos - 1].clone();
+                                self.set_edit_selection(prev.end, prev.end);
+                                handled = true;
+                            } else {
+                                handled = true; // first cell: stay
+                            }
+                        }
+                    } else if let Some(pos) =
+                        flat.iter().position(|c| c.end == s)
+                    {
+                        if pos + 1 < flat.len() {
+                            let next = flat[pos + 1].clone();
+                            self.set_edit_selection(next.start, next.start);
+                        }
+                        handled = true;
+                    }
+                }
+                Key::Tab
+                    if matches!(
+                        kind,
+                        Some(openmd_markdown::BlockKind::CodeBlock { .. })
+                    ) =>
+                {
+                    // Code indent (F-38): Tab indents at the
+                    // cursor / the selected content lines by
+                    // the code-indent setting, Shift+Tab
+                    // dedents when the setting allows; fence
+                    // lines are never indented.
+                    if !modifiers.shift || self.config.code_shift_tab_indent {
+                        let width = (self.config.code_indent as usize).max(1);
+                        if let Some((buf, ns, ne)) = crate::util::code_tab_edit(
+                            &self.edit_buf,
+                            s,
+                            e,
+                            width,
+                            modifiers.shift,
+                        ) {
+                            self.edit_buf = buf;
+                            self.set_edit_selection(ns, ne);
+                            handled = true;
+                        }
+                    }
+                }
+                Key::Tab
+                    if matches!(
+                        kind,
+                        Some(
+                            openmd_markdown::BlockKind::List { .. }
+                                | openmd_markdown::BlockKind::BlockQuote
+                        )
+                    ) =>
+                {
+                    // Indent / outdent the cursor's list line.
+                    let line_start =
+                        self.edit_buf[..s].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                    let width =
+                        (self.config.default_indent as usize).max(1);
+                    if modifiers.shift {
+                        let indent = self.edit_buf[line_start..]
+                            .bytes()
+                            .take_while(|b| *b == b' ')
+                            .count()
+                            .min(width);
+                        if indent > 0 {
+                            self.edit_buf
+                                .replace_range(line_start..line_start + indent, "");
+                            self.set_edit_selection(
+                                s.saturating_sub(indent),
+                                e.saturating_sub(indent),
+                            );
+                        }
+                    } else {
+                        // Align indent: step = previous list
+                        // line's marker width (align under its
+                        // text), else the default indent.
+                        let step = if self.config.align_indent {
+                            // Previous line in the buffer, or
+                            // (mixed markers parse as separate
+                            // blocks) the line above this block
+                            // in the document.
+                            let prev_line: Option<String> =
+                                if line_start > 0 {
+                                    let prev_end = line_start - 1;
+                                    let prev_start = self.edit_buf
+                                        [..prev_end]
+                                        .rfind('\n')
+                                        .map(|i| i + 1)
+                                        .unwrap_or(0);
+                                    Some(
+                                        self.edit_buf
+                                            [prev_start..prev_end]
+                                            .to_string(),
+                                    )
+                                } else {
+                                    self.editing
+                                        .and_then(|idx| {
+                                            self.parsed.blocks.get(idx)
+                                        })
+                                        .and_then(|b| {
+                                            let upto = &self.text
+                                                [..b.source_start
+                                                    .min(self.text.len())];
+                                            upto.trim_end_matches('\n')
+                                                .rsplit('\n')
+                                                .next()
+                                                .map(str::to_string)
+                                        })
+                                };
+                            prev_line
+                                .as_deref()
+                                .map(|l| {
+                                    l.trim_start_matches([' ', '\t'])
+                                })
+                                .and_then(crate::util::list_marker_len)
+                                .unwrap_or(width)
+                        } else {
+                            width
+                        };
+                        self.edit_buf
+                            .insert_str(line_start, &" ".repeat(step));
+                        self.set_edit_selection(s + step, e + step);
+                    }
+                    handled = true;
+                }
+                Key::Home if !is_table && !modifiers.shift && s == e => {
+                    // Home lands on the content start (after the
+                    // list/quote/heading marker), then line start
+                    // (Typora); Backspace there demotes (F-12).
+                    let line_start =
+                        self.edit_buf[..s].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                    let line_end = self.edit_buf[s..]
+                        .find('\n')
+                        .map(|i| s + i)
+                        .unwrap_or(self.edit_buf.len());
+                    let (prefix, _) = crate::util::split_line_prefix(
+                        &self.edit_buf[line_start..line_end],
+                    );
+                    let content_start = line_start + prefix.len();
+                    let target = if s > content_start {
+                        content_start
+                    } else {
+                        line_start
+                    };
+                    if target != s {
+                        self.set_edit_selection(target, target);
+                        handled = true;
+                    }
+                }
+                Key::ArrowLeft if !modifiers.shift && s == e && s == 0 => {
+                    handled = self.move_to_adjacent_block(-1, None, None);
+                }
+                Key::ArrowRight
+                    if !modifiers.shift && s == e && s == self.edit_buf.len() =>
+                {
+                    handled = self.move_to_adjacent_block(1, None, None);
+                }
+                Key::ArrowUp | Key::ArrowDown
+                    if !modifiers.shift
+                        && s == e
+                        && self.fence_edge_exit(key == Key::ArrowDown, s) =>
+                {
+                    handled = self.move_to_adjacent_block(
+                        if key == Key::ArrowDown { 1 } else { -1 },
+                        None,
+                        Some(key == Key::ArrowDown),
+                    );
+                }
+                Key::ArrowUp | Key::ArrowDown if !modifiers.shift && s == e => {
+                    let down = key == Key::ArrowDown;
+                    // First/last visual row of the editor galley
+                    // (wrapped lines stay inside the block).
+                    let cursor_char = self.edit_buf[..s].chars().count();
+                    let (row_idx, row_count) = match &self.editor_geom {
+                        Some(geom) if Some(geom.block_idx) == self.editing => {
+                            let mut acc = 0usize;
+                            let mut found = geom.galley.rows.len().saturating_sub(1);
+                            for (i, row) in geom.galley.rows.iter().enumerate() {
+                                let row_chars = row.row.glyphs.len();
+                                if cursor_char <= acc + row_chars {
+                                    found = i;
+                                    break;
+                                }
+                                acc += row_chars + 1; // newline
+                            }
+                            (found, geom.galley.rows.len())
+                        }
+                        _ => {
+                            // No geometry yet: source lines.
+                            let before = &self.edit_buf[..s];
+                            let after = &self.edit_buf[s..];
+                            if down {
+                                (0, if after.contains('\n') { 2 } else { 1 })
+                            } else {
+                                (if before.contains('\n') { 1 } else { 0 }, 2)
+                            }
+                        }
+                    };
+                    let at_edge = if down {
+                        row_idx + 1 >= row_count
+                    } else {
+                        row_idx == 0
+                    };
+                    if at_edge {
+                        let line_start =
+                            self.edit_buf[..s].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                        let line_end = self.edit_buf[s..]
+                            .find('\n')
+                            .map(|i| s + i)
+                            .unwrap_or(self.edit_buf.len());
+                        let column =
+                            self.edit_buf[line_start..s].chars().count();
+                        let edge = if s == line_end {
+                            Some(true)
+                        } else if s == line_start {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        handled = self.move_to_adjacent_block(
+                            if down { 1 } else { -1 },
+                            Some(column),
+                            edge,
+                        );
+                    }
+                }
+                Key::Backspace if !modifiers.shift && s == e => {
+                    handled = self.editor_backspace_at_boundary(s);
+                }
+                Key::Delete if !modifiers.shift && s == e && s == self.edit_buf.len() => {
+                    handled = self.editor_delete_at_end();
+                }
+                _ => {}
+            }
+            if handled {
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| {
+                        !matches!(ev, egui::Event::Key { key: k, pressed: true, .. } if *k == key)
+                    })
+                });
+                // Tab focus traversal may have moved focus to a
+                // menu/button; pull it back into the editor.
+                if let Some(id) = self.edit_widget_id {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+
+    /// Locate a list marker inside a line prefix (after any
+    /// quote containers): `(container_len, marker_len)` where
+    /// the container is the quote/indent part to preserve.
+    fn list_marker_in_prefix(prefix: &str) -> Option<(usize, usize)> {
+        let mut rest = prefix;
+        let mut container_len = 0usize;
+        loop {
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            container_len += rest.len() - trimmed.len();
+            rest = trimmed;
+            if let Some(q) = rest.strip_prefix('>') {
+                let q = q.strip_prefix(' ').unwrap_or(q);
+                container_len += rest.len() - q.len();
+                rest = q;
+                continue;
+            }
+            break;
+        }
+        let marker_len = crate::util::list_marker_len(rest)?;
+        if marker_len != rest.len() {
+            return None;
+        }
+        Some((container_len, marker_len))
+    }
+
+    /// Backspace at a structural boundary; false lets the
+    /// TextEdit delete a character normally.
+    fn editor_backspace_at_boundary(&mut self, s: usize) -> bool {
+        let line_start =
+            self.edit_buf[..s].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line = self.edit_buf[line_start..]
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let (prefix, content) = crate::util::split_line_prefix(&line);
+        let content_start = line_start + prefix.len();
+        if s == content_start && !prefix.is_empty() {
+            // At the content start of a heading/list/quote
+            // line: demote one level instead of eating the
+            // last marker character or merging lines.
+            let trimmed_prefix = prefix.trim_start();
+            let indent_len = prefix.len() - trimmed_prefix.len();
+            if indent_len >= 2 {
+                // Nested item: outdent.
+                self.edit_buf
+                    .replace_range(line_start..line_start + 2, "");
+                self.set_edit_selection(s - 2, s - 2);
+                return true;
+            }
+            // Task checkbox comes off before the bullet.
+            for checkbox in ["[ ] ", "[x] ", "[X] ", "[] "] {
+                if trimmed_prefix.ends_with(checkbox) {
+                    let at = content_start - checkbox.len();
+                    self.edit_buf.replace_range(at..content_start, "");
+                    self.set_edit_selection(at, at);
+                    return true;
+                }
+            }
+            let _ = content;
+            // List item demotion (F-12, Typora): a non-first
+            // item becomes an indented paragraph under the
+            // list (`- alpha` / `- beta` -> `- alpha`, blank,
+            // `  beta`), not a plain paragraph line glued to
+            // the list source. Inside a quote the container
+            // prefix is kept on both new lines.
+            if let Some((container_len, _marker_len)) =
+                Self::list_marker_in_prefix(prefix)
+            {
+                let container = &prefix[..container_len];
+                if line_start > 0 {
+                    let insert =
+                        format!("{}\n{container}  ", container.trim_end());
+                    self.edit_buf
+                        .replace_range(line_start..content_start, &insert);
+                    let cursor = line_start + insert.len();
+                    self.set_edit_selection(cursor, cursor);
+                    self.maybe_commit_structural_edit(cursor);
+                    return true;
+                }
+                // First item with more items below: demote to
+                // a paragraph separated from the list by a
+                // blank line.
+                let line_end = line_start + line.len();
+                let next_is_item = self.edit_buf[line_end..]
+                    .strip_prefix('\n')
+                    .map(|rest| rest.split('\n').next().unwrap_or(""))
+                    .is_some_and(|next| {
+                        let (np, _) = crate::util::split_line_prefix(next);
+                        Self::list_marker_in_prefix(np).is_some()
+                    });
+                self.edit_buf
+                    .replace_range(line_start + container_len..content_start, "");
+                if next_is_item {
+                    let at = line_start + container_len + content.len();
+                    self.edit_buf.insert(at, '\n');
+                }
+                let cursor = line_start + container_len;
+                self.set_edit_selection(cursor, cursor);
+                self.maybe_commit_structural_edit(cursor);
+                return true;
+            }
+            self.edit_buf.replace_range(line_start..content_start, "");
+            self.set_edit_selection(line_start, line_start);
+            // Demoting the first line may change the block
+            // kind; re-enter so rendering/rules follow.
+            self.maybe_commit_structural_edit(line_start);
+            return true;
+        }
+        if s == 0 {
+            // Block start: merge with the previous block
+            // (remove the blank-line separator) — unless either
+            // side is structural: gluing a paragraph onto a
+            // heading/code/table/hr/YAML neighbour (or the
+            // reverse) corrupts its source syntax.
+            let Some(idx) = self.editing else {
+                return false;
+            };
+            if idx == 0 {
+                return false;
+            }
+            if Self::merge_unsafe_kind(self.editing_block_kind().as_ref())
+                || Self::merge_unsafe_kind(
+                    self.parsed.blocks.get(idx - 1).map(|b| &b.kind),
+                )
+            {
+                return true; // consume; keep the separator
+            }
+            let cur_start = self.editing_range.start;
+            self.commit_edit();
+            let prev = self
+                .parsed
+                .blocks
+                .iter()
+                .rposition(|b| b.source_end <= cur_start);
+            let Some(prev_idx) = prev else {
+                self.enter_editing_at_offset(cur_start);
+                return true;
+            };
+            let prev_end = self.parsed.blocks[prev_idx].source_end;
+            let cur = self
+                .parsed
+                .blocks
+                .iter()
+                .position(|b| b.source_start >= prev_end && b.source_start <= cur_start + 2);
+            if let Some(cur_idx) = cur {
+                let sep_start = prev_end;
+                let sep_end = self.parsed.blocks[cur_idx].source_start;
+                if sep_end > sep_start {
+                    self.commit_range(sep_start..sep_end, "");
+                }
+                self.enter_editing_at_offset(sep_start);
+            } else {
+                self.enter_editing_at_offset(prev_end);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Kinds a paragraph must not be glued onto by removing
+    /// the blank-line separator (their source syntax would
+    /// absorb or be absorbed by the neighbour).
+    fn merge_unsafe_kind(kind: Option<&openmd_markdown::BlockKind>) -> bool {
+        matches!(
+            kind,
+            Some(
+                openmd_markdown::BlockKind::Heading(_)
+                    | openmd_markdown::BlockKind::CodeBlock { .. }
+                    | openmd_markdown::BlockKind::Diagram { .. }
+                    | openmd_markdown::BlockKind::Math { .. }
+                    | openmd_markdown::BlockKind::Table
+                    | openmd_markdown::BlockKind::Hr
+                    | openmd_markdown::BlockKind::Yaml
+                    | openmd_markdown::BlockKind::Toc
+                    | openmd_markdown::BlockKind::Html
+            )
+        )
+    }
+
+    /// Delete at the block end: merge the next block up.
+    fn editor_delete_at_end(&mut self) -> bool {
+        let Some(idx) = self.editing else {
+            return false;
+        };
+        if idx + 1 >= self.parsed.blocks.len() {
+            return false;
+        }
+        if Self::merge_unsafe_kind(self.editing_block_kind().as_ref())
+            || Self::merge_unsafe_kind(
+                self.parsed.blocks.get(idx + 1).map(|b| &b.kind),
+            )
+        {
+            return true; // consume; keep the separator
+        }
+        let cur_end = self.editing_range.end;
+        self.commit_edit();
+        let cur = self
+            .parsed
+            .blocks
+            .iter()
+            .rposition(|b| b.source_start < cur_end);
+        let Some(cur_idx) = cur else {
+            return true;
+        };
+        if cur_idx + 1 >= self.parsed.blocks.len() {
+            self.enter_editing_at_offset(self.text.len());
+            return true;
+        }
+        let sep_start = self.parsed.blocks[cur_idx].source_end;
+        let sep_end = self.parsed.blocks[cur_idx + 1].source_start;
+        if sep_end > sep_start {
+            self.commit_range(sep_start..sep_end, "");
+        }
+        self.enter_editing_at_offset(sep_start);
+        true
+    }
+
+    /// Keyboard handling for Preview Select All: typing
+    /// replaces the whole document, Backspace/Delete clears
+    /// it, arrows collapse to an edge, Escape clears the
+    /// selection. (Previously the state was paint-only: keys
+    /// fell through to nothing and the document could not be
+    /// edited from a full selection.)
+    fn handle_preview_select_all_keys(&mut self, ctx: &Context) -> bool {
+        if !self.preview_select_all
+            || self.editing.is_some()
+            || self.editing_placeholder
+            || !matches!(self.view, ViewMode::Preview)
+            || self.other_text_field_focused(ctx)
+            || self.search.open
+            || self.any_modal_dialog_open()
+            || egui::Popup::is_any_open(ctx)
+        {
+            return false;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        // Alt/Cmd shortcuts can carry a Text event (Alt+Shift+5
+        // types "%"); that is a command, not typing.
+        let shortcut_text = events.iter().any(|e| {
+            matches!(e, egui::Event::Key { pressed: true, modifiers, .. }
+                if modifiers.alt || modifiers.command)
+        });
+        let typed: String = if shortcut_text {
+            String::new()
+        } else {
+            events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Text(t) => Some(t.as_str()),
+                egui::Event::Ime(egui::ImeEvent::Commit(t)) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+        };
+        if !typed.is_empty() && !typed.chars().all(|c| c.is_control()) {
+            self.preview_select_all = false;
+            self.commit_whole(&typed);
+            self.enter_editing_at_offset(typed.len());
+            ctx.input_mut(|i| {
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::Text(_) | egui::Event::Ime(_)))
+            });
+            return true;
+        }
+        for event in &events {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let (key, modifiers) = (*key, *modifiers);
+            if modifiers.command || modifiers.alt {
+                continue;
+            }
+            let handled = match key {
+                Key::Backspace | Key::Delete => {
+                    self.preview_select_all = false;
+                    self.commit_whole("");
+                    self.enter_editing_at_offset(0);
+                    true
+                }
+                Key::Enter => {
+                    self.preview_select_all = false;
+                    self.commit_whole("");
+                    self.enter_editing_at_offset(0);
+                    true
+                }
+                Key::ArrowLeft | Key::ArrowUp | Key::Home => {
+                    self.preview_select_all = false;
+                    self.doc_sel = Some(crate::docsel::DocSelection {
+                        anchor: 0,
+                        focus: 0,
+                    });
+                    true
+                }
+                Key::ArrowRight | Key::ArrowDown | Key::End => {
+                    self.preview_select_all = false;
+                    let end = self.text.len();
+                    self.doc_sel = Some(crate::docsel::DocSelection {
+                        anchor: end,
+                        focus: end,
+                    });
+                    true
+                }
+                Key::Escape => {
+                    self.preview_select_all = false;
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| {
+                        !matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key)
+                    })
+                });
+                return true;
+            }
+        }
+        false
+    }
+
     /// Keyboard handling for the cross-block document selection:
     /// Shift+arrows/Home/End extend the focus (across blocks,
     /// visual-line based for Up/Down/Home/End), plain arrows
     /// collapse, typing/Backspace/Delete/Enter replace the
     /// selection and continue in the block editor, Escape clears.
     /// Returns true when an event was consumed.
+    /// PageUp/PageDown and Source Ctrl+Home/End (F-32/D-85/
+    /// F-18). Typora flips a page: viewport and caret move
+    /// together. egui's TextEdit has no paging, so the small
+    /// Source editor and the Preview block editor moved at
+    /// most one paragraph; and right after Ctrl+/ the Source
+    /// editor may not hold keyboard focus yet, so Ctrl+End
+    /// went nowhere until a click. Intercept the keys here
+    /// and drive caret + scroll explicitly.
+    fn handle_page_keys(&mut self, ctx: &Context) -> bool {
+        if self.search.open
+            || self.settings_open
+            || self.any_modal_dialog_open()
+            || self.other_text_field_focused(ctx)
+            || self.sidebar_focused
+            || egui::Popup::is_any_open(ctx)
+            || self.completion.is_some()
+            || self.table_picker_open
+        {
+            return false;
+        }
+        let Some((key, modifiers)) = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if matches!(
+                    key,
+                    egui::Key::PageUp
+                        | egui::Key::PageDown
+                        | egui::Key::Home
+                        | egui::Key::End
+                ) =>
+                {
+                    Some((*key, *modifiers))
+                }
+                _ => None,
+            })
+        }) else {
+            return false;
+        };
+        let page = matches!(key, egui::Key::PageUp | egui::Key::PageDown);
+        if modifiers.alt || (!page && !modifiers.command) || (page && modifiers.command) {
+            return false;
+        }
+        let on_source = self.view == ViewMode::Source
+            || (self.view == ViewMode::Split && self.source_focused);
+        if !page && !on_source {
+            // Preview Ctrl+Home/End already work through the
+            // block editor / document-selection handlers.
+            return false;
+        }
+        if self.view == ViewMode::Split && !self.source_focused {
+            return false;
+        }
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                !matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key)
+            });
+        });
+        let down = matches!(key, egui::Key::PageDown | egui::Key::End);
+        if on_source {
+            self.page_source(key, down, modifiers.shift);
+        } else {
+            self.page_preview(down, modifiers.shift);
+        }
+        true
+    }
+
+    fn page_source(&mut self, key: egui::Key, down: bool, shift: bool) {
+        self.source_focus_requested = true;
+        self.edit_surface = EditSurface::Source;
+        if self.source_virtual() {
+            let row_h = self.config.font_size * 1.6;
+            let page_lines =
+                ((self.source_viewport_h / row_h) as isize - 2).max(1);
+            let anchor = self.vsource.anchor;
+            let target = match key {
+                egui::Key::Home => 0,
+                egui::Key::End => self.source_buf.len(),
+                _ => crate::util::move_by_lines(
+                    &self.source_buf,
+                    self.vsource.cursor,
+                    if down { page_lines } else { -page_lines },
+                ),
+            };
+            if shift {
+                self.vsource.anchor = Some(anchor.unwrap_or(self.vsource.cursor));
+            } else {
+                self.vsource.anchor = None;
+            }
+            self.vsource.cursor = target;
+            self.vsource.scroll_to_cursor = true;
+            return;
+        }
+        // Small Source editor (egui TextEdit).
+        let buf = self.source_buf.clone();
+        let cursor_char = self
+            .source_cursor
+            .or_else(|| self.source_sel.as_ref().map(|r| r.end))
+            .unwrap_or(0);
+        let anchor_char = if shift {
+            Some(
+                self.source_sel
+                    .as_ref()
+                    .map(|r| r.start)
+                    .unwrap_or(cursor_char),
+            )
+        } else {
+            None
+        };
+        let byte_of = |chars: usize| -> usize {
+            buf.char_indices()
+                .nth(chars)
+                .map(|(b, _)| b)
+                .unwrap_or(buf.len())
+        };
+        let row_h = self.config.font_size * 1.6;
+        let page_lines = ((self.source_viewport_h / row_h) as isize - 2).max(1);
+        let target_byte = match key {
+            egui::Key::Home => 0,
+            egui::Key::End => buf.len(),
+            _ => crate::util::move_by_lines(
+                &buf,
+                byte_of(cursor_char),
+                if down { page_lines } else { -page_lines },
+            ),
+        };
+        let target_char = buf[..target_byte].chars().count();
+        let (sel_start, sel_end) = match anchor_char {
+            Some(a) => (a, target_char),
+            None => (target_char, target_char),
+        };
+        self.pending_source_sel = Some((sel_start, sel_end));
+        self.source_cursor = Some(target_char);
+        self.source_sel = if sel_start == sel_end {
+            None
+        } else {
+            Some(sel_start.min(sel_end)..sel_start.max(sel_end))
+        };
+        // Scroll the target line into view (top padding is
+        // 3.625 * body size, as in show_source_editor).
+        let line = buf[..target_byte].matches('\n').count() as f32;
+        let top_pad = self.config.font_size * 3.625;
+        let y = top_pad + line * row_h;
+        self.source_scroll_offset = Some(match key {
+            egui::Key::Home => 0.0,
+            egui::Key::End => (y + row_h - self.source_viewport_h).max(0.0),
+            _ if down => (y - row_h).max(0.0),
+            _ => (y - self.source_viewport_h + 2.0 * row_h).max(0.0),
+        });
+    }
+
+    fn page_preview(&mut self, down: bool, shift: bool) {
+        let line_h = self.config.font_size * 1.6;
+        let page_px = (self.doc_viewport_h - 2.0 * line_h).max(line_h);
+        let delta = if down { page_px } else { -page_px };
+        // Current caret (byte offset in `text`), if any.
+        let caret = if self.editing.is_some() {
+            let range = self.editing_range.clone();
+            let cur = self
+                .edit_cursor
+                .as_ref()
+                .map(|r| r.end)
+                .unwrap_or(self.edit_buf.len());
+            Some((range.start + cur).min(self.text.len()))
+        } else if let Some(sel) = self.doc_sel {
+            Some(sel.focus)
+        } else {
+            self.focus_block
+                .and_then(|i| self.parsed.blocks.get(i))
+                .map(|b| b.source_start)
+        };
+        let Some(caret) = caret else {
+            // No caret: flip the viewport only.
+            self.preview_scroll_offset =
+                Some((self.doc_scroll_y + delta).max(0.0));
+            return;
+        };
+        if self.read_only {
+            self.preview_scroll_offset =
+                Some((self.doc_scroll_y + delta).max(0.0));
+            return;
+        }
+        let cur_idx = self.block_index_at(caret).unwrap_or(0);
+        // Target block one page away, via the height prefix
+        // sums (maintained for every document, virtualized
+        // or not); fall back to a line move inside the text.
+        let target = if self.virt_prefix.len() == self.parsed.blocks.len() + 1
+            && !self.parsed.blocks.is_empty()
+        {
+            let cur_y = self.virt_prefix[cur_idx];
+            let target_y = cur_y + delta;
+            let idx = self
+                .virt_prefix
+                .partition_point(|&y| y <= target_y)
+                .saturating_sub(1)
+                .min(self.parsed.blocks.len() - 1);
+            if idx == cur_idx {
+                let page_lines =
+                    ((self.doc_viewport_h / line_h) as isize - 2).max(1);
+                crate::util::move_by_lines(
+                    &self.text,
+                    caret,
+                    if down { page_lines } else { -page_lines },
+                )
+            } else {
+                let block = &self.parsed.blocks[idx];
+                let cur_block = &self.parsed.blocks[cur_idx];
+                let within = caret
+                    .saturating_sub(cur_block.source_start)
+                    .min(block.source_end - block.source_start);
+                floor_char_boundary(
+                    &self.text,
+                    block.source_start + within,
+                )
+            }
+        } else {
+            let page_lines =
+                ((self.doc_viewport_h / line_h) as isize - 2).max(1);
+            crate::util::move_by_lines(
+                &self.text,
+                caret,
+                if down { page_lines } else { -page_lines },
+            )
+        };
+        // Keep the caret's screen row: scroll by the same page.
+        self.preview_scroll_offset = Some((self.doc_scroll_y + delta).max(0.0));
+        if shift {
+            let anchor = self.doc_sel.map(|s| s.anchor).unwrap_or(caret);
+            self.flush_pending_edits();
+            self.preview_select_all = false;
+            self.doc_sel = Some(crate::docsel::DocSelection {
+                anchor,
+                focus: target,
+            });
+            if let Some(idx) = self.block_index_at(target) {
+                self.focus_block = Some(idx);
+            }
+        } else {
+            self.doc_sel = None;
+            self.preview_select_all = false;
+            self.enter_editing_at_offset(target);
+            // The explicit page scroll above wins over the
+            // center-on-block fallback.
+            self.scroll_to = None;
+        }
+    }
+
     fn handle_doc_sel_keys(&mut self, ctx: &Context) -> bool {
         if self.doc_sel.is_none()
             || self.editing.is_some()
@@ -14170,14 +18975,22 @@ impl OpenMdApp {
         let events = ctx.input(|i| i.events.clone());
         // Typing replaces the selection (Typora). Collect all
         // text committed this frame so fast typing lands whole.
-        let typed: String = events
-            .iter()
-            .filter_map(|e| match e {
-                egui::Event::Text(t) => Some(t.as_str()),
-                egui::Event::Ime(egui::ImeEvent::Commit(t)) => Some(t.as_str()),
-                _ => None,
-            })
-            .collect();
+        let shortcut_text = events.iter().any(|e| {
+            matches!(e, egui::Event::Key { pressed: true, modifiers, .. }
+                if modifiers.alt || modifiers.command)
+        });
+        let typed: String = if shortcut_text {
+            String::new()
+        } else {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Text(t) => Some(t.as_str()),
+                    egui::Event::Ime(egui::ImeEvent::Commit(t)) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect()
+        };
         if !typed.is_empty() && !typed.chars().all(|c| c.is_control()) {
             self.replace_doc_selection(&typed);
             ctx.input_mut(|i| {
@@ -14324,6 +19137,18 @@ impl OpenMdApp {
                 Key::Backspace | Key::Delete => {
                     if modifiers.command {
                         handled = false;
+                    } else if key == Key::Backspace
+                        && sel.is_empty()
+                        && self.caret_past_last_structural(sel.focus)
+                    {
+                        // Backspace in the virtual paragraph below
+                        // a structural block re-enters the block
+                        // instead of eating its closing fence.
+                        self.doc_sel = None;
+                        if let Some(last) = self.parsed.blocks.last() {
+                            let end = last.source_end;
+                            self.enter_editing_at_offset(end);
+                        }
                     } else if !sel.is_empty() {
                         self.replace_doc_selection("");
                     } else {
@@ -14385,8 +19210,35 @@ impl OpenMdApp {
     /// paragraph break in prose blocks; in list/table/code blocks
     /// delete the selection and insert a plain newline in the
     /// block editor (source semantics, like editing the block).
+    /// Caret parked past the last structural block by a
+    /// Down/Right exit, with no separator committed yet: the
+    /// virtual empty paragraph below it (navigation must not
+    /// dirty the document, so it exists only as this caret).
+    fn caret_past_last_structural(&self, caret: usize) -> bool {
+        caret == self.text.len()
+            && !self.text.ends_with("\n\n")
+            && self.parsed.blocks.last().is_some_and(|b| {
+                matches!(
+                    b.kind,
+                    openmd_markdown::BlockKind::CodeBlock { .. }
+                        | openmd_markdown::BlockKind::Diagram { .. }
+                        | openmd_markdown::BlockKind::Math { .. }
+                        | openmd_markdown::BlockKind::Table
+                        | openmd_markdown::BlockKind::Hr
+                        | openmd_markdown::BlockKind::Toc
+                        | openmd_markdown::BlockKind::Yaml
+                )
+            })
+    }
+
     fn doc_sel_enter(&mut self) {
         let Some(sel) = self.doc_sel else { return };
+        // Enter in the virtual paragraph below a structural
+        // block: already on a fresh empty paragraph; committing
+        // blank lines would strand the cursor in the fence.
+        if sel.is_empty() && self.caret_past_last_structural(sel.focus) {
+            return;
+        }
         let range = sel.range();
         let block_kind = self
             .parsed
@@ -14425,6 +19277,10 @@ impl OpenMdApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
+        // Menu closed by Enter/Esc/click-away must not leave
+        // keyboard focus on the vanished row: Preview Enter/F2
+        // and typing would be trapped (R6 review).
+        crate::menus::release_stale_menu_focus(ctx);
         // IME composition: track preedit state and let the input
         // method own the keyboard while composing — candidate
         // selection keys (Enter/Escape/arrows/digits) must not
@@ -14481,7 +19337,7 @@ impl OpenMdApp {
             } else if self.hit_cmd(ctx, "save") {
                 self.save();
             } else if self.hit_cmd(ctx, "settings") {
-                self.settings_open = true;
+                self.open_settings(None);
             } else if self.hit_cmd(ctx, "toggle_sidebar") {
                 self.sidebar_open = !self.sidebar_open;
                 self.sidebar_focused = self.sidebar_open;
@@ -14611,13 +19467,14 @@ impl OpenMdApp {
                 return;
             } else if esc && self.editing.is_some() && self.edit_focused {
                 if self.search.open {
-                    self.search.open = false;
                     consume(ctx, Key::Escape);
-                    refocus(ctx);
+                    self.close_search_select_match();
                     return;
                 }
                 if self.settings_open {
-                    self.settings_open = false;
+                    if !crate::settings::combo_is_open(ctx) {
+                        self.settings_open = false;
+                    }
                     consume(ctx, Key::Escape);
                     refocus(ctx);
                     return;
@@ -14636,7 +19493,9 @@ impl OpenMdApp {
         // Esc still closes Settings (also handled above when
         // the editor had focus); every other chord waits.
         if self.settings_open {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if ctx.input(|i| i.key_pressed(Key::Escape))
+                && !crate::settings::combo_is_open(ctx)
+            {
                 self.settings_open = false;
             }
             return;
@@ -14647,13 +19506,30 @@ impl OpenMdApp {
         // fall through to the clipboard routing below. The
         // keyboard-entry hook first plants a caret when Preview
         // has none, so the same arrow event moves it.
+        if self.handle_page_keys(ctx) {
+            return;
+        }
         if self.handle_menu_keys(ctx) {
             return;
         }
         if self.handle_preview_keyboard_entry(ctx) {
             return;
         }
+        if self.handle_preview_select_all_keys(ctx) {
+            return;
+        }
+        // Boundary keys first, but do not return yet: a Down that
+        // exits a trailing structural block parks a document
+        // caret, and typing batched into the same frame (fast
+        // typing, slow frame) must land in that caret via the
+        // doc-selection handler below. Returning here dropped
+        // the whole batched word — and a batched Ctrl+S with it
+        // (F-27).
+        let boundary_handled = self.handle_editor_boundary_keys(ctx);
         if self.handle_doc_sel_keys(ctx) {
+            return;
+        }
+        if boundary_handled {
             return;
         }
         // Smart paste (Typora §5): Ctrl+V with HTML on the clipboard
@@ -14683,6 +19559,35 @@ impl OpenMdApp {
                 self.paste_event_pending_release = true;
             }
             let shift = mods.shift;
+            // Ctrl+Shift+V (Paste as Plain Text): egui-winit
+            // swallows the V press into this Paste event, so
+            // hit_cmd never sees the chord; dispatch here when
+            // the binding is the standard one. A remapped
+            // binding arrives as a Key event and is dispatched
+            // by hit_cmd below. Other text fields keep their
+            // native plain paste.
+            let plain_chord = self.bindings.get("paste_plain").is_some_and(|sc| {
+                sc.logical_key == Key::V
+                    && sc.modifiers.command
+                    && sc.modifiers.shift
+                    && !sc.modifiers.alt
+            });
+            if shift && plain_chord && !self.other_text_field_focused(ctx) {
+                let text = ctx.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Paste(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(text) = text {
+                    ctx.input_mut(|i| {
+                        i.events
+                            .retain(|e| !matches!(e, egui::Event::Paste(_)));
+                    });
+                    self.edit_paste_plain_text(&text);
+                    return;
+                }
+            }
             if !shift && self.smart_paste_if_html(ctx) {
                 ctx.input_mut(|i| {
                     i.events
@@ -14805,6 +19710,10 @@ impl OpenMdApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
             return;
         }
+        if self.hit_cmd(ctx, "dev_tools") {
+            self.dev_tools_open = !self.dev_tools_open;
+            return;
+        }
         // Shift variants first: consume_shortcut matches logically, so a
         // plain Ctrl+Z shortcut would also match Ctrl+Shift+Z.
         // While a non-document text field (find box, settings, …) is
@@ -14836,32 +19745,62 @@ impl OpenMdApp {
         // (non-standard) chords arrive as Key events and are caught
         // by hit_cmd below.
         let other_field_focused = self.other_text_field_focused(ctx);
-        if !other_field_focused && !self.edit_focused && !self.source_focused {
+        if !other_field_focused {
             let mut handled = false;
             let events = ctx.input(|i| i.events.clone());
+            // D-96: egui-winit turns Ctrl+Shift+C into a bare
+            // Event::Copy (no Key C press, no modifiers on the
+            // event), and the frame snapshot loses Shift when a
+            // fast chord is released before the frame runs — the
+            // copy then fell back to rich Ctrl+C. Recover the
+            // chord modifiers from the Key C/X/V release events
+            // in the same batch (they carry the modifiers held
+            // at release) OR-ed with the snapshot.
+            let mut mods = ctx.input(|i| i.modifiers);
+            for event in &events {
+                if let egui::Event::Key {
+                    key: Key::C | Key::X | Key::V,
+                    modifiers: m,
+                    ..
+                } = event
+                {
+                    mods.shift |= m.shift;
+                    mods.alt |= m.alt;
+                }
+            }
+            let native_editor = self.edit_focused || self.source_focused;
             for event in &events {
                 match event {
                     egui::Event::Copy => {
                         // Ctrl+Shift+C (Copy as Markdown) and
-                        // Ctrl+Alt+C (Copy as HTML) can also arrive
-                        // as Event::Copy, with modifiers held.
-                        let mods = ctx.input(|i| i.modifiers);
-                        if mods.alt {
+                        // Ctrl+Alt+C (Copy as HTML) arrive as
+                        // Event::Copy; intercept them even while
+                        // editing (the native editor would copy
+                        // plain/rich instead).
+                        if mods.alt && self.bindings.contains_key("copy_html") {
                             self.copy_html();
-                        } else if mods.shift {
+                            handled = true;
+                        } else if mods.shift
+                            && self.bindings.contains_key("copy_markdown")
+                        {
                             self.copy_markdown();
-                        } else {
+                            handled = true;
+                        } else if !native_editor {
                             self.edit_copy();
+                            handled = true;
                         }
-                        handled = true;
                     }
-                    egui::Event::Cut => {
+                    egui::Event::Cut if !native_editor => {
                         self.edit_cut();
                         handled = true;
                     }
-                    egui::Event::Paste(text) => {
+                    egui::Event::Paste(text) if !native_editor => {
                         let text = text.clone();
-                        self.edit_paste_text(&text);
+                        if mods.shift {
+                            self.edit_paste_plain_text(&text);
+                        } else {
+                            self.edit_paste_text(&text);
+                        }
                         handled = true;
                     }
                     _ => {}
@@ -14907,6 +19846,16 @@ impl OpenMdApp {
                 self.edit_paste();
                 return;
             }
+            // Paste as Plain Text on a remapped chord (the
+            // standard Ctrl+Shift+V is dispatched from the Paste
+            // event above; consume_shortcut would not see it).
+            let plain_standard = self.bindings.get("paste_plain").is_some_and(|sc| {
+                sc.logical_key == Key::V && sc.modifiers.command && sc.modifiers.shift
+            });
+            if !plain_standard && self.hit_cmd(ctx, "paste_plain") {
+                self.edit_paste_plain();
+                return;
+            }
         }
         // Shift variants first: consume_shortcut matches logically, so a
         // plain Ctrl+N shortcut would also match Ctrl+Shift+N (same for
@@ -14940,7 +19889,7 @@ impl OpenMdApp {
             return;
         }
         if self.hit_cmd(ctx, "settings") {
-            self.settings_open = true;
+            self.open_settings(None);
             return;
         }
         if self.hit_cmd(ctx, "copy_markdown") {
@@ -14952,12 +19901,18 @@ impl OpenMdApp {
             return;
         }
         if self.hit_cmd(ctx, "replace") {
+            if !self.search.open {
+                self.search_anchor = self.cursor_doc_offset();
+            }
             self.search.open = true;
             self.search.show_replace = true;
             self.search_focus_requested = true;
             return;
         }
         if self.hit_cmd(ctx, "find") {
+            if !self.search.open {
+                self.search_anchor = self.cursor_doc_offset();
+            }
             self.search.open = true;
             self.search.show_replace = false;
             self.search_focus_requested = true;
@@ -14991,6 +19946,26 @@ impl OpenMdApp {
         // indent/select-line/panels) must not steal keys from a
         // focused find/settings/QuickOpen/dialog text field.
         if !other_field_focused {
+        if self.hit_cmd(ctx, "print") {
+            self.do_print();
+            return;
+        }
+        if self.hit_cmd(ctx, "export_previous") {
+            self.do_export_previous();
+            return;
+        }
+        if self.hit_cmd(ctx, "task_list") {
+            self.insert_task_list();
+            return;
+        }
+        if self.hit_cmd(ctx, "move_row_up") {
+            self.move_current_block(-1);
+            return;
+        }
+        if self.hit_cmd(ctx, "move_row_down") {
+            self.move_current_block(1);
+            return;
+        }
         if self.hit_cmd(ctx, "insert_table") {
             self.insert_table_snippet();
             return;
@@ -15029,6 +20004,12 @@ impl OpenMdApp {
         }
         if self.hit_cmd(ctx, "strikethrough") {
             self.apply_format(FormatKind::Strikethrough);
+            // Alt+Shift+5 also delivers a "%" Text event; it is
+            // part of the shortcut, not typing (F-06).
+            ctx.input_mut(|i| {
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::Text(_)))
+            });
             return;
         }
         if self.hit_cmd(ctx, "underline") {
@@ -15066,18 +20047,28 @@ impl OpenMdApp {
         // Ctrl+Shift+1/2/3 panels before plain Ctrl+1..6 headings
         // (consume_shortcut would let the plain chord see the
         // shifted one).
-        if self.hit_cmd(ctx, "panel_outline") {
+        if self.hit_cmd(ctx, "panel_outline")
+            || (self.bindings.get("panel_outline").map(|sc| sc.logical_key)
+                == Some(egui::Key::Num1)
+                && ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Exclamationmark,
+                ))
+                }))
+        {
+            // The Exclamationmark fallback: on layouts where
+            // Shift+1 reports '!' instead of Num1, Ctrl+Shift+1
+            // still opens the outline, as in Typora.
             self.show_sidebar_panel(SidebarTab::Outline);
             return;
         }
-        // Typora Articles (Ctrl+Shift+2): no separate flat-list
-        // view, so it opens the file-list sidebar.
         if self.hit_cmd(ctx, "panel_articles") {
-            self.show_sidebar_panel(SidebarTab::Files);
+            self.show_files_mode(crate::sidebar::FilesMode::Articles);
             return;
         }
         if self.hit_cmd(ctx, "panel_files") {
-            self.show_sidebar_panel(SidebarTab::Files);
+            self.show_files_mode(crate::sidebar::FilesMode::Tree);
             return;
         }
         if self.hit_cmd(ctx, "panel_search") {
@@ -15126,22 +20117,57 @@ impl OpenMdApp {
             return;
         }
         } // !other_field_focused
-        if self.search.open && ctx.input(|i| i.key_pressed(Key::F3)) {
-            if ctx.input(|i| i.modifiers.shift) {
-                self.search.prev();
-            } else {
-                self.search.next();
+        if self.search.open {
+            // Shift+F3 = previous. Read the modifiers off the
+            // key event itself: the frame-level modifier state
+            // can already show Shift released when press and
+            // release batch into one frame, which turned
+            // Shift+F3 into another next (F-15 Esc landing).
+            // X11 also reports Shift+F3 as F15 on some layouts.
+            let f3 = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key {
+                        key: Key::F3,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some(modifiers.shift),
+                    egui::Event::Key {
+                        key: Key::F15,
+                        pressed: true,
+                        ..
+                    } => Some(true),
+                    _ => None,
+                })
+            });
+            if let Some(shift) = f3 {
+                if shift {
+                    self.search.prev();
+                } else {
+                    self.search.next();
+                }
+                self.jump_to_current_match();
+                return;
             }
-            self.jump_to_current_match();
-            return;
         }
         if self.search.open && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.search.open = false;
+            // Consume Esc: the editor Esc-from-find lands in
+            // must not see the same key and cancel itself
+            // (F-15 — typing after Esc went nowhere).
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    !matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. })
+                });
+            });
+            self.close_search_select_match();
         }
         if self.qo_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.qo_open = false;
         }
-        if self.settings_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.settings_open
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+            && !crate::settings::combo_is_open(ctx)
+        {
             self.settings_open = false;
         }
     }
@@ -15214,11 +20240,12 @@ fn open_in_system(path: &std::path::Path) -> Result<(), String> {
 /// emphasis get theme colours; everything else is body text.
 /// Line-oriented and allocation-light; very large buffers fall
 /// back to a single plain section so typing never stalls.
-/// Word/char/line stats for a whole document: words and chars
-/// count the plain text a reader sees, not Markdown markup
-/// tokens (link URLs, fence info strings, table separators);
-/// lines still count source lines. Pure, so the status bar can
-/// run it on a background thread for large documents.
+/// Word/char/line stats for a whole document, Typora-calibrated
+/// (D-79): chars = raw source length in UTF-16 code units,
+/// lines = newline count + 1 (trailing newline starts a new
+/// line; empty doc = 1), words over the source minus link/image
+/// destinations. Pure, so the status bar can run it on a
+/// background thread for large documents.
 /// Fast content hash for stats cache keys (B4).
 fn hash_str(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -15228,14 +20255,13 @@ fn hash_str(text: &str) -> u64 {
 }
 
 pub(crate) fn compute_doc_stats(text: &str) -> Stats {
-    let plain = crate::util::strip_markdown_for_stats(text);
-    let mut s = openmd_core::compute_stats(&plain);
-    s.lines = if text.is_empty() {
-        0
-    } else {
-        text.matches('\n').count() + 1 - usize::from(text.ends_with('\n'))
-    };
-    s
+    let words = openmd_core::compute_stats(&crate::util::stats_word_source(text)).words;
+    Stats {
+        words,
+        chars: text.encode_utf16().count(),
+        lines: text.matches('\n').count() + 1,
+        reading_minutes: words as f64 / 200.0,
+    }
 }
 
 fn markdown_layout_job(
@@ -15245,10 +20271,42 @@ fn markdown_layout_job(
 ) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
+    // Typora source mode (D-40, measured): 1.6 line height,
+    // headings bold pink (#D94F8A) at 2x / 1.5x / 1x body size,
+    // links orange. Sizes scale with the configured body size
+    // (D-03 geometry rule).
+    let base = font.size;
     let fmt = |color: egui::Color32| TextFormat {
         font_id: font.clone(),
         color,
+        line_height: Some(base * 1.6),
         ..Default::default()
+    };
+    let heading_fmt = |level: usize| {
+        let scale = [2.0, 1.5, 1.0, 1.0, 1.0, 1.0][level - 1];
+        // R5 D-40: per-level line-height factors from the
+        // measured source pitches (H2->H3 37 vs Typora 33
+        // pushed the body paragraph 5px low); H1 keeps 1.6
+        // (its pitch already matched).
+        let lh = [1.6, 1.42, 1.66, 1.5, 1.6, 1.6][level - 1];
+        TextFormat {
+            font_id: FontId::new(
+                base * scale,
+                egui::FontFamily::Name(crate::cjk_fonts::BOLD_FAMILY.into()),
+            ),
+            color: if theme.dark {
+                egui::Color32::from_rgb(0xe0, 0x6c, 0x9f)
+            } else {
+                egui::Color32::from_rgb(0xd9, 0x4f, 0x8a)
+            },
+            line_height: Some(base * scale * lh),
+            ..Default::default()
+        }
+    };
+    let link_color = if theme.dark {
+        egui::Color32::from_rgb(0xe8, 0xa3, 0x3d)
+    } else {
+        egui::Color32::from_rgb(0xc4, 0x7a, 0x0f)
     };
     if text.len() > 512 * 1024 {
         job.append(text, 0.0, fmt(theme.text));
@@ -15272,7 +20330,8 @@ fn markdown_layout_job(
                 .nth(trimmed.chars().take_while(|c| *c == '#').count())
                 .is_some_and(|c| c == ' ')
         {
-            job.append(content, 0.0, fmt(theme.heading));
+            let level = trimmed.chars().take_while(|c| *c == '#').count();
+            job.append(content, 0.0, heading_fmt(level));
         } else if trimmed.starts_with('>') {
             job.append(content, 0.0, fmt(theme.muted));
         } else if trimmed.starts_with('|') {
@@ -15292,7 +20351,7 @@ fn markdown_layout_job(
             let mut i = 0;
             let mut plain_start = 0;
             let mut link_dead = false;
-            let mut dead = [false; 3]; // `, **, $
+            let mut dead = [false; 5]; // `, **, $, *, ~~
             let flush = |job: &mut LayoutJob, from: usize, upto: usize| {
                 if upto > from {
                     job.append(&content[from..upto], 0.0, fmt(theme.text));
@@ -15305,7 +20364,9 @@ fn markdown_layout_job(
                             Some(end) => {
                                 let close = i + mid + end + 1;
                                 flush(&mut job, plain_start, i);
-                                job.append(&content[i..close], 0.0, fmt(theme.link));
+                                let mut f = fmt(link_color);
+                                f.underline = egui::Stroke::new(1.0_f32, link_color);
+                                job.append(&content[i..close], 0.0, f);
                                 i = close;
                                 plain_start = i;
                                 continue;
@@ -15315,13 +20376,26 @@ fn markdown_layout_job(
                         None => link_dead = true,
                     }
                 }
-                let (slot, marker, color): (usize, &str, egui::Color32) =
+                let (slot, marker, format): (usize, &str, TextFormat) =
                     if bytes[i] == b'`' {
-                        (0, "`", theme.code_text)
+                        (0, "`", fmt(theme.code_text))
                     } else if content[i..].starts_with("**") {
-                        (1, "**", theme.heading)
+                        let mut f = fmt(theme.text);
+                        f.font_id = FontId::new(
+                            base,
+                            egui::FontFamily::Name(crate::cjk_fonts::BOLD_FAMILY.into()),
+                        );
+                        (1, "**", f)
                     } else if bytes[i] == b'$' {
-                        (2, "$", theme.accent)
+                        (2, "$", fmt(theme.accent))
+                    } else if bytes[i] == b'*' {
+                        let mut f = fmt(theme.text);
+                        f.italics = true;
+                        (3, "*", f)
+                    } else if content[i..].starts_with("~~") {
+                        let mut f = fmt(theme.muted);
+                        f.strikethrough = egui::Stroke::new(1.0_f32, theme.muted);
+                        (4, "~~", f)
                     } else {
                         i += content[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
                         continue;
@@ -15333,7 +20407,7 @@ fn markdown_layout_job(
                 if let Some(end) = content[i + marker.len()..].find(marker) {
                     let close = i + marker.len() + end + marker.len();
                     flush(&mut job, plain_start, i);
-                    job.append(&content[i..close], 0.0, fmt(color));
+                    job.append(&content[i..close], 0.0, format);
                     i = close;
                     plain_start = i;
                 } else {
@@ -15372,19 +20446,75 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Rewrite/insert `{width=N}` for one Markdown image in `source`.
-/// Matches images by destination `url` (bare or `<…>`, optional
-/// title in `"…"`, `'…'` or `(…)`): the match whose `![` starts
-/// exactly at `image_offset`, or (offset `None`) the
-/// `occurrence`-th match. No fallback to a different image.
-/// An existing attribute block keeps its other tokens (`height=…`,
-/// classes); only `width` is replaced. `None` = no such image.
+/// Rewrite one image in `source` with an explicit pixel
+/// width, Typora-style (D-68): a Markdown image becomes
+/// `<img src="…" alt="…" width="N" />` (title/height/class/id
+/// from a legacy `{…}` attribute block are carried over), an
+/// existing `<img>` gets its `width` attribute updated and any
+/// `zoom` style dropped. Matches by destination `url`: the
+/// match starting exactly at `image_offset`, or (offset
+/// `None`) the `occurrence`-th match. No fallback to a
+/// different image. `None` = no such image.
+/// Normalised link-reference label: case-folded, internal
+/// whitespace collapsed (CommonMark label matching).
+fn normalize_ref_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// (normalised label, title) for every link reference
+/// definition in `text` whose destination is `url`, so a
+/// reference-style image can be width-rewritten like an
+/// inline one (R7 F-43: px/slider/+/- commits on
+/// `![alt][ref]` silently reverted).
+fn image_ref_labels_for_url(
+    text: &str,
+    url: &str,
+) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start_matches([' ', '\t', '>']);
+        let Some(rest) = t.strip_prefix('[') else { continue };
+        let Some((label, after)) = rest.split_once("]:") else {
+            continue;
+        };
+        let after = after.trim_start();
+        let (dest, tail) = if let Some(stripped) = after.strip_prefix('<') {
+            match stripped.split_once('>') {
+                Some((d, tail)) => (d, tail),
+                None => continue,
+            }
+        } else {
+            match after.split_once(char::is_whitespace) {
+                Some((d, tail)) => (d, tail),
+                None => (after, ""),
+            }
+        };
+        if dest != url {
+            continue;
+        }
+        let tail = tail.trim();
+        let title = ['"', '\'', '('].iter().find_map(|q| {
+            let close = if *q == '(' { ')' } else { *q };
+            tail.strip_prefix(*q)
+                .and_then(|inner| inner.strip_suffix(close))
+                .map(str::to_string)
+        });
+        out.push((normalize_ref_label(label), title));
+    }
+    out
+}
+
 fn rewrite_image_width_in_source(
     source: &str,
     url: &str,
     image_offset: Option<usize>,
     occurrence: usize,
     width: u32,
+    ref_labels: &[(String, Option<String>)],
 ) -> Option<String> {
     let bytes = source.as_bytes();
     // (image_start, end_of_closing_paren) for every image whose
@@ -15392,7 +20522,8 @@ fn rewrite_image_width_in_source(
     // so `![a [b] c](x.png)` is one image starting at its `![`
     // (the old nearest-`![`-without-`]` scan misattributed it).
     // Nested images (linked badge) are collected too.
-    let mut matches: Vec<(usize, usize)> = Vec::new();
+    // (start, end, alt, title, is_html_img)
+    let mut matches: Vec<(usize, usize, String, Option<String>, bool)> = Vec::new();
     let mut i = 0usize;
     while i + 1 < bytes.len() {
         // Skip inline code spans: image syntax in code is literal.
@@ -15414,6 +20545,32 @@ fn rewrite_image_width_in_source(
             }
             i = closed.unwrap_or(i + run);
             continue;
+        }
+        if bytes[i] == b'<'
+            && source[i..].len() >= 4
+            && source[i + 1..i + 4].eq_ignore_ascii_case("img")
+            && source[i + 4..].starts_with(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        {
+            // Existing <img …>: find the tag end outside quotes.
+            let mut j = i + 4;
+            let mut quote = 0u8;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'"' | b'\'' if quote == 0 => quote = bytes[j],
+                    c if c == quote => quote = 0,
+                    b'>' if quote == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if j < bytes.len() {
+                let tag = &source[i..=j];
+                if html_img_attr(tag, "src").as_deref() == Some(url) {
+                    matches.push((i, j + 1, String::new(), None, true));
+                }
+                i = j + 1;
+                continue;
+            }
         }
         if bytes[i] != b'!' || bytes[i + 1] != b'[' || (i > 0 && bytes[i - 1] == b'\\') {
             i += 1;
@@ -15442,6 +20599,47 @@ fn rewrite_image_width_in_source(
         }
         let Some(close) = close else { continue };
         if bytes.get(close + 1) != Some(&b'(') {
+            // Reference-style: `![alt][label]`, collapsed
+            // `![alt][]`, shortcut `![alt]`. Only labels
+            // whose definition resolves to `url` match, so
+            // occurrence addressing stays exact.
+            let alt = &source[img_start + 2..close];
+            let (label, end) = if bytes.get(close + 1) == Some(&b'[') {
+                let mut j = close + 2;
+                let mut label_close = None;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'\\' => j += 1,
+                        b']' => {
+                            label_close = Some(j);
+                            break;
+                        }
+                        b'[' => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let Some(label_close) = label_close else { continue };
+                let raw = &source[close + 2..label_close];
+                (
+                    if raw.is_empty() { alt } else { raw },
+                    label_close + 1,
+                )
+            } else {
+                (alt, close + 1)
+            };
+            let norm = normalize_ref_label(label);
+            if let Some((_, title)) =
+                ref_labels.iter().find(|(l, _)| *l == norm)
+            {
+                matches.push((
+                    img_start,
+                    end,
+                    alt.to_string(),
+                    title.clone(),
+                    false,
+                ));
+            }
             continue;
         }
         let mut j = close + 2;
@@ -15473,15 +20671,18 @@ fn rewrite_image_width_in_source(
         while j < bytes.len() && bytes[j].is_ascii_whitespace() {
             j += 1;
         }
+        let mut title: Option<String> = None;
         if j < bytes.len() && matches!(bytes[j], b'"' | b'\'' | b'(') {
             let close_ch = if bytes[j] == b'(' { b')' } else { bytes[j] };
             j += 1;
+            let title_start = j;
             while j < bytes.len() && bytes[j] != close_ch {
                 if bytes[j] == b'\\' {
                     j += 1;
                 }
                 j += 1;
             }
+            title = Some(source[title_start..j].to_string());
             j = (j + 1).min(bytes.len());
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
@@ -15491,59 +20692,228 @@ fn rewrite_image_width_in_source(
             continue;
         }
         if dest == url {
-            matches.push((img_start, j + 1));
+            matches.push((
+                img_start,
+                j + 1,
+                source[img_start + 2..close].to_string(),
+                title,
+                false,
+            ));
         }
     }
     matches.sort_unstable();
     // Exact target or honest failure: a stale offset / out-of-range
     // occurrence must never silently rewrite a different image.
-    let (_, after) = match image_offset {
-        Some(off) => matches.iter().find(|(st, _)| *st == off).copied()?,
-        None => matches.get(occurrence).copied()?,
+    let (start, after, alt, title, is_html) = match image_offset {
+        Some(off) => matches.iter().find(|m| m.0 == off).cloned()?,
+        None => matches.get(occurrence).cloned()?,
     };
+    let esc = |v: &str| {
+        v.replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let mut out = String::with_capacity(source.len() + 32);
+    out.push_str(&source[..start]);
+    if is_html {
+        out.push_str(&rewrite_html_img_width(&source[start..after], width));
+        out.push_str(&source[after..]);
+        return Some(out);
+    }
+    // Legacy `{…}` attribute block: carry height/class/id/other
+    // attrs onto the <img>; a literal `{note}` is prose and
+    // survives after the tag.
     let rest = &source[after..];
     let lead = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    let mut out = String::with_capacity(source.len() + 16);
-    out.push_str(&source[..after]);
+    let mut extra_attrs = String::new();
+    let mut consumed = 0usize;
     if rest[lead..].starts_with('{') {
         if let Some(close) = rest[lead..].find('}') {
             let inner = &rest[lead + 1..lead + close];
-            // Only an attribute block is merged into: every token
-            // is `.class`, `#id` or `key=value`. A literal `{note}`
-            // is prose and must survive untouched.
             let attr_like = !inner.trim().is_empty()
                 && inner.split_whitespace().all(|tok| {
                     tok.starts_with('.')
                         || tok.starts_with('#')
-                        || tok
-                            .split_once('=')
-                            .is_some_and(|(k, _)| {
-                                !k.is_empty()
-                                    && k.chars()
-                                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                            })
+                        || tok.split_once('=').is_some_and(|(k, _)| {
+                            !k.is_empty()
+                                && k.chars().all(|c| {
+                                    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+                                })
+                        })
                 });
             if attr_like {
-                let mut tokens: Vec<String> = vec![format!("width={width}")];
+                consumed = lead + close + 1;
+                let mut classes: Vec<&str> = Vec::new();
                 for tok in inner.split_whitespace() {
-                    if !tok.to_ascii_lowercase().starts_with("width=") {
-                        tokens.push(tok.to_string());
+                    if let Some(cls) = tok.strip_prefix('.') {
+                        classes.push(cls);
+                    } else if let Some(id) = tok.strip_prefix('#') {
+                        extra_attrs.push_str(&format!(" id=\"{}\"", esc(id)));
+                    } else if let Some((k, v)) = tok.split_once('=') {
+                        if !k.eq_ignore_ascii_case("width") {
+                            let v = v.trim_matches(['"', '\'']);
+                            extra_attrs
+                                .push_str(&format!(" {}=\"{}\"", k, esc(v)));
+                        }
                     }
                 }
-                out.push_str(&rest[..lead]);
-                out.push('{');
-                out.push_str(&tokens.join(" "));
-                out.push('}');
-                out.push_str(&rest[lead + close + 1..]);
-                return Some(out);
+                if !classes.is_empty() {
+                    extra_attrs
+                        .push_str(&format!(" class=\"{}\"", esc(&classes.join(" "))));
+                }
             }
         }
     }
-    out.push_str(&format!("{{width={width}}}"));
-    out.push_str(rest);
+    out.push_str(&format!(
+        "<img src=\"{}\" alt=\"{}\"",
+        esc(url),
+        esc(&alt)
+    ));
+    if let Some(title) = &title {
+        out.push_str(&format!(" title=\"{}\"", esc(title)));
+    }
+    out.push_str(&format!(" width=\"{width}\"{extra_attrs} />"));
+    out.push_str(&rest[consumed..]);
     Some(out)
 }
 
+/// Value of attribute `name` in an `<img …>` tag, if present.
+fn html_img_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(name) {
+        let at = from + rel;
+        let before_ok = at == 0
+            || !matches!(lower.as_bytes()[at - 1], b'a'..=b'z' | b'-' | b'_');
+        let rest = tag[at + name.len()..].trim_start();
+        if before_ok {
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let inner = &rest[q.len_utf8()..];
+                    return inner.find(q).map(|e| inner[..e].to_string());
+                }
+                let end = rest
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .unwrap_or(rest.len());
+                return Some(rest[..end].to_string());
+            }
+        }
+        from = at + name.len();
+    }
+    None
+}
+
+/// Set/replace `width` on an existing `<img>` tag and drop any
+/// `zoom` style (width now carries the size, D-68).
+fn rewrite_html_img_width(tag: &str, width: u32) -> String {
+    // Remove existing width attribute and zoom declaration by
+    // rebuilding from parsed attributes, preserving order.
+    let inner = tag
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim_end()
+        .trim_end_matches('/')
+        .trim_end();
+    let body = inner[3..].trim_start(); // after "img"
+    let mut attrs: Vec<(String, Option<String>)> = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = body[name_start..i].to_string();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                value = Some(body[vs..i].to_string());
+                i = (i + 1).min(bytes.len());
+            } else {
+                let vs = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                value = Some(body[vs..i].to_string());
+            }
+        }
+        if !name.is_empty() {
+            attrs.push((name, value));
+        }
+    }
+    let mut out = String::from("<img");
+    let mut width_done = false;
+    for (name, value) in attrs {
+        if name.eq_ignore_ascii_case("width") {
+            if !width_done {
+                out.push_str(&format!(" width=\"{width}\""));
+                width_done = true;
+            }
+            continue;
+        }
+        if name.eq_ignore_ascii_case("style") {
+            if let Some(style) = &value {
+                let kept: Vec<&str> = style
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|decl| {
+                        !decl.is_empty()
+                            && !decl
+                                .split(':')
+                                .next()
+                                .is_some_and(|k| k.trim().eq_ignore_ascii_case("zoom"))
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    continue;
+                }
+                out.push_str(&format!(
+                    " style=\"{}\"",
+                    kept.join("; ").replace('"', "&quot;")
+                ));
+                continue;
+            }
+        }
+        match value {
+            Some(v) => out.push_str(&format!(
+                " {}=\"{}\"",
+                name,
+                v.replace('"', "&quot;")
+            )),
+            None => out.push_str(&format!(" {name}")),
+        }
+    }
+    if !width_done {
+        out.push_str(&format!(" width=\"{width}\""));
+    }
+    out.push_str(" />");
+    out
+}
 /// A clipboard text that is an image URL (http/https, no spaces).
 pub(crate) fn image_url_has_image_extension(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or(url);
@@ -15958,6 +21328,110 @@ pub(crate) fn split_command(command: &str) -> Vec<String> {
 /// `upic -u {path}`, `curl -F file=@{path} https://…`, a script…).
 /// `{path}` is replaced in any argument (appended when absent);
 /// the first http(s) URL in stdout is the result.
+/// Dispatch to the configured upload service (Settings → Image,
+/// D-67). PicGo and custom commands were wired before; iPic and
+/// GitHub used to fall through to PicGo silently.
+fn upload_with(
+    uploader: &str,
+    command: &str,
+    github_repo: &str,
+    path: &std::path::Path,
+) -> Result<String, String> {
+    match uploader.to_ascii_lowercase().as_str() {
+        "custom" => upload_via_custom_command(command, path),
+        "ipic" => upload_via_ipic(path),
+        "github" => upload_via_github(github_repo, path),
+        _ => upload_via_picgo(path),
+    }
+}
+
+/// iPic is a macOS app; where its `ipic` command is installed
+/// use it (it prints the uploaded URL), otherwise say so
+/// instead of pretending another service ran.
+fn upload_via_ipic(path: &std::path::Path) -> Result<String, String> {
+    upload_via_custom_command(&format!("ipic upload {{path}}"), path).map_err(|e| {
+        format!("iPic upload failed ({e}); iPic is macOS-only — install its command or choose PicGo / a custom command in Settings → Image")
+    })
+}
+
+/// GitHub contents-API upload: PUT the image into
+/// `images/<name>` in the configured owner/repo and return its
+/// raw URL. The token comes from GITHUB_TOKEN and is never
+/// stored or logged.
+fn upload_via_github(repo: &str, path: &std::path::Path) -> Result<String, String> {
+    let repo = repo.trim().trim_matches('/');
+    let mut parts = repo.split('/');
+    let (owner, name) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(o), Some(n), None) if !o.is_empty() && !n.is_empty() => (o, n),
+        _ => {
+            return Err(
+                "GitHub uploader needs a repository (owner/repo) in Settings → Image"
+                    .to_string(),
+            )
+        }
+    };
+    let token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| {
+            "GitHub uploader needs a token in the GITHUB_TOKEN environment variable".to_string()
+        })?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "image path has no file name".to_string())?;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read image: {e}"))?;
+    if bytes.len() > 25 * 1024 * 1024 {
+        return Err("image is larger than GitHub's 25 MB contents-API limit".to_string());
+    }
+    use base64::Engine as _;
+    let body = serde_json::json!({
+        "message": format!("Upload {file_name} via OpenMD"),
+        "content": base64::engine::general_purpose::STANDARD.encode(&bytes),
+    });
+    let api = format!(
+        "https://api.github.com/repos/{owner}/{name}/contents/images/{}",
+        url_encode_path_segment(&file_name)
+    );
+    let response = crate::util::http_agent(&api)
+        .put(&api)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/vnd.github+json")
+        .set("User-Agent", concat!("openmd/", env!("CARGO_PKG_VERSION")))
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(30))
+        .send_string(&body.to_string());
+    match response {
+        Ok(r) => {
+            let text = r
+                .into_string()
+                .map_err(|e| format!("GitHub upload: bad response: {e}"))?;
+            let json: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("GitHub upload: bad response: {e}"))?;
+            json.get("content")
+                .and_then(|c| c.get("download_url"))
+                .and_then(|u| u.as_str())
+                .map(|u| u.to_string())
+                .ok_or_else(|| "GitHub upload: response has no download_url".to_string())
+        }
+        Err(e) => Err(format!("GitHub upload failed: {}", crate::util::http_error(&e))),
+    }
+}
+
+fn url_encode_path_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for b in segment.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn upload_via_custom_command(
     command: &str,
     path: &std::path::Path,
@@ -16199,7 +21673,11 @@ mod tests {
     use super::*;
 
     fn test_app(text: &str) -> OpenMdApp {
-        let config = Config::default();
+        let mut config = Config::default();
+        // Most tests are not about the unsaved-changes prompt
+        // (default ON since F-25); the guard tests opt in
+        // explicitly, and a config test pins the default.
+        config.confirm_on_exit = false;
         let lang = Lang::from_code(&config.language);
         let theme = theme::theme_by_name(&config.theme);
         let mut app = OpenMdApp::blank(config, lang, theme, load_bindings());
@@ -16209,6 +21687,146 @@ mod tests {
         app.source_buf = text.to_string();
         app.reparse();
         app
+    }
+
+    #[test]
+    fn r7fix_image_pending_binding_and_px_owner() {
+        // Reference-style image: selected, but no source
+        // line. The px box must still count as a focused
+        // other text field (F-43), or Ctrl+A + typing
+        // replaces the document.
+        let mut app = test_app("![alt][ref]\n\n[ref]: a.png\n");
+        app.images.select(0, "a.png", 0);
+        assert!(app.image_src_edit.is_none());
+        let px_id = egui::Id::new("openmd-image-px");
+        app.register_other_text_field(px_id, TextFieldOwner::ImagePx);
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.request_focus(px_id));
+        let mut focused = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            focused = app.other_text_field_focused(ctx);
+        });
+        assert!(focused, "px box of reference image is field-local");
+
+        // Pending jump/focus bind doc + image + TTL (D-122).
+        app.request_image_px_focus(10.0);
+        let req = app.image_px_focus_requested.clone().unwrap();
+        assert!(req.applies(10.5, app.doc_identity, 0, "a.png", 0));
+        assert!(!req.applies(11.1, app.doc_identity, 0, "a.png", 0), "expired");
+        assert!(
+            !req.applies(10.5, app.doc_identity + 1, 0, "a.png", 0),
+            "other document"
+        );
+        assert!(!req.applies(10.5, app.doc_identity, 0, "a.png", 9), "moved");
+        assert!(!req.applies(10.5, app.doc_identity, 1, "a.png", 0), "other block");
+        app.schedule_image_slider_jump(10.0, 0, "a.png".into(), 0, 482);
+        let jump = app.image_slider_jump.clone().unwrap();
+        assert!(!jump.due(10.2), "double-click window");
+        assert!(jump.due(10.4));
+        assert!(!jump.due(11.1) && jump.expired(11.1), "stale jump dropped");
+        assert!(jump.matches(app.doc_identity, 0, "a.png", 0));
+        assert!(!jump.matches(app.doc_identity + 1, 0, "a.png", 0));
+
+        // View switch and deselect clear both pendings.
+        app.set_view(ViewMode::Source);
+        assert!(app.image_slider_jump.is_none());
+        assert!(app.image_px_focus_requested.is_none());
+        app.schedule_image_slider_jump(20.0, 0, "a.png".into(), 0, 482);
+        app.request_image_px_focus(20.0);
+        app.clear_image_selection();
+        assert!(app.image_slider_jump.is_none());
+        assert!(app.image_px_focus_requested.is_none());
+        assert!(app.images.selected_image().is_none());
+        // And the px owner closes with the selection.
+        let mut focused = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            focused = app.other_text_field_focused(ctx);
+        });
+        assert!(!focused);
+    }
+
+    #[test]
+    fn image_menu_ops_transfer_move_root_delete() {
+        // D-27: Format -> Image file operations act on real
+        // files and rewrite the Markdown reference.
+        let dir = std::env::temp_dir().join(format!(
+            "openmd-r3c-image-ops-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        // 1x1 PNG.
+        let png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13,
+            b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0,
+            0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 10, b'I', b'D', b'A',
+            b'T', 0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a,
+            0x2d, 0xb4, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42,
+            0x60, 0x82,
+        ];
+        std::fs::write(dir.join("assets/pic.png"), png).unwrap();
+        let text = "![a](assets/pic.png)\n";
+        let mut app = test_app(text);
+        app.path = Some(dir.join("doc.md"));
+        app.focus_block = Some(0);
+        assert!(app.current_image().is_some(), "image in active block");
+
+        // Copy all to another folder: file copied, ref rewritten.
+        let dest = dir.join("copied");
+        app.image_transfer_to(dest.clone(), None, false);
+        assert!(dest.join("pic.png").is_file());
+        assert!(dir.join("assets/pic.png").is_file(), "copy keeps source");
+        assert!(app.text.contains("copied/pic.png"), "{}", app.text);
+
+        // Rename/move to an exact path.
+        app.focus_block = Some(0);
+        let moved = dir.join("renamed.png");
+        let url = app.current_image().unwrap().1;
+        app.image_move_to_path(moved.clone(), &url);
+        assert!(moved.is_file());
+        assert!(!dest.join("pic.png").exists(), "move removes source");
+        assert!(app.text.contains("renamed.png"), "{}", app.text);
+
+        // Root directory writes typora-root-url YAML.
+        app.image_set_root_dir(dir.join("assets"));
+        assert!(app.text.contains("typora-root-url: assets"), "{}", app.text);
+
+        // Delete: confirm removes file + syntax.
+        app.focus_block = app
+            .parsed
+            .blocks
+            .iter()
+            .position(|b| b.source.contains("renamed.png"));
+        app.image_delete_file_ask();
+        assert!(app.image_delete_confirm.is_some());
+        app.image_delete_file_confirm(true);
+        assert!(!moved.exists());
+        assert!(!app.text.contains("renamed.png"), "{}", app.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_line_ending_crlf_on_first_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "openmd-r3c-crlf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("new.md");
+        let mut app = test_app("line one\nline two\n");
+        app.config.default_line_ending = "crlf".to_string();
+        app.path = Some(path.clone());
+        app.save();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, b"line one\r\nline two\r\n");
+        // Existing file keeps its endings on later saves.
+        app.text = "changed\n".to_string();
+        app.doc = Document::new(&app.text.clone());
+        app.save();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, b"changed\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16422,10 +22040,12 @@ mod tests {
         // Smart punctuation applies when enabled.
         let mut app = setup("a -", 3);
         app.config.smart_punctuation = true;
+        app.config.smart_dashes = true;
         app.vsource_insert_text("-");
         assert_eq!(app.source_buf, "a \u{2013}");
         let mut app = setup("wait..", 6);
         app.config.smart_punctuation = true;
+        app.config.smart_dashes = true;
         app.vsource_insert_text(".");
         assert_eq!(app.source_buf, "wait\u{2026}");
         // Enter continues a list, increments ordered items,
@@ -16453,6 +22073,7 @@ mod tests {
         // v19-a: dedenting with the selection starting inside
         // the indent moved the anchor onto the previous line.
         let mut app = test_app("prev\n    indented\nnext\n");
+        app.config.tab_width = 4;
         app.vsource.rebuild(&app.source_buf.clone(), 0);
         let line_start = app.source_buf.find("    indented").unwrap();
         app.vsource.anchor = Some(line_start + 2);
@@ -16784,12 +22405,12 @@ mod tests {
         app.commit_edit();
         assert_eq!(app.text, "# Title\n\nBody text\n");
         assert_eq!(app.parsed.blocks.len(), 2);
-        // Mid-heading Enter splits: tail becomes the paragraph.
+        // Mid-heading Enter splits: tail stays a heading (F-29).
         let mut app = test_app("# Hello World\n");
         app.start_editing(0);
         app.edit_cursor = Some(7..7);
         app.heading_enter_new_paragraph();
-        assert_eq!(app.edit_buf, "# Hello\n\n World");
+        assert_eq!(app.edit_buf, "# Hello\n\n# World");
     }
 
     #[test]
@@ -17131,6 +22752,98 @@ mod tests {
         let _ = std::fs::remove_file(&draft);
     }
 
+
+    #[test]
+    fn typing_burst_undoes_whole() {
+        // F-11: the first batched characters commit via
+        // begin_empty_edit, the rest stay in the block editor;
+        // one Ctrl+Z must remove the whole burst (Typora),
+        // not leave the first batch (`hello worl`).
+        let mut app = test_app("");
+        app.begin_empty_edit("hello worl", 10);
+        app.note_typing();
+        app.edit_buf = "hello world again".to_string();
+        app.undo();
+        assert_eq!(app.text, "", "one undo removes the burst");
+        app.redo();
+        assert_eq!(app.text, "hello world again", "redo restores it whole");
+        // Plain block typing (no intermediate commit) is its
+        // own step and does not swallow the previous edit.
+        let mut app = test_app("base\n");
+        app.commit_whole("base edited\n");
+        app.start_editing(0);
+        app.note_typing();
+        app.edit_buf = "base edited more".to_string();
+        app.undo();
+        assert_eq!(app.text, "base edited\n");
+        app.undo();
+        assert_eq!(app.text, "base\n");
+    }
+
+    #[test]
+    fn typing_pause_splits_undo_burst() {
+        // F-11 residual: `first burst`, pause 3 s/6 s,
+        // ` second` — Typora's first Ctrl+Z removes only
+        // ` second`. The buffer is never committed during
+        // the pause, so a checkpoint snapshot splits it.
+        let mut app = test_app("");
+        app.begin_empty_edit("first burst", 11);
+        app.note_typing();
+        app.last_typing_commit =
+            Some(Instant::now() - Duration::from_secs(3));
+        app.checkpoint_typing_burst_if_paused();
+        app.edit_buf = "first burst second".to_string();
+        app.note_typing();
+        app.undo();
+        assert_eq!(app.text, "first burst", "first undo: second burst only");
+        app.undo();
+        assert_eq!(app.text, "", "second undo: first burst");
+        app.redo();
+        assert_eq!(app.text, "first burst");
+        app.redo();
+        assert_eq!(app.text, "first burst second");
+
+        // Undo immediately after the pause (no second burst)
+        // steps over the whole first burst, not onto it.
+        let mut app = test_app("base\n");
+        app.start_editing(0);
+        app.edit_buf = "base typed".to_string();
+        app.note_typing();
+        app.last_typing_commit =
+            Some(Instant::now() - Duration::from_secs(6));
+        app.checkpoint_typing_burst_if_paused();
+        app.undo();
+        assert_eq!(app.text, "base\n");
+
+        // GUI path: only the first character commits (placeholder
+        // -> block switch), the rest stays in the buffer; a save
+        // between the two undos must not add a step either.
+        let mut app = test_app("");
+        app.begin_empty_edit("f", 1);
+        app.edit_buf = "first burst".to_string();
+        app.note_typing();
+        app.last_typing_commit =
+            Some(Instant::now() - Duration::from_secs(3));
+        app.checkpoint_typing_burst_if_paused();
+        app.edit_buf = "first burst second".to_string();
+        app.note_typing();
+        app.undo();
+        assert_eq!(app.text, "first burst", "GUI first undo");
+        app.flush_pending_edits_preserving();
+        app.undo();
+        assert_eq!(app.text, "", "GUI second undo: no stray first-char step");
+
+        // No pause: still one step (checkpoint is a no-op
+        // while keystrokes are recent).
+        let mut app = test_app("");
+        app.begin_empty_edit("hello", 5);
+        app.note_typing();
+        app.checkpoint_typing_burst_if_paused();
+        app.edit_buf = "hello world".to_string();
+        app.undo();
+        assert_eq!(app.text, "");
+    }
+
     #[test]
     fn confirm_on_exit_guards_new_close_and_open() {
         let mut app = test_app("keep me\n");
@@ -17257,6 +22970,60 @@ mod tests {
         assert!(app.text.find("$$").unwrap() < app.text.find("two").unwrap());
         assert_eq!(app.editing, Some(1));
         assert_eq!(app.edit_cursor, Some(3..3), "buf={:?} text={:?}", app.edit_buf, app.text);
+    }
+
+    #[test]
+    fn default_code_language_typed_vs_menu_paths() {
+        // R7 review P1-3, measured on the saved text: with
+        // "markdown" a hand-typed bare fence gains the
+        // language and menu insertion does not; with "never"
+        // neither does; a malformed language is refused.
+        for (mode, lang, typed_expected) in [
+            ("markdown", "rust", "```rust\n\n```"),
+            ("never", "rust", "```\n\n```"),
+            ("markdown", "rust x", "```\n\n```"),
+            ("markdown", "ru`st", "```\n\n```"),
+        ] {
+            let mut app = test_app("");
+            app.config.code_default_language = lang.to_string();
+            app.config.code_auto_language = mode.to_string();
+            let (text, cursor) = app
+                .typing_transform_ctx("```", "```\n", false, true, Some(4), false)
+                .expect("fence completion transform");
+            assert_eq!(text, typed_expected, "typed {mode}/{lang}");
+            assert_eq!(cursor, typed_expected.find("\n\n").unwrap() + 1);
+            // Menu path: always a bare fence.
+            let mut app = test_app("para\n");
+            app.config.code_default_language = lang.to_string();
+            app.config.code_auto_language = mode.to_string();
+            app.focus_block = Some(0);
+            app.insert_codeblock_snippet();
+            assert!(app.text.contains("```\n\n```"), "menu {mode}/{lang}: {:?}", app.text);
+            assert!(!app.text.contains("rust"), "menu {mode}/{lang}: {:?}", app.text);
+        }
+    }
+
+    #[test]
+    fn plain_html_math_format_and_numbering_wired() {
+        // R7 review P1-2: the plain-HTML format dropdown
+        // (default "Use SVG") and auto-numbering actually
+        // reach the copy/export HTML; styled export stays
+        // MathML.
+        let mut app = test_app("");
+        app.config.math_plain_html = "svg".to_string();
+        app.config.math_auto_number = "auto".to_string();
+        let html = app.html_of_source("$$a+b$$\n\n$$c+d$$\n");
+        assert!(html.contains("<svg "), "{html}");
+        assert!(!html.contains("<math"), "{html}");
+        assert!(html.contains(">(1)</span>") && html.contains(">(2)</span>"), "{html}");
+        assert!(!app.html_export_options(false).math_svg, "styled stays MathML");
+        assert!(app.html_export_options(true).math_svg, "plain follows setting");
+        app.config.math_plain_html = "mathml".to_string();
+        let html = app.html_of_source("$$a+b$$\n");
+        assert!(html.contains("<math"), "{html}");
+        app.config.math_auto_number = "none".to_string();
+        let html = app.html_of_source("$$a+b$$\n");
+        assert!(!html.contains("math-number"), "{html}");
     }
 
     #[test]
@@ -17562,12 +23329,30 @@ mod tests {
         assert_eq!(FormatKind::Highlight.markers(), ("==", "=="));
         assert_eq!(FormatKind::Superscript.markers(), ("^", "^"));
         assert_eq!(FormatKind::Subscript.markers(), ("~", "~"));
+        assert_eq!(FormatKind::InlineMath.markers(), ("$", "$"));
         let mut app = test_app("hello world\n");
         app.ext.highlight = true;
         app.start_editing(0);
         app.edit_cursor = Some(0..5);
         app.apply_format(FormatKind::Highlight);
         assert_eq!(app.edit_buf, "==hello== world");
+        // Inline Math (R6 D-117): wraps the selection in
+        // single dollars and toggles back off; a `$$` pair
+        // is not an inline wrap.
+        let mut app = test_app("energy mc2 end\n");
+        app.ext.inline_math = true;
+        app.start_editing(0);
+        app.edit_cursor = Some(7..10);
+        app.apply_format(FormatKind::InlineMath);
+        assert_eq!(app.edit_buf, "energy $mc2$ end");
+        app.edit_cursor = Some(8..11);
+        app.apply_format(FormatKind::InlineMath);
+        assert_eq!(app.edit_buf, "energy mc2 end", "toggle off");
+        assert_eq!(
+            OpenMdApp::format_unwrap_lens("$$mc2$$", 2, 5, FormatKind::InlineMath),
+            None,
+            "math block dollars do not unwrap as inline"
+        );
     }
 
     #[test]
@@ -17693,7 +23478,31 @@ mod tests {
         let start = app.parsed.blocks[1].spans.iter()
             .find(|sp| sp.image.is_some()).map(|sp| sp.source_start).unwrap();
         assert!(app.set_image_width(1, "a.png", start, 300));
-        assert_eq!(app.text, "intro\n\nmore\n\n![x](a.png){width=300}\n");
+        assert_eq!(app.text, "intro\n\nmore\n\n<img src=\"a.png\" alt=\"x\" width=\"300\" />\n");
+    }
+
+    #[test]
+    fn px_box_input_writes_back_image_width() {
+        // F-42: typing in the px box commits through the
+        // same set_image_width path as slider/drag, so the
+        // document (and disk on save) gains <img width>.
+        let mut app = test_app("![Landscape](assets/landscape.png \"t\")\n");
+        let start = app.parsed.blocks[0].spans.iter()
+            .find(|sp| sp.image.is_some()).map(|sp| sp.source_start).unwrap();
+        let width = crate::images::parse_image_px_input("250px").expect("px input");
+        assert!(app.set_image_width(0, "assets/landscape.png", start, width));
+        assert!(
+            app.text.contains("width=\"250\""),
+            "px write-back: {:?}",
+            app.text
+        );
+        // Corner-drag width computation feeds the same path.
+        let dragged = crate::images::dragged_width(250, 500.0, 420.0, false);
+        assert_eq!(dragged, 170);
+        let start = app.parsed.blocks[0].spans.iter()
+            .find(|sp| sp.image.is_some()).map(|sp| sp.source_start).unwrap();
+        assert!(app.set_image_width(0, "assets/landscape.png", start, dragged));
+        assert!(app.text.contains("width=\"170\""), "drag write-back: {:?}", app.text);
     }
 
     #[test]
@@ -17812,18 +23621,151 @@ mod tests {
         // Nested brackets in alt: first image is the target.
         let src = "![a [b] c](x.png) ![d](x.png)\n";
         assert_eq!(
-            rewrite_image_width_in_source(src, "x.png", Some(0), 0, 200).unwrap(),
-            "![a [b] c](x.png){width=200} ![d](x.png)\n"
+            rewrite_image_width_in_source(src, "x.png", Some(0), 0, 200, &[]).unwrap(),
+            "<img src=\"x.png\" alt=\"a [b] c\" width=\"200\" /> ![d](x.png)\n"
         );
         // Stale offset / out-of-range occurrence: honest failure,
         // never a silent rewrite of a different image.
-        assert!(rewrite_image_width_in_source(src, "x.png", Some(999), 0, 200).is_none());
-        assert!(rewrite_image_width_in_source(src, "x.png", None, 5, 200).is_none());
-        // Literal {note} prose is preserved, width inserted before it.
+        assert!(rewrite_image_width_in_source(src, "x.png", Some(999), 0, 200, &[]).is_none());
+        assert!(rewrite_image_width_in_source(src, "x.png", None, 5, 200, &[]).is_none());
+        // Literal {note} prose is preserved after the <img>.
         assert_eq!(
-            rewrite_image_width_in_source("![a](x.png){note}\n", "x.png", Some(0), 0, 200).unwrap(),
-            "![a](x.png){width=200}{note}\n"
+            rewrite_image_width_in_source("![a](x.png){note}\n", "x.png", Some(0), 0, 200, &[]).unwrap(),
+            "<img src=\"x.png\" alt=\"a\" width=\"200\" />{note}\n"
         );
+    }
+
+    #[test]
+    fn r7fix_reference_image_width_writeback() {
+        // Reference-style images had no width write-back:
+        // px/slider/+/- commits silently reverted (R7).
+        let labels = image_ref_labels_for_url(
+            "![alt][Ref]\n\n[ref]: img.png \"T\"\n[other]: y.png\n",
+            "img.png",
+        );
+        assert_eq!(labels, vec![("ref".to_string(), Some("T".to_string()))]);
+        assert_eq!(
+            rewrite_image_width_in_source(
+                "![alt][ref]\n",
+                "img.png",
+                None,
+                0,
+                482,
+                &labels,
+            )
+            .unwrap(),
+            "<img src=\"img.png\" alt=\"alt\" title=\"T\" width=\"482\" />\n"
+        );
+        // Collapsed and shortcut forms, label = alt.
+        let labels = image_ref_labels_for_url("[alt]: img.png\n", "img.png");
+        assert_eq!(
+            rewrite_image_width_in_source("![alt][]\n", "img.png", None, 0, 100, &labels)
+                .unwrap(),
+            "<img src=\"img.png\" alt=\"alt\" width=\"100\" />\n"
+        );
+        assert_eq!(
+            rewrite_image_width_in_source("![alt]\n", "img.png", None, 0, 100, &labels)
+                .unwrap(),
+            "<img src=\"img.png\" alt=\"alt\" width=\"100\" />\n"
+        );
+        // A reference to another URL is not a match.
+        assert!(rewrite_image_width_in_source(
+            "![alt][other]\n",
+            "img.png",
+            None,
+            0,
+            100,
+            &labels,
+        )
+        .is_none());
+        // End to end: document otherwise untouched.
+        let mut app = test_app(
+            "# Title\n\n![alt][ref]\n\nKeep me.\n\n[ref]: img.png\n",
+        );
+        let start = app.parsed.blocks[1]
+            .spans
+            .iter()
+            .find(|sp| sp.image.is_some())
+            .map(|sp| sp.source_start)
+            .unwrap();
+        assert!(app.set_image_width(1, "img.png", start, 482));
+        assert_eq!(
+            app.text,
+            "# Title\n\n<img src=\"img.png\" alt=\"alt\" width=\"482\" />\n\nKeep me.\n\n[ref]: img.png\n"
+        );
+    }
+
+    #[test]
+    fn r8fix_reference_image_source_line_and_width() {
+        // R8 F-43: reference images expanded no source
+        // line, so the width controls sat one line above
+        // an inline image's; clicks at the inline geometry
+        // landed in the next block and Ctrl+A + typing
+        // replaced the document. Every reference form the
+        // width rewrite supports must expand its source
+        // line, set width end to end, and own px focus.
+        fn image_span(app: &OpenMdApp) -> (usize, usize) {
+            app.parsed
+                .blocks
+                .iter()
+                .enumerate()
+                .find_map(|(bi, b)| {
+                    b.spans
+                        .iter()
+                        .find(|sp| sp.image.is_some())
+                        .map(|sp| (bi, sp.source_start))
+                })
+                .unwrap()
+        }
+        // (document, expected source-line text, syntax
+        // replaced by the width write-back)
+        let cases: [(&str, &str); 5] = [
+            (
+                "# T\n\n![alt][ref]\n\ntail\n\n[ref]: img.png \"Ti\"\n",
+                "![alt][ref]",
+            ),
+            (
+                "# T\n\n[ref]: img.png \"Ti\"\n\n![alt][ref]\n\ntail\n",
+                "![alt][ref]",
+            ),
+            ("# T\n\n![img][]\n\ntail\n\n[img]: img.png\n", "![img][]"),
+            ("# T\n\n![img]\n\ntail\n\n[img]: img.png\n", "![img]"),
+            ("# T\n\n![alt](img.png)\n\ntail\n", "![alt](img.png)"),
+        ];
+        for (doc, syntax) in cases {
+            let mut app = test_app(doc);
+            let (bi, start) = image_span(&app);
+            let range = app
+                .image_source_range(start)
+                .unwrap_or_else(|| panic!("source line for {syntax} in {doc:?}"));
+            assert_eq!(&app.text[range], syntax, "source line in {doc:?}");
+            // Px focus ownership binds this exact image.
+            app.images.select(bi, "img.png", start);
+            let px_id = egui::Id::new("openmd-image-px");
+            app.register_other_text_field(px_id, TextFieldOwner::ImagePx);
+            app.request_image_px_focus(10.0);
+            let req = app.image_px_focus_requested.clone().unwrap();
+            assert!(req.applies(10.5, app.doc_identity, bi, "img.png", start));
+            let ctx = egui::Context::default();
+            ctx.memory_mut(|m| m.request_focus(px_id));
+            let mut focused = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                focused = app.other_text_field_focused(ctx);
+            });
+            assert!(focused, "px box field-local for {syntax}");
+            // Width write-back: full text survives.
+            assert!(app.set_image_width(bi, "img.png", start, 482), "{syntax}");
+            assert!(app.text.contains("width=\"482\""), "{syntax}: {}", app.text);
+            assert!(app.text.contains("# T"), "{syntax}: {}", app.text);
+            assert!(app.text.contains("tail"), "{syntax}: {}", app.text);
+            assert_ne!(app.text.trim(), "482");
+        }
+        // Legacy attribute block rides along on a
+        // reference image's source line too.
+        let app = test_app("![alt][ref]{width=300}\n\n[ref]: img.png\n");
+        let (_, start) = image_span(&app);
+        let range = app.image_source_range(start).unwrap();
+        assert_eq!(&app.text[range], "![alt][ref]{width=300}");
     }
 
     #[test]
@@ -17831,44 +23773,57 @@ mod tests {
         // Title image: previously silent failure + fake success.
         let src = "![x](a.png \"My Title\")\n";
         assert_eq!(
-            rewrite_image_width_in_source(src, "a.png", Some(0), 0, 300).unwrap(),
-            "![x](a.png \"My Title\"){width=300}\n"
+            rewrite_image_width_in_source(src, "a.png", Some(0), 0, 300, &[]).unwrap(),
+            "<img src=\"a.png\" alt=\"x\" title=\"My Title\" width=\"300\" />\n"
         );
         // Angle dest + single-quote title.
         let src = "![x](<my pic.png> 'T')\n";
         assert_eq!(
-            rewrite_image_width_in_source(src, "my pic.png", Some(0), 0, 200).unwrap(),
-            "![x](<my pic.png> 'T'){width=200}\n"
+            rewrite_image_width_in_source(src, "my pic.png", Some(0), 0, 200, &[]).unwrap(),
+            "<img src=\"my pic.png\" alt=\"x\" title=\"T\" width=\"200\" />\n"
         );
         // Same URL twice: second occurrence only.
         let src = "![a](x.png) ![b](x.png)\n";
         let second = src.rfind("![").unwrap();
         assert_eq!(
-            rewrite_image_width_in_source(src, "x.png", Some(second), 1, 111).unwrap(),
-            "![a](x.png) ![b](x.png){width=111}\n"
+            rewrite_image_width_in_source(src, "x.png", Some(second), 1, 111, &[]).unwrap(),
+            "![a](x.png) <img src=\"x.png\" alt=\"b\" width=\"111\" />\n"
         );
         assert_eq!(
-            rewrite_image_width_in_source(src, "x.png", None, 1, 111).unwrap(),
-            "![a](x.png) ![b](x.png){width=111}\n"
+            rewrite_image_width_in_source(src, "x.png", None, 1, 111, &[]).unwrap(),
+            "![a](x.png) <img src=\"x.png\" alt=\"b\" width=\"111\" />\n"
         );
         // Existing {width height}: height preserved; % width replaced.
         assert_eq!(
-            rewrite_image_width_in_source("![a](x.png){width=300 height=200}\n", "x.png", Some(0), 0, 150).unwrap(),
-            "![a](x.png){width=150 height=200}\n"
+            rewrite_image_width_in_source("![a](x.png){width=300 height=200}\n", "x.png", Some(0), 0, 150, &[]).unwrap(),
+            "<img src=\"x.png\" alt=\"a\" width=\"150\" height=\"200\" />\n"
         );
         assert_eq!(
-            rewrite_image_width_in_source("![a](x.png){width=50% .cls}\n", "x.png", Some(0), 0, 150).unwrap(),
-            "![a](x.png){width=150 .cls}\n"
+            rewrite_image_width_in_source("![a](x.png){width=50% .cls}\n", "x.png", Some(0), 0, 150, &[]).unwrap(),
+            "<img src=\"x.png\" alt=\"a\" width=\"150\" class=\"cls\" />\n"
+        );
+        // Existing <img>: width updated, zoom style dropped.
+        assert_eq!(
+            rewrite_image_width_in_source(
+                "<img src=\"x.png\" style=\"zoom: 50%;\" />\n",
+                "x.png",
+                Some(0),
+                0,
+                180,
+                &[],
+            )
+            .unwrap(),
+            "<img src=\"x.png\" width=\"180\" />\n"
         );
         // Missing image: honest failure.
-        assert!(rewrite_image_width_in_source("![a](y.png)\n", "x.png", Some(0), 0, 150).is_none());
+        assert!(rewrite_image_width_in_source("![a](y.png)\n", "x.png", Some(0), 0, 150, &[]).is_none());
         // End-to-end through the app with a title image.
         let mut app = test_app("![x](a.png \"T\") ![y](a.png \"T\")\n");
         let starts: Vec<usize> = app.parsed.blocks[0].spans.iter()
             .filter(|sp| sp.image.is_some()).map(|sp| sp.source_start).collect();
         assert_eq!(starts.len(), 2);
         assert!(app.set_image_width(0, "a.png", starts[1], 222));
-        assert_eq!(app.text, "![x](a.png \"T\") ![y](a.png \"T\"){width=222}\n");
+        assert_eq!(app.text, "![x](a.png \"T\") <img src=\"a.png\" alt=\"y\" title=\"T\" width=\"222\" />\n");
     }
 
     #[test]
@@ -18104,6 +24059,7 @@ mod tests {
     #[test]
     fn preview_copy_selection_markdown_and_rich_html() {
         let mut app = test_app("# Title\n\nfirst **para**\n\nsecond para\n");
+        app.config.copy_plain_as_markdown = false;
         // Focused block: Markdown is its source, rich copy is
         // rendered HTML + rendered plain text.
         app.focus_block = Some(1);
@@ -18127,6 +24083,35 @@ mod tests {
 
 
     #[test]
+    fn copy_as_plain_text_is_rendered_and_search_needs_selection() {
+        // F-37: explicit Copy as Plain Text yields rendered
+        // text (no markers, no YAML) even with the
+        // copy-plain-as-Markdown setting on; D-100: the
+        // context-menu web search needs a real selection.
+        let mut app = test_app(
+            "---\ntitle: T\n---\n\n# Title\n\nfirst **para** and [link](https://example.com)\n",
+        );
+        app.config.copy_plain_as_markdown = true;
+        assert_eq!(app.selection_plain_text(), None, "no selection, no search");
+        app.edit_select_all();
+        let plain = app.selection_plain_rendered().unwrap();
+        assert!(plain.contains("Title"), "plain: {plain}");
+        assert!(plain.contains("first para and link"), "plain: {plain}");
+        assert!(!plain.contains("**"), "no markers: {plain}");
+        assert!(!plain.contains("title:"), "no YAML: {plain}");
+        assert!(!plain.contains("example.com"), "no URL: {plain}");
+        // With a selection the search text is the rendered text.
+        assert!(app.selection_plain_text().is_some());
+        // Editing selection of formatted text renders too.
+        app.preview_select_all = false;
+        let idx = app.parsed.blocks.len() - 1;
+        app.start_editing(idx);
+        app.edit_cursor = Some(0..app.edit_buf.len());
+        let plain = app.selection_plain_rendered().unwrap();
+        assert_eq!(plain, "first para and link");
+    }
+
+    #[test]
     fn cross_block_selection_copy_semantics() {
         // Typora sample (v17-a): drag from inside bold in para 1
         // to inside para 3, across a list and a quote. Copy as
@@ -18136,6 +24121,7 @@ mod tests {
         // by blank lines.
         let src = "First has **bold words** and a [link](https://x.com).\n\n- item one\n- item two\n\n> quoted text\n\nThird para here.\n";
         let mut app = test_app(src);
+        app.config.copy_plain_as_markdown = false;
         let start = src.find("bold").unwrap() + 2; // inside "bold"
         let end = src.find("Third para").unwrap() + 5; // "Third"
         app.doc_sel = Some(crate::docsel::DocSelection {
@@ -18403,6 +24389,7 @@ mod tests {
             italics: false,
             line_height: 24.0,
             src: 12..29,
+            clip: egui::Rect::EVERYTHING,
         }];
         let mut drag = multi_click_drag(2, SelGranularity::Word, 0..0);
         drag.press_pos = egui::pos2(2.0, 8.0);
@@ -18527,6 +24514,7 @@ mod tests {
     fn cross_block_selection_table_and_code_plain() {
         let src = "Intro para.\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nTail para.\n";
         let mut app = test_app(src);
+        app.config.copy_plain_as_markdown = false;
         let start = src.find("Intro").unwrap() + 2;
         let end = src.find("Tail").unwrap() + 4;
         app.doc_sel = Some(crate::docsel::DocSelection {
@@ -18647,15 +24635,210 @@ mod tests {
     }
 
     #[test]
-    fn external_change_clean_reloads_dirty_prompts() {
+    fn stacked_format_shortcuts_keep_source_clean() {
+        // F-06: B -> I -> U -> strike -> clear on `word`.
+        let mut app = test_app("word\n");
+        app.start_editing(0);
+        app.set_edit_selection(0, 4);
+        app.apply_format(FormatKind::Bold);
+        assert_eq!(app.edit_buf, "**word**");
+        assert_eq!(app.edit_cursor, Some(2..6));
+        app.apply_format(FormatKind::Italic);
+        assert_eq!(app.edit_buf, "***word***");
+        app.apply_format(FormatKind::Underline);
+        assert_eq!(app.edit_buf, "<u>***word***</u>");
+        app.apply_format(FormatKind::Strikethrough);
+        assert_eq!(app.edit_buf, "~~<u>***word***</u>~~");
+        app.clear_format();
+        assert_eq!(app.edit_buf, "word");
+        // Toggling italic off a bold+italic span keeps bold.
+        app.set_edit_selection(0, 4);
+        app.apply_format(FormatKind::Bold);
+        app.apply_format(FormatKind::Italic);
+        assert_eq!(app.edit_buf, "***word***");
+        app.apply_format(FormatKind::Italic);
+        assert_eq!(app.edit_buf, "**word**");
+        app.apply_format(FormatKind::Bold);
+        assert_eq!(app.edit_buf, "word");
+    }
+
+    #[test]
+    fn ctrl_k_selects_url_placeholder() {
+        // F-07: typing the URL replaces the placeholder.
+        let mut app = test_app("word\n");
+        app.start_editing(0);
+        app.set_edit_selection(0, 4);
+        app.apply_format(FormatKind::Link);
+        assert_eq!(app.edit_buf, "[word](url)");
+        let sel = app.edit_cursor.clone().unwrap();
+        assert_eq!(&app.edit_buf[sel.clone()], "url");
+        app.edit_buf
+            .replace_range(sel, "https://example.com");
+        assert_eq!(app.edit_buf, "[word](https://example.com)");
+    }
+
+    #[test]
+    fn select_all_from_block_edit_selects_document() {
+        // F-05: one Ctrl+A while editing = whole document.
+        let mut app = test_app("# Title\n\nAlpha para\n\nBeta para\n");
+        app.start_editing(1);
+        app.set_edit_selection(0, 5);
+        app.edit_select_all();
+        assert!(app.preview_select_all);
+        assert!(app.editing.is_none());
+    }
+
+    #[test]
+    fn structural_edit_commits_and_reenters_at_cursor() {
+        // F-01/F-02: a buffer that became heading+list splits
+        // into blocks and editing continues in the list.
+        let mut app = test_app("placeholder\n");
+        app.start_editing(0);
+        app.edit_buf = "# Head\n\n- item one\n- item two".to_string();
+        let cursor = app.edit_buf.len();
+        assert!(app.maybe_commit_structural_edit(cursor));
+        assert_eq!(app.text, "# Head\n\n- item one\n- item two\n");
+        assert_eq!(app.parsed.blocks.len(), 2);
+        assert_eq!(app.editing, Some(1));
+        assert_eq!(app.edit_buf, "- item one\n- item two");
+        // Paragraph becoming a heading also re-enters.
+        let mut app = test_app("word\n");
+        app.start_editing(0);
+        app.edit_buf = "# word".to_string();
+        assert!(app.maybe_commit_structural_edit(2));
+        assert!(matches!(
+            app.parsed.blocks[0].kind,
+            openmd_markdown::BlockKind::Heading(1)
+        ));
+        assert_eq!(app.edit_cursor, Some(2..2));
+    }
+
+    #[test]
+    fn flush_preserving_keeps_cursor_in_current_block() {
+        // F-03: save while editing the second block must not
+        // reopen the first (heading) block.
+        let mut app = test_app("# HeadOne\n\nPara text\n");
+        app.start_editing(1);
+        app.edit_buf = "Para text edited".to_string();
+        app.set_edit_selection(16, 16);
+        app.flush_pending_edits_preserving();
+        assert_eq!(app.text, "# HeadOne\n\nPara text edited\n");
+        assert_eq!(app.editing, Some(1));
+        assert_eq!(app.edit_buf, "Para text edited");
+        assert_eq!(app.edit_cursor, Some(16..16));
+    }
+
+    #[test]
+    fn quote_toggle_and_list_conversion() {
+        // F-13.
+        let mut app = test_app("headtext\n");
+        app.start_editing(0);
+        app.quote_current_block();
+        assert_eq!(app.text, "> headtext\n");
+        app.quote_current_block();
+        assert_eq!(app.text, "headtext\n", "second press unquotes");
+        app.quote_current_block();
+        assert_eq!(app.text, "> headtext\n");
+        app.toggle_list(false);
+        assert_eq!(app.text, "> - headtext\n", "list nests inside quote (Typora)");
+    }
+
+    #[test]
+    fn table_tab_moves_between_cells() {
+        // F-22.
+        let mut app = test_app("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+        app.start_editing(0);
+        app.set_edit_selection(2, 3); // "A"
+        assert!(app.table_cell_navigate(true, false, false));
+        let sel = app.edit_cursor.clone().unwrap();
+        assert_eq!(&app.edit_buf[sel], "B");
+        assert!(app.table_cell_navigate(true, false, false));
+        let sel = app.edit_cursor.clone().unwrap();
+        assert_eq!(&app.edit_buf[sel], "1");
+        // Enter moves down; past the last row adds a row.
+        assert!(app.table_cell_navigate(true, true, false));
+        assert!(app.edit_buf.lines().count() >= 4);
+    }
+
+    #[test]
+    fn backspace_demotes_list_item_and_merges_blocks() {
+        // F-12: cursor at item content start demotes to an
+        // indented paragraph under the list (Typora disk
+        // form `- alpha\n\n  beta`).
+        let mut app = test_app("- alpha\n- beta\n");
+        app.start_editing(0);
+        app.set_edit_selection(10, 10); // after "- " of beta
+        assert!(app.editor_backspace_at_boundary(10));
+        app.flush_pending_edits();
+        assert_eq!(app.text, "- alpha\n\n  beta\n");
+        // First item demotes to a paragraph above the list.
+        let mut app = test_app("- alpha\n- beta\n");
+        app.start_editing(0);
+        app.set_edit_selection(2, 2);
+        assert!(app.editor_backspace_at_boundary(2));
+        app.flush_pending_edits();
+        assert_eq!(app.text, "alpha\n\n- beta\n");
+        // Quote-internal list item keeps the container.
+        let mut app = test_app("> - alpha\n> - beta\n");
+        app.start_editing(0);
+        let at = app.edit_buf.find("beta").unwrap();
+        app.set_edit_selection(at, at);
+        assert!(app.editor_backspace_at_boundary(at));
+        app.flush_pending_edits();
+        assert_eq!(app.text, "> - alpha\n>\n>   beta\n");
+        // Block start merges with the previous block.
+        let mut app = test_app("Alpha\n\nBeta\n");
+        app.start_editing(1);
+        app.set_edit_selection(0, 0);
+        assert!(app.editor_backspace_at_boundary(0));
+        assert_eq!(app.text, "AlphaBeta\n");
+    }
+
+    #[test]
+    fn arrow_move_to_adjacent_block() {
+        // F-04 core movement.
+        let mut app = test_app("# Title\n\nAlpha para\n\nBeta para\n");
+        app.start_editing(0);
+        app.set_edit_selection(7, 7);
+        assert!(app.move_to_adjacent_block(1, Some(7), Some(true)));
+        assert_eq!(app.editing, Some(1));
+        let sel = app.edit_cursor.clone().unwrap();
+        assert_eq!(sel.start, app.edit_buf.len(), "line-end column kept");
+        assert!(app.move_to_adjacent_block(-1, None, None));
+        assert_eq!(app.editing, Some(0));
+        assert_eq!(app.edit_cursor, Some(7..7));
+    }
+
+    #[test]
+    fn find_close_keeps_match_selected() {
+        // F-15.
+        let mut app = test_app("Cat cat CAT\n");
+        app.search.open = true;
+        app.search.query = "cat".to_string();
+        app.search.refresh(&app.text.clone());
+        app.close_search_select_match();
+        assert!(!app.search.open);
+        // F-15: the match is selected inside the block editor
+        // (Typora landing), so typing/Ctrl+B act on it alone.
+        assert_eq!(app.editing, Some(0));
+        let sel = app.edit_cursor.clone().expect("editor selection");
+        assert_eq!(&app.edit_buf[sel], "Cat");
+    }
+
+    #[test]
+    fn external_change_always_prompts_before_reload() {
         let path = temp_md("external");
         std::fs::write(&path, "version one\n").unwrap();
         let mut app = test_app("version one\n");
         app.path = Some(path.clone());
         app.disk_stamp = DiskStamp::read(&path);
-        // Clean + external rewrite -> automatic reload.
+        // Clean + external rewrite -> prompt first (Typora);
+        // reload only after the user confirms.
         std::fs::write(&path, "version two\n").unwrap();
         app.check_external_change(true);
+        assert_eq!(app.text, "version one\n", "no silent reload");
+        assert!(app.external_conflict.is_some());
+        app.external_reload();
         assert_eq!(app.text, "version two\n");
         assert!(!app.modified);
         assert!(app.external_conflict.is_none());
@@ -19072,6 +25255,7 @@ mod tests {
                 italics: false,
                 line_height: 24.0,
                 src,
+                clip: egui::Rect::EVERYTHING,
             }
         };
         app.sel_segments = vec![
@@ -19168,6 +25352,7 @@ mod tests {
         // **/__/~~, corrupting code like `a ** b`.
         let src = "Intro **bold** text.\n\n```\na ** b __ c ~~ d\n```\n\nMiddle ** literal here.\n\nTail para.\n";
         let mut app = test_app(src);
+        app.config.copy_plain_as_markdown = false;
         app.doc_sel = Some(crate::docsel::DocSelection {
             anchor: 0,
             focus: src.len(),
@@ -19362,6 +25547,245 @@ mod tests {
             Some(1),
             "ArrowRight switches to Edit"
         );
+    }
+
+    #[test]
+    fn format_menu_order_image_greying_and_keyboard_right() {
+        // R6 D-117/D-27/F-40: Format order is Typora's
+        // extension group; single-image items grey out with
+        // no current image; Right on the Image row expands
+        // it instead of switching to the View menu.
+        let run_case = |text: &str| {
+            let mut app = test_app(text);
+            app.focus_block = Some(0);
+            let ctx = egui::Context::default();
+            let mut time = 0.0f64;
+            let mut frame = |app: &mut OpenMdApp, events: Vec<egui::Event>| {
+                time += 0.1;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    app.handle_shortcuts(ctx);
+                    egui::TopBottomPanel::top("menu-test").show(ctx, |ui| {
+                        crate::menus::show_menu_bar(app, ctx, ui);
+                    });
+                });
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((
+                            t.pos.y,
+                            t.galley.text().to_string(),
+                            t.galley
+                                .job
+                                .sections
+                                .first()
+                                .map(|sec| sec.format.color)
+                                .unwrap_or(egui::Color32::TRANSPARENT),
+                        )),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let key = |k: egui::Key, modifiers: egui::Modifiers| {
+                vec![egui::Event::Key {
+                    key: k,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }]
+            };
+            frame(&mut app, vec![]);
+            frame(&mut app, key(egui::Key::O, egui::Modifiers::ALT));
+            let texts = frame(&mut app, vec![]);
+            // Typora order, by label y position.
+            let expected: Vec<String> = [
+                "fmt.bold",
+                "fmt.italic",
+                "fmt.underline",
+                "fmt.inline_code",
+                "fmt.inline_math",
+                "fmt.strikethrough",
+                "fmt.highlight",
+                "fmt.superscript",
+                "fmt.subscript",
+                "fmt.comment",
+                "fmt.link",
+                "fmt.hyperlink_actions",
+                "fmt.image",
+                "fmt.clear_format",
+            ]
+            .iter()
+            .map(|k| app.t(k))
+            .collect();
+            let mut seen: Vec<(f32, String)> = texts
+                .iter()
+                .filter(|(_, label, _)| expected.contains(label))
+                .map(|(y, label, _)| (*y, label.clone()))
+                .collect();
+            seen.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let seen: Vec<String> = seen.into_iter().map(|(_, label)| label).collect();
+            assert_eq!(seen, expected, "Format menu order (D-117)");
+            let link_actions_grey = texts
+                .iter()
+                .find(|(_, label, _)| *label == app.t("fmt.hyperlink_actions"))
+                .map(|(_, _, color)| *color)
+                .expect("Link Actions row rendered");
+            // Down from Strong to Image (Link Actions is
+            // disabled and skipped), then Right expands.
+            // An empty frame after each key mirrors the
+            // repaint frame the real GUI runs between key
+            // presses (the focus lock that keeps egui's
+            // spatial navigation out of menu arrows is
+            // armed on that frame).
+            for _ in 0..11 {
+                frame(&mut app, key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+                frame(&mut app, vec![]);
+            }
+            frame(&mut app, key(egui::Key::ArrowRight, egui::Modifiers::NONE));
+            let texts = frame(&mut app, vec![]);
+            let open_item = app
+                .menu_button_ids
+                .iter()
+                .position(|id| egui::Popup::is_id_open(&ctx, id.with("popup")));
+            assert_eq!(open_item, Some(3), "Right expands Image, no top-menu switch");
+            let zoom_color = texts
+                .iter()
+                .find(|(_, label, _)| *label == app.t("fmt.image_zoom"))
+                .map(|(_, _, color)| *color)
+                .expect("Zoom Image row rendered after Right");
+            assert!(
+                texts.iter().any(|(_, label, _)| *label == app.t("fmt.insert_image")),
+                "Image submenu expanded by Right"
+            );
+            // Left returns to the Image row (submenu closes,
+            // Format stays open), Right expands again.
+            frame(&mut app, key(egui::Key::ArrowLeft, egui::Modifiers::NONE));
+            let texts = frame(&mut app, vec![]);
+            assert!(
+                !texts.iter().any(|(_, label, _)| *label == app.t("fmt.insert_image")),
+                "Left closes the Image submenu"
+            );
+            frame(&mut app, key(egui::Key::ArrowRight, egui::Modifiers::NONE));
+            let texts = frame(&mut app, vec![]);
+            assert!(
+                texts.iter().any(|(_, label, _)| *label == app.t("fmt.insert_image")),
+                "Right re-expands after Left"
+            );
+            (zoom_color, link_actions_grey)
+        };
+        // No current image: Zoom greys like Link Actions.
+        let (zoom, grey) = run_case("Alpha.\n");
+        assert_eq!(zoom, grey, "Zoom greyed with no image selected (D-27)");
+        // Image in the active block: Zoom is enabled black.
+        let (zoom, grey) = run_case("![a](assets/pic.png)\n");
+        assert_ne!(zoom, grey, "Zoom enabled with a current image (D-27)");
+    }
+
+    #[test]
+    fn menu_submenu_hover_flyout_switch_and_escape() {
+        // F-30/D-31: hovering a submenu row flies the submenu
+        // out, hovering another top-level label switches menus,
+        // and Escape closes. Driven headlessly frame by frame
+        // with synthetic pointer events (the GUI harness uses
+        // the same sequence through Xvfb).
+        let mut app = test_app("Alpha.\n");
+        let ctx = egui::Context::default();
+        let mut time = 0.0f64;
+        let mut frame = |app: &mut OpenMdApp, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("menu-test").show(ctx, |ui| {
+                    crate::menus::show_menu_bar(app, ctx, ui);
+                });
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let open_item = |app: &OpenMdApp| {
+            app.menu_button_ids
+                .iter()
+                .position(|id| egui::Popup::is_id_open(&ctx, id.with("popup")))
+        };
+        let click = |x: f32, y: f32| {
+            vec![
+                egui::Event::PointerMoved(egui::pos2(x, y)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x, y),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x, y),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(&mut app, vec![]);
+        // Click File, then hover the Recent submenu row
+        // (rows are 32px from y=30; Recent centres at y=242).
+        frame(&mut app, click(20.0, 14.0));
+        frame(&mut app, vec![]);
+        assert_eq!(open_item(&app), Some(0), "File menu open");
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            texts = frame(
+                &mut app,
+                vec![egui::Event::PointerMoved(egui::pos2(120.0, 242.0))],
+            );
+        }
+        // At the constant 267px menu width (lane E) the long
+        // label ellipsises to "Reopen Closed …"; either form
+        // plus the empty-recent row proves the flyout opened.
+        assert!(
+            texts.iter().any(|t| t.contains("Reopen Closed"))
+                && texts.iter().any(|t| t.contains("(No recent files)")),
+            "Recent submenu flies out on hover: {texts:?}"
+        );
+        // Hover the Edit label: menu switches without a click.
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(62.0, 14.0))],
+        );
+        frame(&mut app, vec![]);
+        assert_eq!(open_item(&app), Some(1), "hover switches to Edit");
+        // Escape closes the menu.
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(open_item(&app), None, "Escape closes menu");
     }
 
     #[test]
@@ -19946,8 +26370,9 @@ mod tests {
     fn stats_ignore_markup_tokens() {
         let mut app = test_app("# Title\n\nSee [docs](https://example.com/a/b) now.\n");
         let s = app.stats();
-        // Title, See, docs, now, plus the destination the way
-        // Typora counts it: https + example.com/a/b.
+        // Title, See, docs, https, example.com/a/b, now: the
+        // link destination counts (D-79, re-measured 2026-12-15
+        // against Typora 1.14.9 probe documents).
         assert_eq!(s.words, 6, "{s:?}");
     }
 
@@ -19959,6 +26384,12 @@ mod tests {
             ("Hello world\n", 2),
             ("Hello, world! Hello-world don't 3.14 100%\n", 6),
             ("你好，世界。测试！\n", 8),
+            // R8 F-41 unicode probe document (Typora 18):
+            // fullwidth forms join word runs.
+            (
+                "＃ Fullwidth Heading\n\n＊＊boldfw＊＊ and ＊italfw＊ text\n\n＞ fullwidth quote\n\n－ fullwidth item\n\n［linkfw］（https://example.com）\n\nnormal **bold** here\n",
+                18,
+            ),
             ("你好 world 世界 test\n", 6),
             // Code content counts, and so does the fence language.
             (
@@ -19978,7 +26409,8 @@ mod tests {
             ),
             ("run `cargo test now` please\n", 5),
             ("123 45.6 7,890\n", 4),
-            // Link destination and image alt + destination count.
+            // Link/image destinations and titles count, like
+            // the raw source (D-79 probe documents).
             ("A [link text](https://example.com/some/path) here.\n", 6),
             (
                 "# Heading words\n\nA [link text](https://example.com/some/path) and ![alt text](img.png) here.\n",
@@ -19994,7 +26426,7 @@ mod tests {
                 "| Name | Value |\n| --- | --- |\n| alpha | beta |\n\nbody text\n",
                 6,
             ),
-            // Quote/list markers do not count.
+            // Ordered-list markers do not count.
             (
                 "> quoted words here\n\n- list item one\n- item two\n\n1. ordered item\n",
                 10,
@@ -20007,6 +26439,145 @@ mod tests {
         ];
         for (doc, words) in cases {
             assert_eq!(compute_doc_stats(doc).words, *words, "{doc:?}");
+        }
+        // Chars/lines are the raw source's (D-79 probe document,
+        // measured in Typora 1.14.9: 17 words / 128 chars / 14
+        // lines).
+        let probe = "[a](https://example.com \"Title\")\n\n1. one\n2. two\n3. three\n\n- [x] done\n\n<u>under</u>\n\n![alt text](img.png)\n\n<strong>bold</strong>\n";
+        let s = compute_doc_stats(probe);
+        assert_eq!((s.words, s.chars, s.lines), (17, 128, 14));
+        assert_eq!(compute_doc_stats("").lines, 1);
+        assert_eq!(compute_doc_stats("a\n").lines, 2);
+    }
+
+    #[test]
+    fn stats_match_typora_compare_fixtures() {
+        // D-79: the four OpenMD-vs-Typora compare documents;
+        // (lines, words, chars) read off Typora 1.14.9's word
+        // count card (REPORT-R3) must match exactly.
+        let cases: &[(&str, usize, usize, usize)] = &[
+            (r#"---
+title: Compare Fixture
+author: QA
+---
+
+# Heading One 标题一
+## Heading Two 标题二
+### Heading Three 标题三
+#### Heading Four 标题四
+##### Heading Five 标题五
+###### Heading Six 标题六
+
+Normal paragraph with **bold**, *italic*, ***both***, ~~strike~~, `inline code`, ==highlight==, H~2~O, E=mc^2^, <u>underline</u>, [link](https://example.com "Title"), <https://example.org>, and :smile:. 中文段落用于测量字距、行高与换行。This second sentence wraps across the content column so line height and paragraph spacing can be measured precisely in screenshots.
+
+> Block quote first line with **bold**.
+>
+> > Nested quote second level.
+>
+> Quote continuation after nested block.
+
+---
+
+- Unordered item one
+- Unordered item two
+  - Nested unordered
+    - Third level
+- [ ] Unchecked task
+- [x] Checked task
+
+1. Ordered item one
+2. Ordered item two
+   1. Nested ordered
+   2. Nested ordered two
+3. Ordered item three
+"#, 35, 143, 876),
+            (r#"# Table and Code
+
+| Left | Center | Right | Notes |
+|:-----|:------:|------:|-------|
+| Alpha | Beta | 123 | **bold cell** |
+| 中文 | `code` | 45.6 | [link](https://example.com) |
+| Long text that should wrap inside a table cell | Centered | 7 | plain |
+
+```rust
+fn main() {
+    let values = vec![1, 2, 3];
+    for value in values {
+        println!("value = {value}");
+    }
+}
+```
+
+```python
+def greet(name: str) -> str:
+    """Return a greeting."""
+    return f"Hello, {name}!"
+```
+
+    Indented code block should follow Typora behavior.
+
+```unknownlang
+plain <code> & symbols
+```
+"#, 29, 71, 581),
+            (r#"# Math Diagrams Callouts
+
+Inline math $E=mc^2$ and $\frac{a+b}{c}$ in a paragraph.
+
+$$
+\int_0^1 x^2\,dx = \frac{1}{3}, \qquad
+A=\begin{pmatrix}1&2\\3&4\end{pmatrix}
+$$
+
+```mermaid
+flowchart LR
+  A[Start] --> B{Ready?}
+  B -->|Yes| C[Ship]
+  B -->|No| D[Fix]
+  D --> B
+```
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant E as Editor
+  U->>E: Type
+  E-->>U: Render
+```
+
+> [!NOTE]
+> Note callout body with **bold**.
+
+> [!TIP]
+> Tip callout body.
+
+> [!WARNING]
+> Warning callout body.
+"#, 34, 85, 499),
+            (r#"# Image Footnote TOC
+
+[toc]
+
+## Alpha Section
+
+![Landscape alt text](assets/landscape.png "Landscape title")
+
+A paragraph with a footnote[^qa] and an internal [jump](#beta-section).
+
+## Beta Section
+
+Final paragraph.
+
+[^qa]: Footnote definition text.
+"#, 16, 33, 251),
+        ];
+        for (doc, lines, words, chars) in cases {
+            let s = compute_doc_stats(doc);
+            assert_eq!(
+                (s.lines, s.words, s.chars),
+                (*lines, *words, *chars),
+                "{doc:?}"
+            );
         }
     }
 
@@ -20276,7 +26847,7 @@ mod tests {
         }
         let s = landed.expect("background stats land");
         assert_eq!(s.words, 60_000, "{s:?}");
-        assert_eq!(s.lines, 30_000, "{s:?}");
+        assert_eq!(s.lines, 30_001, "{s:?}"); // trailing newline starts a line
         // Cached now: same numbers, no new job.
         assert_eq!(app.stats().words, 60_000);
         assert!(app.stats_job.is_none());
@@ -20443,20 +27014,6 @@ mod tests {
         assert!(paste_release_fallback(false));
     }
 
-    #[test]
-    fn floating_toolbar_clamped_to_screen() {
-        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
-        // Selection at the very bottom: toolbar stays on screen.
-        let sel = egui::Rect::from_min_max(egui::pos2(300.0, 580.0), egui::pos2(400.0, 596.0));
-        let pos = floating_toolbar_pos(sel, screen);
-        assert!(pos.y >= 0.0 && pos.y + 44.0 <= 600.0 + 0.1, "{pos:?}");
-        // Mid-screen selection: toolbar below it, not covering
-        // the previous line.
-        let sel = egui::Rect::from_min_max(egui::pos2(300.0, 200.0), egui::pos2(400.0, 220.0));
-        let pos = floating_toolbar_pos(sel, screen);
-        assert!(pos.y >= sel.max.y, "below selection: {pos:?}");
-        assert!(pos.x >= 0.0 && pos.x + 224.0 <= 800.0 + 0.1, "{pos:?}");
-    }
 
     #[test]
     fn source_layouter_long_bracket_line() {
@@ -20480,6 +27037,7 @@ mod tests {
     #[test]
     fn selection_rich_plain_is_rendered_not_markdown() {
         let mut app = test_app("first **para**\n");
+        app.config.copy_plain_as_markdown = false;
         app.start_editing(0);
         app.edit_cursor = Some(6..14); // "**para**"
         let (html, plain) = app.selection_rich().unwrap();
@@ -20626,4 +27184,321 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn paste_plain_inserts_literal_markdown() {
+        // A-1: Paste as Plain Text escapes Markdown syntax so it
+        // renders as typed; ordinary paste keeps it live.
+        let mut app = test_app("Alpha\n");
+        app.start_editing(0);
+        app.set_edit_selection(5, 5);
+        app.edit_paste_plain_text(" **bold** #tag");
+        assert_eq!(app.edit_buf, "Alpha \\*\\*bold\\*\\* #tag");
+        assert_eq!(
+            crate::util::plain_text_literal("# Head\n- item\n1. one\n[x](y) a | b"),
+            "\\# Head\n\\- item\n1\\. one\n\\[x\\](y) a \\| b"
+        );
+    }
+
+    #[test]
+    fn table_toolbar_align_delete_and_menu_target() {
+        // D-42 icon toolbar: alignment acts on the cursor
+        // column, trash deletes the table, ⋮ records the cell.
+        let src = "# T\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+        let mut app = test_app(src);
+        let idx = app
+            .parsed
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, openmd_markdown::BlockKind::Table))
+            .unwrap();
+        app.start_editing(idx);
+        let at = app.edit_buf.find('2').unwrap();
+        app.set_edit_selection(at, at);
+        assert_eq!(app.table_current_col(idx), 1);
+        app.open_table_toolbar_menu(idx);
+        assert_eq!(app.table_toolbar_menu, Some(idx));
+        assert_eq!(app.table_menu_target, Some((idx, Some(0), Some(1))));
+        app.table_toolbar_menu = None;
+        app.table_toolbar_align(idx, ":---:");
+        assert!(
+            app.text.contains("| --- | :---: |"),
+            "center align col 1: {}",
+            app.text
+        );
+        app.delete_table_block(idx);
+        assert!(!app.text.contains("| A |"), "table gone: {}", app.text);
+        assert!(app.text.contains("# T"));
+    }
+
+    #[test]
+    fn entering_source_maps_preview_cursor() {
+        // D-40: Ctrl+/ lands the source cursor on the Preview
+        // caret's line, not a stale TextEdit position.
+        let mut app = test_app("---\ntitle: x\n---\n\n# Head\n\npara\n");
+        let head = app
+            .parsed
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, openmd_markdown::BlockKind::Heading(1)))
+            .unwrap();
+        app.focus_block = Some(head);
+        app.set_view_inner(ViewMode::Source, true);
+        let offset = app.source_sel.clone().unwrap().start;
+        assert_eq!(&app.text[offset..offset + 1], "#");
+        assert_eq!(app.pending_source_sel, Some((app.source_cursor.unwrap(), app.source_cursor.unwrap())));
+    }
+
+    #[test]
+    fn table_insert_row_col_directions() {
+        // A-2: Add Row Above / Column Before act on the cursor
+        // row/column, not below/right.
+        let src = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let mut app = test_app(src);
+        app.start_editing(0);
+        // Cursor in body row 1 (the "3" row), column 1.
+        let at = app.edit_buf.find('4').unwrap();
+        app.set_edit_selection(at, at);
+        app.table_insert_row_editing_dir(true);
+        assert!(
+            app.edit_buf.contains("| 1 | 2 |\n|  |  |\n| 3 | 4 |"),
+            "row above: {}",
+            app.edit_buf
+        );
+        let mut app = test_app(src);
+        app.start_editing(0);
+        let at = app.edit_buf.find('2').unwrap();
+        app.set_edit_selection(at, at);
+        app.table_insert_col_editing_dir(true);
+        assert!(
+            app.edit_buf.starts_with("| A |  | B |"),
+            "column before: {}",
+            app.edit_buf
+        );
+    }
+
+    #[test]
+    fn insert_paragraph_before_creates_real_paragraph() {
+        // A-3: before the first block, typing lands in a new
+        // paragraph above; blurring without typing is a no-op;
+        // front matter is never preceded.
+        let mut app = test_app("Alpha\n\nBeta\n");
+        app.focus_block = Some(0);
+        app.insert_paragraph_around(true);
+        assert_eq!(app.edit_cursor, Some(0..0));
+        app.edit_buf.insert_str(0, "New");
+        app.commit_edit();
+        assert_eq!(app.text, "New\n\nAlpha\n\nBeta\n");
+
+        let mut app = test_app("Alpha\n");
+        app.focus_block = Some(0);
+        app.insert_paragraph_around(true);
+        app.commit_edit();
+        assert_eq!(app.text, "Alpha\n", "no blank-line pollution");
+        assert!(!app.modified);
+
+        let mut app = test_app("---\ntitle: T\n---\n\nAlpha\n");
+        app.focus_block = Some(0);
+        app.insert_paragraph_around(true);
+        let end = app.edit_buf.len();
+        app.edit_buf.insert_str(end, "New");
+        app.commit_edit();
+        assert!(
+            app.text.starts_with("---\ntitle: T\n---"),
+            "front matter intact: {:?}",
+            app.text
+        );
+        assert!(app.text.contains("New"), "paragraph created: {:?}", app.text);
+    }
+
+    #[test]
+    fn delete_with_selection_deletes_selection_only() {
+        // A-4: right-click Delete with a selection; stale block
+        // indices never panic.
+        let src = "Alpha paragraph.\n\nBeta paragraph.\n";
+        let mut app = test_app(src);
+        app.doc_sel = Some(crate::docsel::DocSelection {
+            anchor: 0,
+            focus: 5,
+        });
+        app.delete_current_block();
+        assert_eq!(app.text, " paragraph.\n\nBeta paragraph.\n");
+
+        let mut app = test_app(src);
+        app.focus_block = Some(99);
+        app.delete_current_block();
+        app.move_current_block(1);
+        app.move_current_block(-1);
+        app.insert_paragraph_around(true);
+        assert_eq!(app.text, src);
+    }
+
+    #[test]
+    fn navigation_past_last_structural_block_does_not_dirty() {
+        // F-2: Down/Right exit parks a caret; only typing
+        // commits the separator + new paragraph.
+        let src = "```rust\ncode\n```\n";
+        let mut app = test_app(src);
+        app.start_editing(0);
+        let at = app.edit_buf.find("code").unwrap() + 4;
+        app.set_edit_selection(at, at);
+        assert!(app.move_to_adjacent_block(1, None, Some(true)));
+        assert_eq!(app.text, src, "navigation changed nothing");
+        assert!(!app.modified);
+        let sel = app.doc_sel.expect("caret parked below fence");
+        assert_eq!(sel.focus, src.len());
+        app.replace_doc_selection("After");
+        assert_eq!(app.text, "```rust\ncode\n```\n\nAfter");
+    }
+
+    #[test]
+    fn table_double_click_selects_cell_word() {
+        // F-33: cell editing sets no editor_geom, so the
+        // multi-click finish returned false and the release
+        // re-entered editing at the header cell; Ctrl+B then
+        // inserted `****` there. The press-offset path selects
+        // the clicked cell word instead.
+        let src = "| Left | Center |\n| :--- | :---: |\n| Alpha | Beta |\n";
+        let mut app = test_app(src);
+        app.start_editing(0);
+        assert!(app.editor_geom.is_none());
+        let alpha = src.find("Alpha").unwrap();
+        app.set_edit_selection(alpha + 2, alpha + 2);
+        let drag = crate::docsel::SelDrag {
+            press_pos: egui::pos2(270.0, 200.0),
+            anchor: 0..0,
+            granularity: crate::docsel::SelGranularity::Word,
+            moved: false,
+            click_count: 2,
+            multi_click_select: true,
+            from_editor: false,
+            pending_anchor: true,
+            press_offset: Some(alpha + 2),
+        };
+        assert!(app.finish_multi_click(&drag));
+        let range = app.doc_sel_range().expect("cell word selected");
+        assert_eq!(&app.text[range], "Alpha");
+        app.apply_format(FormatKind::Bold);
+        assert!(
+            app.text.contains("| **Alpha** | Beta |"),
+            "Ctrl+B bolds the cell word: {:?}",
+            app.text
+        );
+        assert!(!app.text.contains("Left****"), "header untouched: {:?}", app.text);
+    }
+
+    #[test]
+    fn code_block_down_exit_batched_typing_lands() {
+        // F-27: Down out of a trailing code block parks a
+        // document caret; typing batched into the same frame
+        // (fast typing / slow frame) used to be dropped whole
+        // because the boundary-key handler returned before the
+        // doc-selection handler could take the Text events.
+        let src = "```rust\nlet x = 1;\n```\n";
+        let mut app = test_app(src);
+        app.start_editing(0);
+        let at = app.edit_buf.find("let x = 1;").unwrap() + "let x = 1;".len();
+        app.set_edit_selection(at, at);
+        run_with_events(
+            &mut app,
+            vec![
+                key_press(Key::ArrowDown),
+                egui::Event::Text("aftercode".into()),
+            ],
+            |app, ctx| app.handle_shortcuts(ctx),
+        );
+        assert_eq!(
+            app.text, "```rust\nlet x = 1;\n```\n\naftercode",
+            "batched typing after Down-exit lands in the new paragraph"
+        );
+    }
+
+    #[test]
+    fn block_boundary_merge_guards_structural_neighbours() {
+        // F-3: paragraph start Backspace against a heading and
+        // paragraph end Delete against a code block keep the
+        // separator (no glued source).
+        let src = "# Title\n\nAlpha\n\n```\ncode\n```\n";
+        let mut app = test_app(src);
+        app.start_editing(1);
+        app.set_edit_selection(0, 0);
+        assert!(app.editor_backspace_at_boundary(0));
+        assert_eq!(app.text, src);
+        let mut app = test_app(src);
+        app.start_editing(1);
+        let end = app.edit_buf.len();
+        app.set_edit_selection(end, end);
+        assert!(app.editor_delete_at_end());
+        assert_eq!(app.text, src);
+        // Paragraph/paragraph still merges.
+        let mut app = test_app("Alpha\n\nBeta\n");
+        app.start_editing(1);
+        app.set_edit_selection(0, 0);
+        assert!(app.editor_backspace_at_boundary(0));
+        assert_eq!(app.text, "AlphaBeta\n");
+    }
+
+    #[test]
+    fn enter_then_down_same_frame_defers_arrow() {
+        // F-1/F-02 timing: Enter (creating the fence) and Down
+        // in one frame — Down replays next frame against the
+        // updated buffer and exits the fence; typing after the
+        // exit lands below it, not inside.
+        let mut app = test_app("```rust\n");
+        app.start_editing(0);
+        let end = app.edit_buf.trim_end().len();
+        app.set_edit_selection(end, end);
+        run_with_events(
+            &mut app,
+            vec![key_press(Key::Enter), key_press(Key::ArrowDown)],
+            |app, ctx| {
+                assert!(app.handle_editor_boundary_keys(ctx));
+                assert_eq!(app.pending_boundary_arrow, Some(Key::ArrowDown));
+                // Enter event remains for the editor this frame.
+                assert!(ctx.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, .. })
+                    })
+                }));
+            },
+        );
+        // Simulate the editor applying Enter + the transform.
+        app.edit_buf = "```rust\n\n```".to_string();
+        app.prev_edit_buf = app.edit_buf.clone();
+        app.set_edit_selection(8, 8);
+        run_with_events(&mut app, vec![], |app, ctx| {
+            assert!(app.handle_editor_boundary_keys(ctx));
+        });
+        assert_eq!(app.pending_boundary_arrow, None);
+        assert!(app.doc_sel.is_some(), "Down exited the fence");
+        app.replace_doc_selection("After");
+        assert!(app.text.contains("```\n\nAfter"), "typing below fence: {:?}", app.text);
+    }
+
+    #[test]
+    fn comment_format_toggles_and_clears() {
+        // 裁决4: Comment wraps, re-click unwraps, clear strips.
+        let mut app = test_app("Alpha word here\n");
+        app.start_editing(0);
+        app.set_edit_selection(6, 10);
+        app.apply_format(FormatKind::Comment);
+        assert_eq!(app.edit_buf, "Alpha <!-- word --> here");
+        app.apply_format(FormatKind::Comment);
+        assert_eq!(app.edit_buf, "Alpha word here", "toggle off");
+        app.apply_format(FormatKind::Comment);
+        app.clear_format();
+        assert_eq!(app.edit_buf, "Alpha word here", "clear strips comment");
+    }
+
+    #[test]
+    fn word_count_toggle_shows_status_bar() {
+        // 裁决5: popover never floats without its anchor bar.
+        let mut app = test_app("Alpha\n");
+        app.config.show_status_bar = false;
+        app.toggle_word_count();
+        assert!(app.word_count_open);
+        assert!(app.config.show_status_bar);
+        app.toggle_word_count();
+        assert!(!app.word_count_open);
+    }
 }

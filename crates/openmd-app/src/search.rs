@@ -14,12 +14,16 @@ pub struct SearchState {
     pub case_sensitive: bool,
     /// Whole-word matches only (the find bar's whole-word toggle).
     pub whole_word: bool,
+    /// Regex matches (the find bar's `(.*)` toggle, Typora).
+    pub regex: bool,
+    /// The regex query does not compile (find bar flags it).
+    pub regex_error: bool,
     /// Cache key of the last `refresh`: (query, case, text length,
     /// text hash). Refresh is called on UI events that often do
     /// not change the document or query; rescanning a large
     /// document (and reallocating the match list) each time made
     /// find visibly lag on big files.
-    cache_key: Option<(String, bool, bool, usize, u64)>,
+    cache_key: Option<(String, bool, bool, bool, usize, u64)>,
 }
 
 impl SearchState {
@@ -34,6 +38,7 @@ impl SearchState {
             self.query.clone(),
             self.case_sensitive,
             self.whole_word,
+            self.regex,
             text.len(),
             hasher.finish(),
         );
@@ -41,14 +46,60 @@ impl SearchState {
             return;
         }
         self.cache_key = Some(key);
-        self.matches = crate::util::find_matches_ex(
-            text,
-            &self.query,
-            self.case_sensitive,
-            self.whole_word,
-        );
+        if self.regex {
+            match crate::util::find_matches_regex(
+                text,
+                &self.query,
+                self.case_sensitive,
+                self.whole_word,
+            ) {
+                Ok(matches) => {
+                    self.matches = matches;
+                    self.regex_error = false;
+                }
+                Err(()) => {
+                    self.matches = Vec::new();
+                    self.regex_error = !self.query.is_empty();
+                }
+            }
+        } else {
+            self.regex_error = false;
+            self.matches = crate::util::find_matches_ex(
+                text,
+                &self.query,
+                self.case_sensitive,
+                self.whole_word,
+            );
+        }
         if self.current >= self.matches.len() {
             self.current = 0;
+        }
+    }
+
+    /// Occurrences of the query inside a rendered/raw text
+    /// fragment, with the same matching rules (case, whole
+    /// word, regex) as the document search. Highlight
+    /// rendering uses this when a span's rendered text
+    /// differs from its source slice.
+    pub fn occurrences_in(&self, text: &str) -> Vec<(usize, usize)> {
+        if self.query.is_empty() {
+            return Vec::new();
+        }
+        if self.regex {
+            crate::util::find_matches_regex(
+                text,
+                &self.query,
+                self.case_sensitive,
+                self.whole_word,
+            )
+            .unwrap_or_default()
+        } else {
+            crate::util::find_matches_ex(
+                text,
+                &self.query,
+                self.case_sensitive,
+                self.whole_word,
+            )
         }
     }
 
@@ -120,6 +171,34 @@ mod tests {
         assert_eq!(s.current, 0);
         s.prev();
         assert_eq!(s.current, 2);
+    }
+
+    #[test]
+    fn search_regex_toggle() {
+        let mut s = SearchState::default();
+        s.query = r"c.t".to_string();
+        s.refresh("cat cut c.t");
+        assert_eq!(s.matches, vec![(8, 11)]); // literal
+        s.regex = true;
+        s.refresh("cat cut c.t");
+        assert_eq!(s.matches, vec![(0, 3), (4, 7), (8, 11)]);
+        assert!(!s.regex_error);
+        // Whole word + case compose with regex.
+        s.query = r"C\w+".to_string();
+        s.whole_word = true;
+        s.case_sensitive = true;
+        s.refresh("Cat cat Cats");
+        assert_eq!(s.matches, vec![(0, 3), (8, 12)]);
+        // Invalid regex: no matches, error flagged.
+        s.query = "(".to_string();
+        s.refresh("cat");
+        assert!(s.matches.is_empty());
+        assert!(s.regex_error);
+        // occurrences_in uses the same rules for highlight.
+        s.query = r"\d+".to_string();
+        s.whole_word = false;
+        s.case_sensitive = false;
+        assert_eq!(s.occurrences_in("a12 b3"), vec![(1, 3), (5, 6)]);
     }
 
     #[test]

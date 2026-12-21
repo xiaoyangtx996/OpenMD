@@ -18,6 +18,9 @@ use openmd_markdown::diagram::{
 struct Palette {
     fill: Color32,
     stroke: Color32,
+    /// Sequence actor border (much paler than flowchart
+    /// node borders in Typora, R4 D-46).
+    actor_stroke: Color32,
     text: Color32,
     title: Color32,
     edge: Color32,
@@ -50,6 +53,7 @@ fn palette_with_theme_vars(mut pal: Palette, vars: &[(String, String)]) -> Palet
     }
     if let Some(c) = get(&["primaryBorderColor", "nodeBorder"]) {
         pal.stroke = c;
+        pal.actor_stroke = c;
     }
     if let Some(c) = get(&["lineColor"]) {
         pal.edge = c;
@@ -69,6 +73,7 @@ fn palette(dark: bool) -> Palette {
         Palette {
             fill: Color32::from_rgb(0x2b, 0x2b, 0x30),
             stroke: Color32::from_rgb(0x8a, 0x8a, 0x95),
+            actor_stroke: Color32::from_rgb(0x8a, 0x8a, 0x95),
             text: Color32::from_rgb(0xe8, 0xe8, 0xec),
             edge: Color32::from_rgb(0x9a, 0x9a, 0xa5),
             title: Color32::from_rgb(0xe8, 0xe8, 0xec),
@@ -78,8 +83,11 @@ fn palette(dark: bool) -> Palette {
         }
     } else {
         Palette {
-            fill: Color32::WHITE,
-            stroke: Color32::from_rgb(0x55, 0x55, 0x55),
+            fill: Color32::from_rgb(0xec, 0xec, 0xff),
+            // Node border #C9B7ED in Typora (R4 D-46), not
+            // Mermaid's stock #9370DB.
+            stroke: Color32::from_rgb(0xc9, 0xb7, 0xed),
+            actor_stroke: Color32::from_rgb(0xdd, 0xd6, 0xf7),
             text: Color32::from_rgb(0x11, 0x11, 0x11),
             edge: Color32::from_rgb(0x55, 0x55, 0x55),
             title: Color32::from_rgb(0x11, 0x11, 0x11),
@@ -247,7 +255,7 @@ pub fn draw_diagram(
     // Pie charts render larger and centred (Typora ~375px
     // diameter vs the layout's 220px), scaled down to fit a
     // narrow column instead of overflowing it.
-    let (pie_scale, pie_offset_x) = match &p {
+    let (pie_scale, _pie_offset_x) = match &p {
         DrawPlan::Pie(l) => {
             let avail = ui.available_width().max(120.0);
             let want = 375.0 / (2.0 * l.r);
@@ -257,8 +265,14 @@ pub fn draw_diagram(
         }
         _ => (1.0, 0.0),
     };
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(w * pie_scale, h * pie_scale), Sense::hover());
+    let avail_w = ui.available_width();
+    let (alloc_rect, _) =
+        ui.allocate_exact_size(Vec2::new(avail_w.max(w * pie_scale), h * pie_scale), Sense::hover());
+    let centre_dx = ((avail_w - w * pie_scale) / 2.0).max(0.0);
+    let rect = egui::Rect::from_min_size(
+        alloc_rect.min + Vec2::new(centre_dx, 0.0),
+        Vec2::new(w * pie_scale, h * pie_scale),
+    );
     let painter = ui.painter();
     let pal = palette_with_theme_vars(palette(dark), theme_vars);
     if let Some(bg) = pal.background {
@@ -274,7 +288,7 @@ pub fn draw_diagram(
         DrawPlan::Pie(l) => draw_pie(
             &painter,
             l,
-            rect.min + Vec2::new(pie_offset_x, 0.0),
+            rect.min,
             &pal,
             pie_scale,
         ),
@@ -472,6 +486,28 @@ fn draw_flow(painter: &Painter, layout: &FlowLayout, origin: Pos2, pal: &Palette
                         (pts[0].y + pts[n - 1].y) / 2.0,
                     )
                 };
+                // Mermaid edge labels sit on a grey chip
+                // (R3 D-46).
+                let label_w = painter
+                    .layout_no_wrap(
+                        label.clone(),
+                        egui::FontId::proportional(14.0),
+                        pal.text,
+                    )
+                    .size()
+                    .x;
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        Pos2::new(mx, my - 10.0),
+                        Vec2::new(label_w + 8.0, 20.0),
+                    ),
+                    2.0,
+                    if pal.text.r() > 128 {
+                        Color32::from_rgb(0x2e, 0x30, 0x33)
+                    } else {
+                        Color32::from_rgb(0xe8, 0xe8, 0xe8)
+                    },
+                );
                 text_centered(painter, Pos2::new(mx, my - 10.0), label, pal.text);
             }
         }
@@ -492,8 +528,12 @@ fn draw_flow(painter: &Painter, layout: &FlowLayout, origin: Pos2, pal: &Palette
             .as_deref()
             .and_then(scene_color)
             .unwrap_or(pal.fill);
+        // R5 D-46: a 1.5px middle stroke at fractional
+        // coords blended #C9B7ED down to #D7C9F2 in
+        // screenshots; 2px inside keeps full-coverage
+        // border pixels like Typora's SVG stroke.
         let stroke = Stroke::new(
-            node.style.stroke_width.unwrap_or(1.5),
+            node.style.stroke_width.unwrap_or(2.0),
             node.style
                 .stroke
                 .as_deref()
@@ -509,11 +549,11 @@ fn draw_flow(painter: &Painter, layout: &FlowLayout, origin: Pos2, pal: &Palette
         match node.shape {
             FlowShape::Rect => {
                 painter.rect_filled(rect, 0.0, fill_c);
-                painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
+                painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
             }
             FlowShape::Round => {
                 painter.rect_filled(rect, 8.0, fill_c);
-                painter.rect_stroke(rect, 8.0, stroke, egui::StrokeKind::Middle);
+                painter.rect_stroke(rect, 8.0, stroke, egui::StrokeKind::Inside);
             }
             FlowShape::Diamond => {
                 let pts = vec![
@@ -531,7 +571,7 @@ fn draw_flow(painter: &Painter, layout: &FlowLayout, origin: Pos2, pal: &Palette
             }
             FlowShape::Subroutine => {
                 painter.rect_filled(rect, 0.0, fill_c);
-                painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
+                painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
                 painter.line_segment(
                     [
                         Pos2::new(rect.left() + 8.0, rect.top()),
@@ -563,7 +603,7 @@ fn draw_flow(painter: &Painter, layout: &FlowLayout, origin: Pos2, pal: &Palette
                     rect,
                     rect.height() / 2.0,
                     stroke,
-                    egui::StrokeKind::Middle,
+                    egui::StrokeKind::Inside,
                 );
             }
             FlowShape::DoubleCircle => {
@@ -574,7 +614,7 @@ fn draw_flow(painter: &Painter, layout: &FlowLayout, origin: Pos2, pal: &Palette
             }
             FlowShape::Cylinder => {
                 painter.rect_filled(rect, 0.0, fill_c);
-                painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
+                painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
                 // Ellipse top approximated as a polygon (egui has
                 // no ellipse shape).
                 let pts: Vec<Pos2> = (0..24)
@@ -625,11 +665,10 @@ fn draw_seq(
     layout: &SeqLayout,
     origin: Pos2,
     pal: &Palette,
-    part_widths: &[f32],
+    _part_widths: &[f32],
 ) {
     draw_title(painter, origin, layout.width, &layout.title, pal);
-    let stroke = Stroke::new(1.5_f32, pal.stroke);
-    let box_h = 30.0;
+    let stroke = Stroke::new(1.5_f32, pal.actor_stroke);
     // Participant grouping boxes behind everything.
     if let Some(first) = layout.participants.first() {
         for b in &layout.boxes {
@@ -657,12 +696,12 @@ fn draw_seq(
             }
         }
     }
-    // Participant boxes and lifelines.
-    for (i, p) in layout.participants.iter().enumerate() {
-        let w = part_widths.get(i).copied().unwrap_or(120.0).max(60.0);
+    // Participant boxes (top and repeated at the bottom, as
+    // Mermaid draws them) and lifelines between them.
+    let draw_actor = |p: &openmd_markdown::diagram::SeqPlacedParticipant, top_y: f32| {
         let rect = Rect::from_center_size(
-            origin + Vec2::new(p.x, p.y + box_h / 2.0),
-            Vec2::new(w, box_h),
+            origin + Vec2::new(p.x, top_y + p.h / 2.0),
+            Vec2::new(p.w, p.h),
         );
         painter.rect_filled(rect, 4.0, pal.fill);
         painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Middle);
@@ -695,21 +734,25 @@ fn draw_seq(
             _ => {}
         }
         label_centered(painter, rect, &p.label, pal.text);
-        let top = origin + Vec2::new(p.x, p.y + box_h);
-        let bottom = origin + Vec2::new(p.x, layout.height - 10.0);
-        dashed_line(painter, top, bottom, Stroke::new(1.0_f32, pal.edge));
+    };
+    for p in &layout.participants {
+        let top = origin + Vec2::new(p.x, p.y + p.h);
+        let bottom = origin + Vec2::new(p.x, layout.bottom_y);
+        painter.line_segment([top, bottom], Stroke::new(1.0_f32, pal.edge));
+        draw_actor(p, p.y);
+        draw_actor(p, layout.bottom_y);
     }
     // Loop / alt boxes need matching start/end rows: track a stack.
     let mut stack: Vec<(f32, String, Option<String>)> = Vec::new();
     let full_left = layout
         .participants
         .first()
-        .map(|p| p.x - 50.0)
+        .map(|p| p.x - p.w / 2.0 - 10.0)
         .unwrap_or(0.0);
     let full_right = layout
         .participants
         .last()
-        .map(|p| p.x + 50.0)
+        .map(|p| p.x + p.w / 2.0 + 10.0)
         .unwrap_or(100.0);
     for row in &layout.rows {
         match row {
@@ -1422,7 +1465,7 @@ fn draw_class(
             continue;
         }
         painter.rect_filled(rect, 0.0, fill_c);
-        painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
+        painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
         let stereos: Vec<String> = if !node.annotations.is_empty() {
             node.annotations
                 .iter()

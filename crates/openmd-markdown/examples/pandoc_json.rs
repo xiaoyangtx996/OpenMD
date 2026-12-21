@@ -14,6 +14,13 @@ fn main() {
         highlight: true,
         diagrams: true,
         callouts: true,
+        autolink: true,
+        strict: true,
+        unicode_punct: false,
+        latex_delimiters: true,
+        code_block_math: true,
+        physics: false,
+        legacy_inline_math: false,
     };
     let doc = parse(&text, &ext);
     let json = openmd_markdown::pandoc::to_pandoc_json(&doc, "Probe");

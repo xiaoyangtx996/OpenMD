@@ -1029,6 +1029,23 @@ impl ImageCache {
         self.selected.as_ref().is_some_and(|s| s.drag.is_some())
     }
 
+    /// (block_idx, url, source_start) of the selected image.
+    pub fn selected_image(&self) -> Option<(usize, String, usize)> {
+        self.selected
+            .as_ref()
+            .map(|s| (s.block_idx, s.url.clone(), s.source_start))
+    }
+
+    /// Reload all images: drop cached textures/downloads so the
+    /// next frame re-reads from disk/network (selection kept).
+    pub fn reload(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.textures.clear();
+        self.remote.clear();
+        self.lru.clear();
+        while self.completed_rx.try_recv().is_ok() {}
+    }
+
     /// Clear the selection (e.g. Escape, or the image left the document).
     pub fn clear_selection(&mut self) {
         self.selected = None;
@@ -1064,10 +1081,15 @@ impl ImageCache {
     /// `clear_live_width_if` drops it once parsed == live.
     pub fn end_resize(&mut self) -> Option<u32> {
         let sel = self.selected.as_mut()?;
-        if sel.drag.is_none() {
+        let drag = sel.drag.take()?;
+        // Width unchanged from grab time (click on a handle,
+        // or press lost before any move): nothing to commit
+        // — writing it back would rewrite `![](url)` into
+        // `<img width="N">` for no change (R6 review).
+        if sel.live_width == Some(drag.start_width) {
+            sel.live_width = None;
             return None;
         }
-        sel.drag = None;
         sel.live_width
     }
 
@@ -1121,6 +1143,25 @@ pub fn dragged_width(start_width: u32, start_pointer_x: f32, pointer_x: f32, lef
         start_width as f32 + delta
     };
     clamp_image_width(w.round() as u32)
+}
+
+/// Parse the selected-image px width box (F-42): a bare
+/// number, optionally with a `px` suffix and surrounding
+/// space. The result is clamped to the same range as the
+/// slider / corner drag, so all three write back through
+/// `set_image_width` identically. `None` = not a width
+/// (empty, text, negative, fractional) — the box reverts.
+pub fn parse_image_px_input(input: &str) -> Option<u32> {
+    let text = input.trim();
+    let digits = text
+        .strip_suffix("px")
+        .or_else(|| text.strip_suffix("PX"))
+        .map(str::trim_end)
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().map(clamp_image_width)
 }
 
 /// Disk-cache file for a remote URL. Overridable in tests through the
@@ -7195,6 +7236,22 @@ mod tests {
         // Clamped at both ends.
         assert_eq!(dragged_width(300, 500.0, 2000.0, false), 1200);
         assert_eq!(dragged_width(300, 500.0, 2000.0, true), 40);
+    }
+
+    #[test]
+    fn parse_px_input_for_width_box() {
+        // F-42: the px box accepts what a user types and
+        // clamps like the slider/drag; junk reverts.
+        assert_eq!(parse_image_px_input("250"), Some(250));
+        assert_eq!(parse_image_px_input(" 250px "), Some(250));
+        assert_eq!(parse_image_px_input("250 px"), Some(250));
+        assert_eq!(parse_image_px_input("10"), Some(MIN_IMAGE_WIDTH));
+        assert_eq!(parse_image_px_input("9999"), Some(MAX_IMAGE_WIDTH));
+        assert_eq!(parse_image_px_input(""), None);
+        assert_eq!(parse_image_px_input("abc"), None);
+        assert_eq!(parse_image_px_input("-50"), None);
+        assert_eq!(parse_image_px_input("12.5"), None);
+        assert_eq!(parse_image_px_input("50%"), None);
     }
 
     #[test]

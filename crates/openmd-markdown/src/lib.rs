@@ -64,6 +64,48 @@ pub struct Extensions {
     pub diagrams: bool,
     /// Callouts (`> [!NOTE]` etc.).
     pub callouts: bool,
+    /// Bare-URL/e-mail autolinks (Typora Markdown page switch).
+    /// Defaults on, unlike the six extensions above: GFM
+    /// autolinking was always on before the switch was wired.
+    #[serde(default = "default_true")]
+    pub autolink: bool,
+    /// Strict Markdown (Typora Markdown page, D-09): on, a
+    /// space is required after heading markers (`# Title`);
+    /// off, `#Title` also parses as a heading. List markers
+    /// require the space in both modes (R5 measured Typora:
+    /// strict off, `-item` is still not a list). Default on.
+    #[serde(default = "default_true")]
+    pub strict: bool,
+    /// Unicode punctuation (Typora Markdown page, D-09):
+    /// R5 measured Typora with it on: fullwidth syntax
+    /// punctuation (`＃`, `＊＊`, `－`, `＞`, `［］（）`…)
+    /// still parses as literal text, so this switch does
+    /// not rewrite syntax. Default off.
+    #[serde(default)]
+    pub unicode_punct: bool,
+    /// Math section sub-switches (R7 D-23, Typora Markdown
+    /// page below the fold): LaTeX \\(...\\) / \\[...\\]
+    /// delimiters (on, as before) and ```math code blocks.
+    /// Code-block math is on for new installs
+    /// (`Extensions::all_enabled` / the app config default)
+    /// but off in this parser-level default and in the serde
+    /// fallback: it did not exist before R7, so an existing
+    /// config omitting it must not flip ```math code blocks
+    /// into formulas (R7 review P1-1, two-layer defaults).
+    /// Physics macros and the legacy inline-math parser
+    /// (allows `$ x $`) are off.
+    #[serde(default = "default_true")]
+    pub latex_delimiters: bool,
+    #[serde(default)]
+    pub code_block_math: bool,
+    #[serde(default)]
+    pub physics: bool,
+    #[serde(default)]
+    pub legacy_inline_math: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Extensions {
@@ -75,6 +117,13 @@ impl Default for Extensions {
             highlight: false,
             diagrams: false,
             callouts: false,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: false,
+            physics: false,
+            legacy_inline_math: false,
         }
     }
 }
@@ -92,6 +141,13 @@ impl Extensions {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         }
     }
 }
@@ -2263,7 +2319,7 @@ fn push_inline_text(
     // the raw TeX source; emoji is not expanded inside them.
     let any_ext = ext.subscript || ext.superscript || ext.highlight || ext.inline_math;
     if !any_ext {
-        push_plain_with_autolinks(spans, style, text, range.start);
+        push_plain_with_autolinks(spans, style, text, range.start, ext.autolink);
         return;
     }
     let segments = split_extension_text(&text, ext);
@@ -2274,7 +2330,7 @@ fn push_inline_text(
         && segments[0].0.start == 0
         && segments[0].0.end == text.len()
     {
-        push_plain_with_autolinks(spans, style, text, range.start);
+        push_plain_with_autolinks(spans, style, text, range.start, ext.autolink);
         return;
     }
     for (seg_range, kind) in segments {
@@ -2283,7 +2339,7 @@ fn push_inline_text(
         let end = range.start + seg_range.end;
         match kind {
             SegKind::Plain => {
-                push_plain_with_autolinks(spans, style, Cow::Borrowed(raw), start);
+                push_plain_with_autolinks(spans, style, Cow::Borrowed(raw), start, ext.autolink);
             }
             SegKind::Sub => {
                 let mut span = style.span(emoji_replace(raw), false, false, start, end);
@@ -2317,8 +2373,9 @@ fn push_plain_with_autolinks(
     style: &InlineStyle,
     text: Cow<str>,
     source_start: usize,
+    autolink: bool,
 ) {
-    if !style.links.is_empty() {
+    if !autolink || !style.links.is_empty() {
         let end = source_start + text.len();
         push_span(
             spans,
@@ -4457,6 +4514,11 @@ fn parse_one_block(
                 Some("flow") if ext.diagrams => BlockKind::Diagram {
                     lang: "flow".to_string(),
                 },
+                // Code Block Math (R7 D-23): a ```math fence
+                // is a display-math block, not code.
+                Some("math") if ext.code_block_math => BlockKind::Math {
+                    tex: fence_body(&source),
+                },
                 _ => BlockKind::CodeBlock { lang },
             };
             let mut b = Block::new(block_kind, s, e, source);
@@ -5322,7 +5384,185 @@ fn guard_definition_list_markers(text: &str) -> (Cow<'_, str>, Option<char>) {
     }
 }
 
-fn preprocess_math_delimiters(text: &str) -> (Cow<'_, str>, Option<char>) {
+/// Body of a fenced block's source (lines between the
+/// opening and closing fences; unclosed = to the end).
+/// A fence nested in a blockquote keeps the container
+/// prefix on its body/closing source lines (`> x^2`,
+/// `> ``` `); that prefix is stripped from each body line
+/// so the TeX is not corrupted by `>` markers (R7
+/// review). Only as many quote levels / indent columns as
+/// the fence lines themselves carry are stripped, so TeX
+/// that legitimately starts with `>` inside a top-level
+/// fence survives.
+fn fence_body(source: &str) -> String {
+    let mut lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let opening = lines.remove(0);
+    // Container shape of the opening line: quote levels and
+    // the indent before the fence itself (list nesting).
+    let mut rest = opening;
+    let mut quote_levels = 0usize;
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        match trimmed.strip_prefix('>') {
+            Some(after) => {
+                quote_levels += 1;
+                rest = after.strip_prefix(' ').unwrap_or(after);
+            }
+            None => {
+                rest = trimmed;
+                break;
+            }
+        }
+    }
+    let mut fence_indent = opening.len() - opening.trim_start_matches([' ', '\t']).len();
+    // The block source range starts at the fence itself, so
+    // a quoted fence's opening line carries no `>` while
+    // every following line does (measured: source is
+    // "```math\n> x^2\n> ```"). The closing fence line
+    // then carries the container shape instead.
+    if quote_levels == 0 {
+        if let Some(last) = lines.last() {
+            let mut rest = *last;
+            let mut levels = 0usize;
+            loop {
+                let trimmed = rest.trim_start_matches([' ', '\t']);
+                match trimmed.strip_prefix('>') {
+                    Some(after) => {
+                        levels += 1;
+                        rest = after.strip_prefix(' ').unwrap_or(after);
+                    }
+                    None => {
+                        rest = trimmed;
+                        break;
+                    }
+                }
+            }
+            if rest.starts_with("```") || rest.starts_with("~~~") {
+                quote_levels = levels;
+                if fence_indent == 0 && levels == 0 {
+                    fence_indent =
+                        last.len() - last.trim_start_matches([' ', '\t']).len();
+                }
+            }
+        }
+    }
+    fn strip_container<'a>(line: &'a str, quote_levels: usize, fence_indent: usize) -> &'a str {
+        let mut s = line;
+        for _ in 0..quote_levels {
+            let trimmed = s.trim_start_matches([' ', '\t']);
+            match trimmed.strip_prefix('>') {
+                Some(after) => s = after.strip_prefix(' ').unwrap_or(after),
+                // Lazy continuation line without the marker:
+                // keep it as-is rather than eating content.
+                None => break,
+            }
+        }
+        if quote_levels == 0 && fence_indent > 0 {
+            // List-nested fence: body lines carry the same
+            // indent; strip up to that many columns.
+            let mut n = 0;
+            while n < fence_indent && s.as_bytes().get(n) == Some(&b' ') {
+                n += 1;
+            }
+            s = &s[n..];
+        }
+        s
+    }
+    let _ = rest;
+    let mut body: Vec<&str> = lines
+        .iter()
+        .map(|l| strip_container(l, quote_levels, fence_indent))
+        .collect();
+    if body
+        .last()
+        .is_some_and(|l| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~"))
+    {
+        body.pop();
+    }
+    body.join("\n")
+}
+
+/// Expand the common physics-package macros Typora's
+/// MathJax physics extension provides (\\qty, \\abs,
+/// \\norm, \\dv, \\pdv, \\bra, \\ket, \\braket) into
+/// plain TeX our renderer understands. Only runs when
+/// the physics switch is on (R7 D-23).
+pub(crate) fn expand_physics(tex: &str) -> String {
+    fn arg(s: &str, mut i: usize) -> Option<(&str, usize)> {
+        let b = s.as_bytes();
+        while i < b.len() && b[i] == b' ' {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'{' {
+            return None;
+        }
+        let mut depth = 0usize;
+        let start = i + 1;
+        while i < b.len() {
+            match b[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((&s[start..i], i + 1));
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+    let mut out = String::with_capacity(tex.len());
+    let mut rest = tex;
+    loop {
+        let Some(pos) = rest.find('\\') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let name_len = after.bytes().take_while(|c| c.is_ascii_alphabetic()).count();
+        let name = &after[..name_len];
+        let args_at = pos + 1 + name_len;
+        let expanded: Option<(String, usize)> = match name {
+            "qty" => arg(rest, args_at).and_then(|(a, n)| {
+                arg(rest, n).map(|(b, m)| (format!("{a}\\,\\mathrm{{{b}}}"), m))
+            }),
+            "abs" => arg(rest, args_at).map(|(a, n)| (format!("|{a}|"), n)),
+            "norm" => arg(rest, args_at).map(|(a, n)| (format!("\\|{a}\\|"), n)),
+            "dv" => arg(rest, args_at).and_then(|(a, n)| {
+                arg(rest, n).map(|(b, m)| (format!("\\frac{{d{a}}}{{d{b}}}"), m))
+            }),
+            "pdv" => arg(rest, args_at).and_then(|(a, n)| {
+                arg(rest, n)
+                    .map(|(b, m)| (format!("\\frac{{\\partial {a}}}{{\\partial {b}}}"), m))
+            }),
+            "bra" => arg(rest, args_at).map(|(a, n)| (format!("\\langle {a}|"), n)),
+            "ket" => arg(rest, args_at).map(|(a, n)| (format!("|{a}\\rangle"), n)),
+            "braket" => arg(rest, args_at).and_then(|(a, n)| {
+                arg(rest, n).map(|(b, m)| (format!("\\langle {a}|{b}\\rangle"), m))
+            }),
+            _ => None,
+        };
+        match expanded {
+            Some((text, next)) => {
+                out.push_str(&expand_physics(&text));
+                rest = &rest[next..];
+            }
+            None => {
+                out.push('\\');
+                rest = &rest[pos + 1..];
+            }
+        }
+    }
+    out
+}
+
+fn preprocess_math_delimiters<'a>(text: &'a str, ext: &Extensions) -> (Cow<'a, str>, Option<char>) {
     // Borrowed when there is nothing to rewrite: the common case
     // used to copy the whole document on every parse (per chunk /
     // incremental slice too).
@@ -5335,7 +5575,10 @@ fn preprocess_math_delimiters(text: &str) -> (Cow<'_, str>, Option<char>) {
             .as_bytes()
             .windows(2)
             .any(|w| w[0] == b'$' && w[1].is_ascii_digit());
-    if !text.contains("\\(") && !text.contains("\\[") && !glued_currency {
+    if !(ext.latex_delimiters && (text.contains("\\(") || text.contains("\\[")))
+        && !(ext.legacy_inline_math && text.contains("$ "))
+        && !glued_currency
+    {
         return (Cow::Borrowed(text), None);
     }
     // Currency placeholder: a control byte absent from the text,
@@ -5452,7 +5695,7 @@ fn preprocess_math_delimiters(text: &str) -> (Cow<'_, str>, Option<char>) {
                     None => i += 1,
                 }
             }
-            b'\\' if i + 1 < b.len() && (b[i + 1] == b'(' || b[i + 1] == b'[') => {
+            b'\\' if ext.latex_delimiters && i + 1 < b.len() && (b[i + 1] == b'(' || b[i + 1] == b'[') => {
                 let open = b[i + 1];
                 let close = if open == b'(' { b')' } else { b']' };
                 // Find the matching close delimiter.
@@ -5597,7 +5840,32 @@ fn preprocess_math_delimiters(text: &str) -> (Cow<'_, str>, Option<char>) {
             // stays a TeX command. Currency ($5 and $10) is not math:
             // a closing $ followed by a digit rejects the pair.
             b'$' => {
-                if i + 1 < b.len() && b[i + 1] == b'$' {
+                if ext.legacy_inline_math
+                    && b.get(i + 1) == Some(&b' ')
+                    && b.get(i + 2).is_some_and(|c| *c != b' ' && *c != b'\n')
+                {
+                    // Legacy inline parser (Typora compat
+                    // mode): `$ x $` is math. Shift the
+                    // content left over the padding spaces
+                    // and move the closing $ up, padding
+                    // after it — byte length is preserved.
+                    let line_end = text[i..].find('\n').map(|e| i + e).unwrap_or(b.len());
+                    if let Some(rel) = text[i + 2..line_end].find(" $") {
+                        let close = i + 2 + rel; // space before $
+                        let content = &text[i + 2..close];
+                        if !content.contains('$') && !content.trim().is_empty() {
+                            let n = content.len();
+                            out[i + 1..i + 1 + n].copy_from_slice(content.as_bytes());
+                            out[i + 1 + n] = b'$';
+                            for k in i + 2 + n..close + 2 {
+                                out[k] = b' ';
+                            }
+                            i = close + 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                } else if i + 1 < b.len() && b[i + 1] == b'$' {
                     // Display math $$...$$ (may span lines).
                     let mut j = i + 2;
                     let mut closed = None;
@@ -6052,7 +6320,235 @@ pub(crate) fn has_document_tex(text: &str) -> bool {
     false
 }
 
+// ---------------------------------------------------------------------------
+// Strict-mode preprocessing (D-09).
+//
+// Typora's Markdown settings, as measured in R5: "Strict
+// mode" on requires a space after heading markers; with it
+// off, `#Title` parses as a heading, but `-item` / `1.item`
+// are still not lists. "Unicode punctuation" on still
+// leaves fullwidth syntax punctuation (＃＊－＞［］（）…)
+// literal, so it rewrites nothing. Non-strict heading
+// spacing is a source rewrite before the real parse, with
+// every output byte mapped back to its original offset so
+// block/span source ranges and `source` text stay in
+// original coordinates. Fenced code, display math and YAML
+// front matter are left untouched.
+// ---------------------------------------------------------------------------
+
+fn needs_syntax_rewrite(ext: &Extensions) -> bool {
+    !ext.strict
+}
+
+/// Rewrite `text` for non-strict heading parsing.
+/// Returns the rewritten text and a map from each output byte
+/// offset to the original byte offset (plus a final sentinel
+/// for the end offset).
+fn rewrite_syntax(text: &str, ext: &Extensions) -> (String, Vec<usize>) {
+    // (char, original byte start)
+    let mut out: Vec<(char, usize)> = Vec::with_capacity(text.len());
+    let mut in_fence: Option<(char, usize)> = None; // (fence char, run)
+    let mut in_math = false;
+    let mut in_yaml = false;
+    let mut first_line = true;
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let line_end = text[offset..]
+            .find('\n')
+            .map(|i| offset + i)
+            .unwrap_or(text.len());
+        let line = &text[offset..line_end];
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let fence_probe: &str = trimmed;
+        let fence_run = |probe: &str| -> Option<(char, usize)> {
+            if indent > 3 {
+                return None;
+            }
+            let ch = probe.chars().next()?;
+            if ch != '`' && ch != '~' {
+                return None;
+            }
+            let run = probe.chars().take_while(|&c| c == ch).count();
+            (run >= 3).then_some((ch, run))
+        };
+        let mut verbatim = false;
+        if first_line && trimmed == "---" {
+            in_yaml = true;
+            verbatim = true;
+        } else if in_yaml {
+            verbatim = true;
+            if trimmed == "---" || trimmed == "..." {
+                in_yaml = false;
+            }
+        } else if let Some((fch, flen)) = in_fence {
+            verbatim = true;
+            if let Some((ch, run)) = fence_run(fence_probe) {
+                if ch == fch && run >= flen {
+                    in_fence = None;
+                }
+            }
+        } else if in_math {
+            verbatim = true;
+            if trimmed.starts_with("$$") {
+                in_math = false;
+            }
+        } else if let Some(f) = fence_run(fence_probe) {
+            in_fence = Some(f);
+        } else if trimmed.starts_with("$$") {
+            in_math = true;
+            verbatim = true;
+        }
+        first_line = false;
+        if verbatim {
+            for (b, c) in line.char_indices() {
+                out.push((c, offset + b));
+            }
+        } else {
+            rewrite_line(line, offset, ext, &mut out);
+        }
+        if line_end < text.len() {
+            out.push(('\n', line_end));
+            offset = line_end + 1;
+        } else {
+            offset = line_end;
+        }
+    }
+    let mut rewritten = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len() + 1);
+    for (c, orig) in out {
+        for _ in 0..c.len_utf8() {
+            map.push(orig);
+        }
+        rewritten.push(c);
+    }
+    map.push(text.len());
+    (rewritten, map)
+}
+
+fn rewrite_line(
+    line: &str,
+    offset: usize,
+    ext: &Extensions,
+    out: &mut Vec<(char, usize)>,
+) {
+    // (char, original byte start). Fullwidth syntax
+    // punctuation is never converted (D-09: Typora with
+    // Unicode punctuation on still shows it literally).
+    let mut chars: Vec<(char, usize)> = line
+        .char_indices()
+        .map(|(b, c)| (c, offset + b))
+        .collect();
+    // Non-strict marker spacing: find the marker position
+    // after indentation and quote prefixes, and insert a
+    // space after a heading marker glued to its content.
+    // List markers are deliberately excluded: Typora with
+    // strict off still does not parse `-item` as a list.
+    if !ext.strict {
+        let mut p = 0usize;
+        while p < chars.len() && chars[p].0 == ' ' && p < 4 {
+            p += 1;
+        }
+        // Quote prefixes: `>`, `>>`, `> >` (space optional in
+        // either mode; only the inner marker needs help).
+        loop {
+            let mut q = p;
+            while q < chars.len() && chars[q].0 == ' ' {
+                q += 1;
+            }
+            if q < chars.len() && chars[q].0 == '>' {
+                p = q + 1;
+                if p < chars.len() && chars[p].0 == ' ' {
+                    p += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(pos) = nonstrict_insert_pos(&chars, p) {
+            let orig = chars[pos].1;
+            chars.insert(pos, (' ', orig));
+        }
+    }
+    out.extend(chars);
+}
+
+/// Index in `chars` where a space must be inserted so a glued
+/// heading marker at `p` parses, or `None`.
+fn nonstrict_insert_pos(chars: &[(char, usize)], p: usize) -> Option<usize> {
+    let at = |i: usize| chars.get(i).map(|&(c, _)| c);
+    if at(p)? != '#' {
+        return None;
+    }
+    let mut n = 0usize;
+    while at(p + n) == Some('#') {
+        n += 1;
+    }
+    // `#Title` yes; `#######x` (7+), `# Title` and a bare
+    // `#` no. `-item` / `1.item` never (D-09, see above).
+    let glued = matches!(at(p + n), Some(c) if c != ' ' && c != '\t' && c != '#');
+    (n <= 6 && glued).then_some(p + n)
+}
+
+/// Map every source offset in a document parsed from rewritten
+/// text back to original coordinates, restoring block sources.
+fn remap_rewritten(doc: &mut ParsedDoc, original: &str, map: &[usize]) {
+    fn at(map: &[usize], pos: usize) -> usize {
+        map.get(pos).copied().unwrap_or_else(|| *map.last().unwrap_or(&0))
+    }
+    fn spans(spans: &mut [InlineSpan], map: &[usize]) {
+        for span in spans {
+            span.source_start = at(map, span.source_start);
+            span.source_end = at(map, span.source_end);
+        }
+    }
+    fn remap_block(block: &mut Block, original: &str, map: &[usize]) {
+        block.source_start = at(map, block.source_start);
+        block.source_end = at(map, block.source_end);
+        if block.source_start <= block.source_end
+            && block.source_end <= original.len()
+        {
+            block.source =
+                original[block.source_start..block.source_end].to_string();
+        }
+        spans(&mut block.spans, map);
+        for child in &mut block.children {
+            remap_block(child, original, map);
+        }
+        for item in &mut block.items {
+            item.source_start = at(map, item.source_start);
+            item.source_end = at(map, item.source_end);
+            spans(&mut item.spans, map);
+            for child in &mut item.children {
+                remap_block(child, original, map);
+            }
+        }
+        for row in &mut block.rows {
+            for cell in row {
+                spans(cell, map);
+            }
+        }
+    }
+    for b in &mut doc.blocks {
+        remap_block(b, original, map);
+    }
+    for h in &mut doc.headings {
+        h.source_start = at(map, h.source_start);
+    }
+    for f in &mut doc.footnotes {
+        f.source_start = at(map, f.source_start);
+        spans(&mut f.spans, map);
+    }
+}
+
 pub fn parse(text: &str, ext: &Extensions) -> ParsedDoc {
+    if needs_syntax_rewrite(ext) {
+        let (rewritten, map) = rewrite_syntax(text, ext);
+        let neutral = Extensions { strict: true, unicode_punct: false, ..*ext };
+        let mut doc = parse(&rewritten, &neutral);
+        remap_rewritten(&mut doc, text, &map);
+        return doc;
+    }
     // Document-level TeX state (macros / labels / equation
     // numbering) is order-dependent across the whole document, so
     // documents using it take the single-threaded path.
@@ -6533,6 +7029,13 @@ fn split_unclosed_inert_html_inner(
 }
 
 pub fn parse_single(text: &str, ext: &Extensions) -> ParsedDoc {
+    if needs_syntax_rewrite(ext) {
+        let (rewritten, map) = rewrite_syntax(text, ext);
+        let neutral = Extensions { strict: true, unicode_punct: false, ..*ext };
+        let mut doc = parse_single_impl(&rewritten, &neutral, true);
+        remap_rewritten(&mut doc, text, &map);
+        return doc;
+    }
     parse_single_impl(text, ext, true)
 }
 
@@ -6554,7 +7057,7 @@ pub(crate) fn parse_single_impl(
     let processed;
     let mut currency_placeholder = None;
     let text: &str = if ext.inline_math {
-        let (cow, ph) = preprocess_math_delimiters(&guarded);
+        let (cow, ph) = preprocess_math_delimiters(&guarded, ext);
         processed = cow;
         currency_placeholder = ph;
         &processed
@@ -6610,6 +7113,9 @@ pub(crate) fn parse_single_impl(
     if ext.inline_math {
         apply_document_tex(&mut blocks, &mut acc.footnotes);
     }
+    if ext.physics {
+        walk_math_tex(&mut blocks, &mut |t| *t = expand_physics(t));
+    }
     let mut doc = ParsedDoc {
         blocks,
         headings: acc.headings,
@@ -6646,11 +7152,60 @@ pub struct HtmlExportOptions {
     pub lang: String,
     /// Emit a responsive viewport meta tag.
     pub viewport: bool,
+    /// Render math as inline SVG instead of MathML
+    /// (Typora's plain-HTML "Use SVG"; default MathML,
+    /// which is what styled export and the library default
+    /// have always emitted). The app sets this only on the
+    /// plain-HTML paths (copy / export without styles)
+    /// when the setting says SVG (R7 review P1-2).
+    pub math_svg: bool,
+    /// Auto-number display equations `(1)`, `(2)`, … in
+    /// document order (Typora's Math auto-numbering).
+    /// Equations carrying their own `\tag` / `\notag` or a
+    /// numbered `align` environment are not renumbered and
+    /// do not consume a number.
+    pub math_auto_number: bool,
 }
 
 impl Default for HtmlExportOptions {
     fn default() -> Self {
-        Self { sanitize_html: true, lang: "en".to_string(), viewport: true }
+        Self {
+            sanitize_html: true,
+            lang: "en".to_string(),
+            viewport: true,
+            math_svg: false,
+            math_auto_number: false,
+        }
+    }
+}
+
+/// Per-render HTML context threaded through the block/span
+/// renderers (the equation counter needs interior
+/// mutability: numbering follows document order through
+/// nested quote/list/callout children).
+struct HtmlRenderCtx {
+    sanitize: bool,
+    math_svg: bool,
+    math_auto_number: bool,
+    eq_counter: std::cell::Cell<usize>,
+}
+
+impl HtmlRenderCtx {
+    fn from_options(opts: &HtmlExportOptions) -> Self {
+        HtmlRenderCtx {
+            sanitize: opts.sanitize_html,
+            math_svg: opts.math_svg,
+            math_auto_number: opts.math_auto_number,
+            eq_counter: std::cell::Cell::new(0),
+        }
+    }
+    /// Render one parsed formula in the configured format.
+    fn math_html(&self, doc: &crate::tex::TexDoc) -> String {
+        if self.math_svg {
+            crate::tex::tex_to_svg(doc)
+        } else {
+            crate::tex::tex_to_mathml(doc)
+        }
     }
 }
 
@@ -6663,7 +7218,7 @@ pub fn render_html_body_with_options(
     // HTML runs larger than the source (tags per block/span);
     // pre-size to avoid grow-copying a multi-MB body.
     let mut out = String::with_capacity(text.len() + text.len() / 2);
-    render_blocks_html(&doc, opts.sanitize_html, &mut out);
+    render_blocks_html(&doc, &HtmlRenderCtx::from_options(opts), &mut out);
     out
 }
 
@@ -6675,7 +7230,7 @@ pub fn parse_inline_fragment(text: &str, ext: &Extensions) -> Vec<InlineSpan> {
     let processed;
     let mut currency_placeholder = None;
     let text: &str = if ext.inline_math {
-        let (cow, ph) = preprocess_math_delimiters(text);
+        let (cow, ph) = preprocess_math_delimiters(text, ext);
         processed = cow;
         currency_placeholder = ph;
         &processed
@@ -6694,10 +7249,17 @@ pub fn parse_inline_fragment(text: &str, ext: &Extensions) -> Vec<InlineSpan> {
     if currency_placeholder.is_some() {
         fix_placeholder_spans(&mut spans, None, currency_placeholder);
     }
+    if ext.physics {
+        for span in &mut spans {
+            if span.math {
+                span.text = expand_physics(&span.text);
+            }
+        }
+    }
     spans
 }
 
-fn render_blocks_html(doc: &ParsedDoc, sanitize: bool, out: &mut String) {
+fn render_blocks_html(doc: &ParsedDoc, ctx: &HtmlRenderCtx, out: &mut String) {
     // Heading anchors assigned once (deduplicated) so heading `id`s
     // and `[toc]` links always agree.
     let anchors = heading_anchors(&doc.headings);
@@ -6712,7 +7274,7 @@ fn render_blocks_html(doc: &ParsedDoc, sanitize: bool, out: &mut String) {
         if matches!(block.kind, BlockKind::FootnoteDef { .. }) {
             continue;
         }
-        render_block_html(doc, block, &anchor_of, &anchors, sanitize, out);
+        render_block_html(doc, block, &anchor_of, &anchors, ctx, out);
     }
     if !doc.footnotes.is_empty() {
         out.push_str("<div class=\"footnotes\">\n<hr>\n<ol>\n");
@@ -6741,11 +7303,11 @@ fn render_blocks_html(doc: &ParsedDoc, sanitize: bool, out: &mut String) {
             if paras.len() > 1 {
                 for p in &paras {
                     out.push_str("<p>");
-                    render_spans_html(p, sanitize, out);
+                    render_spans_html(p, ctx, out);
                     out.push_str("</p>");
                 }
             } else {
-                render_spans_html(&fnote.spans, sanitize, out);
+                render_spans_html(&fnote.spans, ctx, out);
             }
             out.push_str("</li>\n");
         }
@@ -6800,13 +7362,13 @@ fn render_block_html(
     block: &Block,
     anchor_of: &std::collections::HashMap<usize, &str>,
     anchors: &[String],
-    sanitize: bool,
+    ctx: &HtmlRenderCtx,
     out: &mut String,
 ) {
     match &block.kind {
         BlockKind::Paragraph => {
             out.push_str("<p>");
-            render_spans_html(&block.spans, sanitize, out);
+            render_spans_html(&block.spans, ctx, out);
             out.push_str("</p>\n");
         }
         BlockKind::Heading(level) => {
@@ -6822,7 +7384,7 @@ fn render_block_html(
             }
             escape_html_into(&anchor, out);
             out.push_str("\">");
-            render_spans_html(&block.spans, sanitize, out);
+            render_spans_html(&block.spans, ctx, out);
             {
                 use std::fmt::Write as _;
                 let _ = write!(out, "</h{level}>\n");
@@ -6831,11 +7393,11 @@ fn render_block_html(
         BlockKind::BlockQuote => {
             out.push_str("<blockquote>\n");
             for child in &block.children {
-                render_block_html(doc, child, anchor_of, anchors, sanitize, out);
+                render_block_html(doc, child, anchor_of, anchors, ctx, out);
             }
             if block.children.is_empty() {
                 out.push_str("<p>");
-                render_spans_html(&block.spans, sanitize, out);
+                render_spans_html(&block.spans, ctx, out);
                 out.push_str("</p>\n");
             }
             out.push_str("</blockquote>\n");
@@ -6853,10 +7415,17 @@ fn render_block_html(
                     highlight: true,
                     diagrams: false,
                     callouts: false,
+                    autolink: true,
+                    strict: true,
+                    unicode_punct: false,
+                    latex_delimiters: true,
+                    code_block_math: true,
+                    physics: false,
+                    legacy_inline_math: false,
                 };
                 let spans = parse_inline_fragment(shown_title, &ext);
                 let mut h = String::new();
-                render_spans_html(&spans, sanitize, &mut h);
+                render_spans_html(&spans, ctx, &mut h);
                 h
             };
             match fold {
@@ -6881,11 +7450,11 @@ fn render_block_html(
                 }
             }
             for child in &block.children {
-                render_block_html(doc, child, anchor_of, anchors, sanitize, out);
+                render_block_html(doc, child, anchor_of, anchors, ctx, out);
             }
             if block.children.is_empty() {
                 out.push_str("<p>");
-                render_spans_html(&block.spans, sanitize, out);
+                render_spans_html(&block.spans, ctx, out);
                 out.push_str("</p>\n");
             }
             out.push_str(if fold.is_some() {
@@ -6914,13 +7483,13 @@ fn render_block_html(
                         out.push_str("<input disabled type=\"checkbox\"> ");
                     }
                 }
-                render_spans_html(&item.spans, sanitize, out);
+                render_spans_html(&item.spans, ctx, out);
                 if block.loose && !item.spans.is_empty() {
                     out.push_str("</p>");
                 }
                 for child in &item.children {
                     out.push('\n');
-                    render_block_html(doc, child, anchor_of, anchors, sanitize, out);
+                    render_block_html(doc, child, anchor_of, anchors, ctx, out);
                 }
                 out.push_str("</li>\n");
             }
@@ -6982,7 +7551,7 @@ fn render_block_html(
                     out.push_str(" style=\"text-align: ");
                     out.push_str(align);
                     out.push_str("\">");
-                    render_spans_html(cell, sanitize, out);
+                    render_spans_html(cell, ctx, out);
                     out.push_str("</");
                     out.push_str(tag);
                     out.push('>');
@@ -7018,7 +7587,7 @@ fn render_block_html(
             // attributes in the document must not execute in the
             // exported file. Legitimate markup is preserved by
             // the allow-list sanitiser.
-            if sanitize {
+            if ctx.sanitize {
                 out.push_str(&sanitize_raw_html(&block.source));
             } else {
                 out.push_str(&block.source);
@@ -7054,7 +7623,7 @@ fn render_block_html(
                 }
                 for term in &block.items[idx..group_end] {
                     out.push_str("<dt>");
-                    render_spans_html(&term.spans, sanitize, out);
+                    render_spans_html(&term.spans, ctx, out);
                     out.push_str("</dt>\n");
                 }
                 idx = group_end;
@@ -7064,9 +7633,9 @@ fn render_block_html(
                 for child in &item.children {
                     out.push_str("<dd>");
                     if matches!(child.kind, BlockKind::Paragraph) {
-                        render_spans_html(&child.spans, sanitize, out);
+                        render_spans_html(&child.spans, ctx, out);
                     } else {
-                        render_block_html(doc, child, anchor_of, anchors, sanitize, out);
+                        render_block_html(doc, child, anchor_of, anchors, ctx, out);
                     }
                     out.push_str("</dd>\n");
                 }
@@ -7076,7 +7645,29 @@ fn render_block_html(
         BlockKind::Math { tex } => {
             out.push_str("<div class=\"math-display\">");
             match crate::tex::parse_tex(tex) {
-                Ok(doc) => out.push_str(&crate::tex::tex_to_mathml(&doc)),
+                Ok(doc) => {
+                    out.push_str(&ctx.math_html(&doc));
+                    // Auto-numbering (R7 review P1-2): skip
+                    // equations with their own \tag/\notag or
+                    // a numbered align environment (those
+                    // already show numbers); they do not
+                    // consume a counter value either.
+                    let own_number = doc.nodes.iter().any(|n| {
+                        matches!(
+                            n,
+                            crate::tex::TexNode::Tag(_)
+                                | crate::tex::TexNode::NoTag
+                                | crate::tex::TexNode::Align { numbered: true, .. }
+                        )
+                    });
+                    if ctx.math_auto_number && !own_number {
+                        let n = ctx.eq_counter.get() + 1;
+                        ctx.eq_counter.set(n);
+                        out.push_str(&format!(
+                            "<span class=\"math-number\" style=\"float:right\">({n})</span>"
+                        ));
+                    }
+                }
                 Err(_) => out.push_str(&escape_html(&format!("$${}$$", tex))),
             }
             out.push_str("</div>\n");
@@ -7084,10 +7675,10 @@ fn render_block_html(
     }
 }
 
-fn render_spans_html(spans: &[InlineSpan], sanitize: bool, out: &mut String) {
+fn render_spans_html(spans: &[InlineSpan], ctx: &HtmlRenderCtx, out: &mut String) {
     for span in spans {
         if let Some(raw) = &span.raw_html {
-            if !sanitize {
+            if !ctx.sanitize {
                 out.push_str(raw);
             }
             continue;
@@ -7096,7 +7687,7 @@ fn render_spans_html(spans: &[InlineSpan], sanitize: bool, out: &mut String) {
             // Markdown image destinations are document-controlled:
             // a `data:text/html` / `javascript:` src must not reach
             // the exported file. Rejected images render as alt text.
-            let src_opt = if sanitize {
+            let src_opt = if ctx.sanitize {
                 sanitize_html_url(&img.url, true)
             } else {
                 Some(img.url.clone())
@@ -7135,7 +7726,7 @@ fn render_spans_html(spans: &[InlineSpan], sanitize: bool, out: &mut String) {
             let tag = format!("<img {}>", attrs);
             // Linked image (badge): keep the wrapping link (and
             // its title).
-            match span.link.as_deref().and_then(|u| sanitize_link_url(u, sanitize)) {
+            match span.link.as_deref().and_then(|u| sanitize_link_url(u, ctx.sanitize)) {
                 Some(url) => {
                     let title_attr = match &span.link_title {
                         Some(t) => format!(" title=\"{}\"", escape_html(t)),
@@ -7154,7 +7745,7 @@ fn render_spans_html(spans: &[InlineSpan], sanitize: bool, out: &mut String) {
         }
         if span.math {
             match crate::tex::parse_tex(&span.text) {
-                Ok(doc) => out.push_str(&crate::tex::tex_to_mathml(&doc)),
+                Ok(doc) => out.push_str(&ctx.math_html(&doc)),
                 Err(_) => out.push_str(&escape_html(&format!("${}$", span.text))),
             }
             continue;
@@ -7179,7 +7770,7 @@ fn render_spans_html(spans: &[InlineSpan], sanitize: bool, out: &mut String) {
         let safe_link = span
             .link
             .as_deref()
-            .and_then(|u| sanitize_link_url(u, sanitize));
+            .and_then(|u| sanitize_link_url(u, ctx.sanitize));
         if let Some(url) = &safe_link {
             if url.starts_with("#fn-") {
                 out.push_str("<sup><a class=\"footnote-reference\" href=\"");
@@ -7309,7 +7900,7 @@ pub fn export_html_with_options(
         None => String::new(),
     };
     let mut body = String::with_capacity(text.len() + text.len() / 2);
-    render_blocks_html(&doc, opts.sanitize_html, &mut body);
+    render_blocks_html(&doc, &HtmlRenderCtx::from_options(opts), &mut body);
     let lang = doc
         .front_matter
         .lang
@@ -8319,6 +8910,12 @@ mod tests {
         assert_eq!(found[1].1, "https://www.a.io/x");
         // No boundary / no TLD / bare host without dot: not links.
         assert!(find_autolinks("xwww.example.com ahttps://x.io www.example http://nodot").is_empty());
+        // Autolink switch off: bare URL stays plain text.
+        let off = Extensions { autolink: false, ..Default::default() };
+        let doc = parse("see https://example.org now\n", &off);
+        assert!(doc.blocks[0].spans.iter().all(|sp| sp.link.is_none()));
+        let doc = parse("see https://example.org now\n", &Extensions::default());
+        assert!(doc.blocks[0].spans.iter().any(|sp| sp.link.is_some()));
         assert!(find_autolinks("mail a@b or a@.io or @x.io").is_empty());
         // Code spans and explicit link text never autolink inside.
         let doc = parse(
@@ -8450,6 +9047,36 @@ mod tests {
     }
 
     #[test]
+    fn html_math_svg_and_auto_number_options() {
+        // R7 review P1-2: plain-HTML math format and
+        // auto-numbering are wired through HtmlExportOptions.
+        let ext = Extensions { inline_math: true, ..Extensions::all_enabled() };
+        let text = "inline $x^2$ here\n\n$$a+b$$\n\n$$c+d \\tag{*}$$\n\n$$e+f$$\n";
+        // Default: MathML, no numbers.
+        let html = render_html_body(text, &ext);
+        assert!(html.contains("<math"), "{html}");
+        assert!(!html.contains("math-number"), "{html}");
+        // SVG + numbering: no MathML, (1) then (2) — the
+        // tagged equation shows its tag and consumes no number.
+        let opts = HtmlExportOptions {
+            math_svg: true,
+            math_auto_number: true,
+            ..Default::default()
+        };
+        let html = render_html_body_with_options(text, &ext, &opts);
+        assert!(html.contains("<svg "), "{html}");
+        assert!(!html.contains("<math"), "{html}");
+        let one = html.find(">(1)</span>").expect("first number");
+        let two = html.find(">(2)</span>").expect("second number");
+        assert!(one < two, "{html}");
+        assert!(!html.contains(">(3)</span>"), "{html}");
+        // MathML + numbering keeps MathML and still numbers.
+        let opts = HtmlExportOptions { math_auto_number: true, ..Default::default() };
+        let html = render_html_body_with_options(text, &ext, &opts);
+        assert!(html.contains("<math") && html.contains(">(2)</span>"), "{html}");
+    }
+
+    #[test]
     fn links_and_images() {
         let doc = parse(
             "a [link](https://x.io) and ![alt](img.png) end\n",
@@ -8537,6 +9164,57 @@ mod tests {
         );
         let alt = &doc.blocks[0].spans[0].image.as_ref().unwrap().alt;
         assert_eq!(alt, "my pic ] x");
+    }
+
+    #[test]
+    fn math_section_switches() {
+        // R7 D-23: LaTeX delimiters off -> \\(x\\) literal.
+        let mut ext = Extensions { inline_math: true, ..Default::default() };
+        let doc = parse("a \\(x+y\\) b\n", &ext);
+        assert!(doc.blocks[0].spans.iter().any(|sp| sp.math), "{:?}", doc.blocks[0].spans);
+        ext.latex_delimiters = false;
+        let doc = parse("a \\(x+y\\) b\n", &ext);
+        assert!(!doc.blocks[0].spans.iter().any(|sp| sp.math), "{:?}", doc.blocks[0].spans);
+        // Code Block Math on/off. The parser-level default is
+        // off (two-layer defaults, R7 review P1-1); new
+        // installs get it on via `all_enabled`.
+        let mut ext = Extensions::default();
+        assert!(!ext.code_block_math, "legacy/parser default off");
+        assert!(Extensions::all_enabled().code_block_math, "new-install on");
+        ext.code_block_math = true;
+        let doc = parse("```math\nx + y\n```\n", &ext);
+        assert!(matches!(&doc.blocks[0].kind, BlockKind::Math { tex } if tex == "x + y"), "{:?}", doc.blocks[0].kind);
+        ext.code_block_math = false;
+        let doc = parse("```math\nx + y\n```\n", &ext);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::CodeBlock { .. }));
+        // ```math inside a blockquote: the container prefix
+        // must not leak into the TeX (R7 review).
+        ext.code_block_math = true;
+        let doc = parse("> ```math\n> x^2 + y^2\n>\n> = z^2\n> ```\n", &ext);
+        let quoted = &doc.blocks[0].children[0];
+        assert!(
+            matches!(&quoted.kind, BlockKind::Math { tex } if tex == "x^2 + y^2\n\n= z^2"),
+            "{:?}",
+            quoted.kind
+        );
+        // Nested quote strips both levels; a top-level fence
+        // keeps TeX lines that start with `>`.
+        assert_eq!(fence_body("> > ```math\n> > a+b\n> > ```"), "a+b");
+        assert_eq!(fence_body("```math\n> x\n```"), "> x");
+        // Physics macros expand only when on.
+        let mut ext = Extensions { inline_math: true, ..Default::default() };
+        let doc = parse("$\\qty{3}{m}$\n", &ext);
+        assert!(doc.blocks[0].spans.iter().any(|sp| sp.math && sp.text.contains("qty")));
+        ext.physics = true;
+        let doc = parse("$\\qty{3}{m}$ and $\\abs{x}$\n", &ext);
+        let texts: Vec<&str> = doc.blocks[0].spans.iter().filter(|sp| sp.math).map(|sp| sp.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains("mathrm{m}")), "{texts:?}");
+        assert!(texts.iter().any(|t| *t == "|x|"), "{texts:?}");
+        // Legacy inline parser allows `$ x $`.
+        let mut ext = Extensions { inline_math: true, ..Default::default() };
+        ext.legacy_inline_math = true;
+        let doc = parse("a $ x + y $ b\n", &ext);
+        assert!(doc.blocks[0].spans.iter().any(|sp| sp.math && sp.text.trim() == "x + y"), "{:?}", doc.blocks[0].spans);
     }
 
     #[test]
@@ -9802,6 +10480,155 @@ mod v15_syntax_tests {
     }
 
     #[test]
+    fn strict_mode_off_allows_glued_heading_only() {
+        // D-09, Typora measured in R5: strict on, `#tag` is
+        // plain text and `-item` is not a list; strict off,
+        // `#tag` becomes a heading but `-item` is STILL not
+        // a list. Ordered markers behave like bullets.
+        let strict = Extensions::default();
+        assert!(strict.strict);
+        let doc = parse("#Title
+
+-item
+
+1.item
+", &strict);
+        assert!(
+            doc.blocks
+                .iter()
+                .all(|b| matches!(b.kind, BlockKind::Paragraph)),
+            "strict: glued markers are paragraphs: {:?}",
+            doc.blocks.iter().map(|b| &b.kind).collect::<Vec<_>>()
+        );
+        let loose = Extensions { strict: false, ..Default::default() };
+        let src = "#Title
+
+-item one
+-two
+
+1.first
+2.second
+
++plus
+
+> #Quoted
+
+**bold** start
+
+---
+
+```
+#not a heading
+-item
+```
+";
+        let doc = parse(src, &loose);
+        let kinds: Vec<String> = doc
+            .blocks
+            .iter()
+            .map(|b| format!("{:?}", b.kind))
+            .collect();
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Heading(1)), "{kinds:?}");
+        assert_eq!(doc.blocks[0].source, "#Title", "source stays original");
+        assert_eq!(doc.blocks[0].spans[0].text, "Title");
+        // Glued bullet / ordered / plus markers stay paragraphs
+        // even with strict off (the R5 narrowing).
+        for i in 1..=3 {
+            assert!(
+                matches!(doc.blocks[i].kind, BlockKind::Paragraph),
+                "block {i} must not be a list: {kinds:?}"
+            );
+        }
+        assert!(
+            matches!(doc.blocks[4].kind, BlockKind::BlockQuote),
+            "{kinds:?}"
+        );
+        // Bold paragraph and thematic break are not list items.
+        assert!(
+            matches!(doc.blocks[5].kind, BlockKind::Paragraph),
+            "{kinds:?}"
+        );
+        assert!(matches!(doc.blocks[6].kind, BlockKind::Hr), "{kinds:?}");
+        // Fenced code is untouched.
+        let code = doc.blocks.last().unwrap();
+        assert!(
+            matches!(code.kind, BlockKind::CodeBlock { .. }),
+            "{kinds:?}"
+        );
+        assert!(code.source.contains("#not a heading"), "{}", code.source);
+        // Span offsets are original coordinates.
+        let title = &doc.blocks[0].spans[0];
+        assert_eq!(&src[title.source_start..title.source_end], "Title");
+        // Spaced markers still parse as lists with strict off.
+        let doc = parse("- one
+- two
+
+1. first
+", &loose);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::List { .. }));
+        assert!(matches!(doc.blocks[1].kind, BlockKind::List { .. }));
+    }
+
+    #[test]
+    fn unicode_punctuation_keeps_fullwidth_literal() {
+        // D-09, Typora measured in R5: with Unicode
+        // punctuation ON, fullwidth syntax is still literal
+        // text (heading/bold/quote/list/link all unparsed),
+        // exactly as with it off.
+        let src = "＃ Fullwidth Heading
+
+－ one
+－ two
+
+＞ quoted
+
+A ＊＊boldfw＊＊ and ［linkfw］（https://example.com）。
+
+＃tag
+
+＊ item
+
+＋ item
+
+１． one
+";
+        for on in [false, true] {
+            let ext = Extensions { unicode_punct: on, ..Default::default() };
+            let doc = parse(src, &ext);
+            let kinds: Vec<String> = doc
+                .blocks
+                .iter()
+                .map(|b| format!("{:?}", b.kind))
+                .collect();
+            assert!(
+                doc.blocks
+                    .iter()
+                    .all(|b| matches!(b.kind, BlockKind::Paragraph)),
+                "unicode_punct={on}: fullwidth stays literal: {kinds:?}"
+            );
+            assert!(
+                // (The bare ASCII URL inside the fullwidth
+                // parens may still autolink; the fullwidth
+                // link syntax itself must not.)
+                doc.blocks.iter().all(|b| b.spans.iter().all(|sp| !sp.bold
+                    && !(sp.text.contains("linkfw") && sp.link.is_some()))),
+                "unicode_punct={on}: no bold/link spans"
+            );
+            // Source text is preserved verbatim.
+            assert_eq!(doc.blocks[0].source, "＃ Fullwidth Heading");
+        }
+        // Combined with strict off, a glued fullwidth heading
+        // marker is still not a heading.
+        let ext = Extensions { strict: false, unicode_punct: true, ..Default::default() };
+        let doc = parse("＃Title
+
+#Title
+", &ext);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph));
+        assert!(matches!(doc.blocks[1].kind, BlockKind::Heading(1)));
+    }
+
+    #[test]
     fn definition_list_requires_space_after_colon_and_adjacent_term() {
         // `:smile:` after a paragraph line is an emoji line, not a
         // definition (Pandoc/PHP-Markdown-Extra require `: `).
@@ -10127,6 +10954,13 @@ mod v17b_tests {
             highlight: true,
             diagrams: true,
             callouts: true,
+            autolink: true,
+            strict: true,
+            unicode_punct: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            physics: false,
+            legacy_inline_math: false,
         }
     }
 

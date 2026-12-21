@@ -35,7 +35,10 @@
 //!
 //! Files are read with plain `std::fs`; no CSS engine is involved.
 
-use crate::theme::{ThemeTokens, forest_theme, github_theme, night_theme, sepia_theme, slate_theme};
+use crate::theme::{
+    ThemeTokens, forest_theme, github_theme, newsprint_theme, night_theme, pixyll_theme,
+    sepia_theme, slate_theme, whitey_theme,
+};
 use egui::Color32;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -355,6 +358,12 @@ fn apply_tokens(mut theme: ThemeTokens, tokens: &HashMap<String, String>) -> The
     color(&mut theme, "quote_bg", |t, c| t.quote_bg = c);
     color(&mut theme, "selection", |t, c| t.selection = c);
     color(&mut theme, "highlight", |t, c| t.highlight = c);
+    color(&mut theme, "code_comment", |t, c| t.code_comment = c);
+    color(&mut theme, "code_keyword", |t, c| t.code_keyword = c);
+    color(&mut theme, "code_string", |t, c| t.code_string = c);
+    color(&mut theme, "code_number", |t, c| t.code_number = c);
+    color(&mut theme, "code_function", |t, c| t.code_function = c);
+    color(&mut theme, "code_builtin", |t, c| t.code_builtin = c);
     if let Some(dark) = tokens.get("dark") {
         theme.dark = dark.trim().eq_ignore_ascii_case("true");
     }
@@ -394,6 +403,7 @@ fn apply_tokens(mut theme: ThemeTokens, tokens: &HashMap<String, String>) -> The
             Some("monospace")
         } else if fam.contains("sans")
             || fam.contains("helvetica")
+            || fam.contains("open sans")
             || fam.contains("arial")
             || fam.contains("system-ui")
         {
@@ -401,6 +411,11 @@ fn apply_tokens(mut theme: ThemeTokens, tokens: &HashMap<String, String>) -> The
         } else if fam.contains("serif")
             || fam.contains("georgia")
             || fam.contains("times")
+            || fam.contains("merriweather")
+            || fam.contains("vollkorn")
+            || fam.contains("palatino")
+            || fam.contains("garamond")
+            || fam.contains("book antiqua")
         {
             Some("serif")
         } else {
@@ -452,7 +467,10 @@ pub fn load_user_theme(name: &str) -> Option<ThemeTokens> {
         .map(|s| s.trim())
         .unwrap_or("Github");
     let mut theme = match base.to_ascii_lowercase().as_str() {
+        "newsprint" => newsprint_theme(),
         "night" => night_theme(),
+        "pixyll" => pixyll_theme(),
+        "whitey" => whitey_theme(),
         "sepia" => sepia_theme(),
         "slate" => slate_theme(),
         "forest" => forest_theme(),
@@ -563,7 +581,7 @@ mod tests {
         // Bad values leave the slot alone.
         let t2 = parse_token_file("content_width: wide; font_size: huge;");
         let theme2 = apply_tokens(github_theme(), &t2);
-        assert_eq!(theme2.content_width, None);
+        assert_eq!(theme2.content_width, github_theme().content_width);
         assert_eq!(theme2.font_size, None);
     }
 

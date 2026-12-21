@@ -5551,6 +5551,10 @@ pub struct SeqPlacedParticipant {
     pub x: f32,
     /// Top of the participant box (below the title band, if any).
     pub y: f32,
+    /// Actor box size (Mermaid defaults ~150x65, wider for
+    /// long labels). The same box repeats at `SeqLayout::bottom_y`.
+    pub w: f32,
+    pub h: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5606,6 +5610,9 @@ pub struct SeqLayout {
     pub participants: Vec<SeqPlacedParticipant>,
     pub rows: Vec<SeqRow>,
     pub boxes: Vec<SeqPlacedBox>,
+    /// Top of the repeated actor boxes at the foot of the
+    /// lifelines (Mermaid draws the actor again at the bottom).
+    pub bottom_y: f32,
     pub width: f32,
     pub height: f32,
 }
@@ -11084,34 +11091,116 @@ fn parse_er(src: &str) -> Result<SceneDiagram, String> {
 // Flowchart layout
 // ---------------------------------------------------------------------------
 
-const FLOW_NODE_H: f32 = 44.0;
-const FLOW_DIAMOND_H: f32 = 64.0;
-const LAYER_GAP: f32 = 70.0;
-const NODE_GAP: f32 = 40.0;
+// Node geometry sampled against Mermaid's rendering (as shown
+// by Typora): rect nodes ~99x54 for short labels, decision
+// diamonds roughly square (~100x105), layer pitch ~185px and
+// same-layer pitch ~102px at the 15px label font.
+const FLOW_NODE_H: f32 = 54.0;
+const LAYER_GAP: f32 = 68.0;
+// R4 D-46: stacked flowchart nodes sit 50px apart in
+// Typora (fill height 155 vs our 149 at 44).
+const NODE_GAP: f32 = 50.0;
 const MARGIN: f32 = 20.0;
 
 fn flow_node_size(node: &FlowNode, measure: &dyn Fn(&str) -> f32) -> (f32, f32) {
     let lines: Vec<&str> = node.label.split('\n').collect();
     let text_w = lines.iter().map(|l| measure(l)).fold(0.0f32, f32::max);
+    if node.shape == FlowShape::Diamond {
+        // Mermaid diamonds are about as tall as wide; the label
+        // sits in the middle band, so width grows faster than
+        // the text.
+        let w = (text_w + 52.0).max(100.0);
+        let h = (w * 1.05).max(lines.len() as f32 * 36.0 + 40.0);
+        return (w, h);
+    }
     let extra = match node.shape {
-        FlowShape::Diamond | FlowShape::Hexagon | FlowShape::Parallelogram
+        FlowShape::Hexagon | FlowShape::Parallelogram
         | FlowShape::Trapezoid | FlowShape::Flag => 28.0,
         FlowShape::Circle | FlowShape::DoubleCircle | FlowShape::Cylinder => 36.0,
         _ => 0.0,
     };
-    let w = (text_w + 32.0 + extra).max(70.0);
-    let base_h = if node.shape == FlowShape::Diamond {
-        FLOW_DIAMOND_H
-    } else {
-        FLOW_NODE_H
-    };
-    let h = base_h.max(lines.len() as f32 * 18.0 + 16.0);
+    let w = (text_w + 60.0 + extra).max(96.0);
+    let h = FLOW_NODE_H.max(lines.len() as f32 * 18.0 + 28.0);
     (w, h)
 }
 
-/// Longest-path layer of `id` (0 = source layer). Cycles are broken by
-/// treating an edge back to a node already on the DFS stack as weight 0,
-/// i.e. by first-visit order.
+/// Predecessor map for longest-path layering with cycle back
+/// edges removed. A depth-first walk following edge direction
+/// (nodes in declaration order, edges in source order) marks
+/// every edge that points back to a node still on the DFS stack
+/// as a back edge; those edges do not constrain layering.
+///
+/// This matters for the canonical decision loop
+/// `A --> B{Ready?}; B -->|Yes| C; B -->|No| D; D --> B`:
+/// layering over all predecessors puts D *before* B (B's layer
+/// is pushed past D by the D --> B edge), inverting the Yes/No
+/// branches. Removing the back edge D --> B layers A, B, then
+/// C and D side by side, as Mermaid does.
+fn dag_preds<'a>(
+    order: impl Iterator<Item = &'a str>,
+    edges: impl Iterator<Item = (&'a str, &'a str)>,
+) -> HashMap<String, Vec<String>> {
+    let order: Vec<&str> = order.collect();
+    let edges: Vec<(&str, &str)> = edges.collect();
+    let mut succ: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, (from, _)) in edges.iter().enumerate() {
+        succ.entry(from).or_default().push(i);
+    }
+    // 0 = unvisited, 1 = on DFS stack, 2 = done.
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut back: HashSet<usize> = HashSet::new();
+    fn dfs<'a>(
+        id: &'a str,
+        edges: &[(&'a str, &'a str)],
+        succ: &HashMap<&'a str, Vec<usize>>,
+        state: &mut HashMap<&'a str, u8>,
+        back: &mut HashSet<usize>,
+    ) {
+        state.insert(id, 1);
+        if let Some(idxs) = succ.get(id) {
+            for &i in idxs {
+                let to = edges[i].1;
+                match state.get(to).copied().unwrap_or(0) {
+                    1 => {
+                        back.insert(i);
+                    }
+                    0 => dfs(to, edges, succ, state, back),
+                    _ => {}
+                }
+            }
+        }
+        state.insert(id, 2);
+    }
+    for id in &order {
+        if state.get(id).copied().unwrap_or(0) == 0 {
+            dfs(id, &edges, &succ, &mut state, &mut back);
+        }
+    }
+    // Nodes only reachable as edge endpoints (subgraph ids etc.)
+    // still need a DFS root so their cycles break the same way.
+    for (from, to) in &edges {
+        for id in [from, to] {
+            if state.get(id).copied().unwrap_or(0) == 0 {
+                dfs(id, &edges, &succ, &mut state, &mut back);
+            }
+        }
+    }
+    let mut preds: HashMap<String, Vec<String>> = HashMap::new();
+    for id in &order {
+        preds.entry(id.to_string()).or_default();
+    }
+    for (i, (from, to)) in edges.iter().enumerate() {
+        preds.entry(from.to_string()).or_default();
+        let entry = preds.entry(to.to_string()).or_default();
+        if !back.contains(&i) {
+            entry.push(from.to_string());
+        }
+    }
+    preds
+}
+
+/// Longest-path layer of `id` (0 = source layer) over the DAG
+/// predecessor map from `dag_preds`.
 fn layer_of(
     id: &str,
     preds: &HashMap<String, Vec<String>>,
@@ -11160,6 +11249,55 @@ fn flow_edge_points(
             (bx, by),
         ];
     }
+    // Back edge (cycle return, e.g. Fix --> Ready?): the target
+    // sits in an earlier layer, so the normal forward routing
+    // would fold back across both nodes. Route around the
+    // outside instead — under the nodes for LR/RL, beside them
+    // for TD/BT — ending at the target's outer vertex, the way
+    // Mermaid draws the return arrow.
+    let from_cx = from.x + from.w / 2.0;
+    let to_cx = to.x + to.w / 2.0;
+    let from_cy = from.y + from.h / 2.0;
+    let to_cy = to.y + to.h / 2.0;
+    match dir {
+        FlowDir::LR if to_cx <= from_cx => {
+            // Diagonal return under the nodes, ending at the
+            // target's lower-right border (R3 D-46).
+            let below = (from.y + from.h).max(to.y + to.h) + 16.0;
+            return vec![
+                (from.x, from_cy + from.h * 0.25),
+                ((from.x + to_cx) / 2.0, below),
+                (to.x + to.w * 0.78, to.y + to.h * 0.82),
+            ];
+        }
+        FlowDir::RL if to_cx >= from_cx => {
+            let below = (from.y + from.h).max(to.y + to.h) + 16.0;
+            return vec![
+                (from.x + from.w, from_cy + from.h * 0.25),
+                ((from.x + from.w + to_cx) / 2.0, below),
+                (to.x + to.w * 0.22, to.y + to.h * 0.82),
+            ];
+        }
+        FlowDir::TD | FlowDir::TB if to_cy <= from_cy => {
+            let side = (from.x + from.w).max(to.x + to.w) + 24.0;
+            return vec![
+                (from.x + from.w, from_cy),
+                (side, from_cy),
+                (side, to_cy),
+                (to.x + to.w, to_cy),
+            ];
+        }
+        FlowDir::BT if to_cy >= from_cy => {
+            let side = (from.x + from.w).max(to.x + to.w) + 24.0;
+            return vec![
+                (from.x + from.w, from_cy),
+                (side, from_cy),
+                (side, to_cy),
+                (to.x + to.w, to_cy),
+            ];
+        }
+        _ => {}
+    }
     let (start, end): ((f32, f32), (f32, f32)) = match dir {
         FlowDir::TD | FlowDir::TB => (
             (from.x + from.w / 2.0, from.y + from.h),
@@ -11178,24 +11316,11 @@ fn flow_edge_points(
             (to.x + to.w, to.y + to.h / 2.0),
         ),
     };
-    match dir {
-        FlowDir::TD | FlowDir::TB | FlowDir::BT => {
-            if (start.0 - end.0).abs() < 0.01 {
-                vec![start, end]
-            } else {
-                let mid_y = (start.1 + end.1) / 2.0;
-                vec![start, (start.0, mid_y), (end.0, mid_y), end]
-            }
-        }
-        FlowDir::LR | FlowDir::RL => {
-            if (start.1 - end.1).abs() < 0.01 {
-                vec![start, end]
-            } else {
-                let mid_x = (start.0 + end.0) / 2.0;
-                vec![start, (mid_x, start.1), (mid_x, end.1), end]
-            }
-        }
-    }
+    // Mermaid draws forward edges as (near-)straight
+    // diagonals between node borders, not orthogonal
+    // elbows (R3 D-46).
+    let _ = dir;
+    vec![start, end]
 }
 
 pub fn layout_flowchart(d: &FlowDiagram, measure: &dyn Fn(&str) -> f32) -> FlowLayout {
@@ -11216,15 +11341,12 @@ pub fn layout_flowchart(d: &FlowDiagram, measure: &dyn Fn(&str) -> f32) -> FlowL
     for n in &d.nodes {
         sizes.insert(n.id.clone(), flow_node_size(n, measure));
     }
-    // Predecessors for longest-path layering.
-    let mut preds: HashMap<String, Vec<String>> = HashMap::new();
-    for n in &d.nodes {
-        preds.entry(n.id.clone()).or_default();
-    }
-    for e in &d.edges {
-        preds.entry(e.to.clone()).or_default().push(e.from.clone());
-        preds.entry(e.from.clone()).or_default();
-    }
+    // Predecessors for longest-path layering (back edges of
+    // cycles removed, so decision loops keep their semantics).
+    let preds = dag_preds(
+        d.nodes.iter().map(|n| n.id.as_str()),
+        d.edges.iter().map(|e| (e.from.as_str(), e.to.as_str())),
+    );
     let mut memo: HashMap<String, usize> = HashMap::new();
     let mut visiting: HashSet<String> = HashSet::new();
     let mut layers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -11501,6 +11623,14 @@ pub fn layout_flowchart(d: &FlowDiagram, measure: &dyn Fn(&str) -> f32) -> FlowL
         width: total_w + MARGIN * 2.0,
         height: total_h + MARGIN * 2.0,
     };
+    // Back-edge routes run outside the node bounding box; grow
+    // the canvas so the return arrow is never clipped.
+    for e in &layout.edges {
+        for pt in &e.points {
+            layout.width = layout.width.max(pt.0 + 12.0);
+            layout.height = layout.height.max(pt.1 + 12.0);
+        }
+    }
     if layout.title.is_some() {
         for n in &mut layout.nodes {
             n.y += 34.0;
@@ -11552,7 +11682,8 @@ fn seq_flatten(
                     text,
                     kind: m.kind,
                 });
-                *y += 36.0;
+                // Message pitch 56px (label above arrow, R4).
+                *y += 56.0;
             }
             SeqItem::Note { over, text } => {
                 if over.is_empty() {
@@ -11566,11 +11697,11 @@ fn seq_flatten(
                 rows.push(SeqRow::Note {
                     from,
                     to,
-                    y: *y,
+                    y: *y - 22.0,
                     h: 44.0,
                     text: text.clone(),
                 });
-                *y += 44.0;
+                *y += 60.0;
             }
             SeqItem::Activate(id) => {
                 if !pending.contains_key(id) {
@@ -11614,10 +11745,10 @@ fn seq_flatten(
                     label: label.clone(),
                     fill: fill.clone(),
                 });
-                *y += 28.0;
+                *y += 44.0;
                 seq_flatten(inner, idx_of, rows, y, pending, activations, counter);
                 rows.push(SeqRow::LoopEnd { y: *y });
-                *y += 12.0;
+                *y += 28.0;
             }
             SeqItem::Alt { kind, branches } => {
                 if branches.is_empty() {
@@ -11628,7 +11759,7 @@ fn seq_flatten(
                     kind: kind.clone(),
                     label: branches[0].0.clone(),
                 });
-                *y += 28.0;
+                *y += 44.0;
                 seq_flatten(
                     &branches[0].1,
                     idx_of,
@@ -11643,7 +11774,7 @@ fn seq_flatten(
                         y: *y,
                         label: label.clone(),
                     });
-                    *y += 28.0;
+                    *y += 44.0;
                     seq_flatten(
                         branch_items,
                         idx_of,
@@ -11655,7 +11786,7 @@ fn seq_flatten(
                     );
                 }
                 rows.push(SeqRow::AltEnd { y: *y });
-                *y += 12.0;
+                *y += 28.0;
             }
         }
     }
@@ -11671,19 +11802,26 @@ pub fn layout_sequence(d: &SeqDiagram, measure: &dyn Fn(&str) -> f32) -> SeqLayo
             participants: Vec::new(),
             rows: Vec::new(),
             boxes: Vec::new(),
+            bottom_y: MARGIN,
             width: MARGIN * 2.0,
-            height: MARGIN * 2.0 + 30.0 + if d.title.is_some() { 34.0 } else { 0.0 },
+            height: MARGIN * 2.0 + 65.0 + if d.title.is_some() { 34.0 } else { 0.0 },
         };
     }
-    let max_label_w = d
+    // Mermaid actor geometry: 150x65 boxes on a 200px pitch
+    // (50px between boxes), growing for long labels.
+    let box_ws: Vec<f32> = d
         .participants
         .iter()
-        .map(|p| measure(&p.label))
-        .fold(0.0f32, f32::max);
-    let pitch = (max_label_w + 80.0).max(120.0);
+        .map(|p| (measure(&p.label) + 108.0).max(150.0))
+        .collect();
+    let max_box_w = box_ws.iter().copied().fold(0.0f32, f32::max);
+    let pitch = (max_box_w + 50.0).max(200.0);
+    let box_h = 65.0;
     // Grouping boxes reserve a label band above the participants.
     let box_band = if d.boxes.is_empty() { 0.0 } else { 26.0 };
-    let part_y = MARGIN + if d.title.is_some() { 34.0 } else { 0.0 } + box_band;
+    // R5 D-46: sequence ink sat 2px below Typora's
+    // (fill top 485 vs 483) under the shared margin.
+    let part_y = MARGIN - 2.0 + if d.title.is_some() { 34.0 } else { 0.0 } + box_band;
     let participants: Vec<SeqPlacedParticipant> = d
         .participants
         .iter()
@@ -11694,6 +11832,8 @@ pub fn layout_sequence(d: &SeqDiagram, measure: &dyn Fn(&str) -> f32) -> SeqLayo
             kind: p.kind,
             x: MARGIN + pitch / 2.0 + i as f32 * pitch,
             y: part_y,
+            w: box_ws[i],
+            h: box_h,
         })
         .collect();
     let idx_of: HashMap<String, usize> = d
@@ -11703,9 +11843,9 @@ pub fn layout_sequence(d: &SeqDiagram, measure: &dyn Fn(&str) -> f32) -> SeqLayo
         .map(|(i, p)| (p.id.clone(), i))
         .collect();
 
-    // Content starts below the 30px participant boxes + a 20px gap
-    // (and below the title band when present).
-    let mut y = part_y + 30.0 + 20.0;
+    // First message arrow sits ~37px below the actor boxes
+    // (its label rides above the arrow, R4 D-46).
+    let mut y = part_y + box_h + 37.0;
     let mut rows: Vec<SeqRow> = Vec::new();
     let mut pending: HashMap<String, f32> = HashMap::new();
     let mut activations: Vec<(usize, f32, f32)> = Vec::new();
@@ -11759,6 +11899,10 @@ pub fn layout_sequence(d: &SeqDiagram, measure: &dyn Fn(&str) -> f32) -> SeqLayo
             })
         })
         .collect();
+    // Actor boxes repeat at the foot of the lifelines. `y` is
+    // one message pitch past the last row, so the bottom boxes
+    // start a little above it (~30px below the last arrow).
+    let bottom_y = (y - 20.0).max(part_y + box_h + 40.0);
     SeqLayout {
         title: d.title.clone(),
         theme: d.theme.clone(),
@@ -11766,8 +11910,9 @@ pub fn layout_sequence(d: &SeqDiagram, measure: &dyn Fn(&str) -> f32) -> SeqLayo
         participants,
         rows,
         boxes,
+        bottom_y,
         width: MARGIN * 2.0 + n as f32 * pitch,
-        height: y + MARGIN,
+        height: bottom_y + box_h + MARGIN,
     }
 }
 
@@ -11787,14 +11932,10 @@ fn layout_boxes_dir(
     edges: &[(String, String)],
     dir: FlowDir,
 ) -> (HashMap<String, (f32, f32, f32, f32)>, f32, f32) {
-    let mut preds: HashMap<String, Vec<String>> = HashMap::new();
-    for (id, _, _) in sizes {
-        preds.entry(id.clone()).or_default();
-    }
-    for (f, t) in edges {
-        preds.entry(t.clone()).or_default().push(f.clone());
-        preds.entry(f.clone()).or_default();
-    }
+    let preds = dag_preds(
+        sizes.iter().map(|(id, _, _)| id.as_str()),
+        edges.iter().map(|(f, t)| (f.as_str(), t.as_str())),
+    );
     let mut memo: HashMap<String, usize> = HashMap::new();
     let mut visiting: HashSet<String> = HashSet::new();
     let mut layers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -13301,15 +13442,13 @@ pub fn sequence_to_svg(layout: &SeqLayout) -> String {
     svg_title(&mut svg, layout.width, &layout.title);
     svg.push_str(svg_arrow_defs());
 
-    let box_w = |label: &str| -> f32 {
-        (label.chars().count() as f32 * 9.0 + 24.0).max(60.0)
-    };
     let px = |i: usize| -> f32 {
         layout.participants.get(i).map(|p| p.x).unwrap_or(MARGIN)
     };
     let part_y = layout.participants.first().map(|p| p.y).unwrap_or(MARGIN);
-    let lifeline_top = part_y + 30.0;
-    let lifeline_bottom = (layout.height - MARGIN).max(lifeline_top);
+    let part_h = layout.participants.first().map(|p| p.h).unwrap_or(65.0);
+    let lifeline_top = part_y + part_h;
+    let lifeline_bottom = layout.bottom_y.max(lifeline_top);
 
     // Participant grouping boxes behind everything else.
     for b in &layout.boxes {
@@ -13453,7 +13592,7 @@ pub fn sequence_to_svg(layout: &SeqLayout) -> String {
     // Lifelines.
     for p in &layout.participants {
         svg.push_str(&format!(
-            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#aaaaaa\" stroke-width=\"1\" stroke-dasharray=\"4 3\"/>",
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#aaaaaa\" stroke-width=\"1\"/>",
             fmt_num(p.x),
             fmt_num(lifeline_top),
             fmt_num(p.x),
@@ -13637,37 +13776,41 @@ pub fn sequence_to_svg(layout: &SeqLayout) -> String {
             _ => {}
         }
     }
-    // Participant boxes on top (database = cylinder, queue = box
-    // with side rails, actor = box with a head circle).
+    // Participant boxes on top, repeated at the bottom of the
+    // lifelines (database = cylinder, queue = box with side
+    // rails, actor = plain box).
     for p in &layout.participants {
-        let w = box_w(&p.label);
-        match p.kind {
-            ParticipantKind::Database => {
-                svg.push_str(&format!(
-                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"22\" fill=\"#ffffff\" stroke=\"#888888\" stroke-width=\"1.5\"/><ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"6\" fill=\"#ffffff\" stroke=\"#888888\" stroke-width=\"1.5\"/><ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"6\" fill=\"none\" stroke=\"#888888\" stroke-width=\"1.5\"/>",
-                    fmt_num(p.x - w / 2.0), fmt_num(p.y + 6.0), fmt_num(w),
-                    fmt_num(p.x), fmt_num(p.y + 6.0), fmt_num(w / 2.0),
-                    fmt_num(p.x), fmt_num(p.y + 28.0), fmt_num(w / 2.0)
-                ));
+        for top_y in [p.y, layout.bottom_y] {
+            let w = p.w;
+            match p.kind {
+                ParticipantKind::Database => {
+                    svg.push_str(&format!(
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#ffffff\" stroke=\"#888888\" stroke-width=\"1.5\"/><ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"6\" fill=\"#ffffff\" stroke=\"#888888\" stroke-width=\"1.5\"/><ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"6\" fill=\"none\" stroke=\"#888888\" stroke-width=\"1.5\"/>",
+                        fmt_num(p.x - w / 2.0), fmt_num(top_y + 6.0), fmt_num(w), fmt_num(p.h - 12.0),
+                        fmt_num(p.x), fmt_num(top_y + 6.0), fmt_num(w / 2.0),
+                        fmt_num(p.x), fmt_num(top_y + p.h - 6.0), fmt_num(w / 2.0)
+                    ));
+                }
+                ParticipantKind::Queue => {
+                    svg.push_str(&format!(
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#ffffff\" stroke=\"#888888\" stroke-width=\"1.5\"/><line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#888888\" stroke-width=\"1.5\"/><line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#888888\" stroke-width=\"1.5\"/>",
+                        fmt_num(p.x - w / 2.0), fmt_num(top_y), fmt_num(w), fmt_num(p.h),
+                        fmt_num(p.x - w / 2.0 + 8.0), fmt_num(top_y), fmt_num(p.x - w / 2.0 + 8.0), fmt_num(top_y + p.h),
+                        fmt_num(p.x + w / 2.0 - 8.0), fmt_num(top_y), fmt_num(p.x + w / 2.0 - 8.0), fmt_num(top_y + p.h)
+                    ));
+                }
+                _ => {
+                    svg.push_str(&format!(
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#ffffff\" stroke=\"#888888\" stroke-width=\"1.5\"/>",
+                        fmt_num(p.x - w / 2.0),
+                        fmt_num(top_y),
+                        fmt_num(w),
+                        fmt_num(p.h)
+                    ));
+                }
             }
-            ParticipantKind::Queue => {
-                svg.push_str(&format!(
-                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"30\" fill=\"#ffffff\" stroke=\"#888888\" stroke-width=\"1.5\"/><line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#888888\" stroke-width=\"1.5\"/><line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#888888\" stroke-width=\"1.5\"/>",
-                    fmt_num(p.x - w / 2.0), fmt_num(p.y), fmt_num(w),
-                    fmt_num(p.x - w / 2.0 + 8.0), fmt_num(p.y), fmt_num(p.x - w / 2.0 + 8.0), fmt_num(p.y + 30.0),
-                    fmt_num(p.x + w / 2.0 - 8.0), fmt_num(p.y), fmt_num(p.x + w / 2.0 - 8.0), fmt_num(p.y + 30.0)
-                ));
-            }
-            _ => {
-                svg.push_str(&format!(
-                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"30\" fill=\"#ffffff\" stroke=\"#888888\" stroke-width=\"1.5\"/>",
-                    fmt_num(p.x - w / 2.0),
-                    fmt_num(p.y),
-                    fmt_num(w)
-                ));
-            }
+            centred_text(&mut svg, p.x, top_y + p.h / 2.0, &p.label);
         }
-        centred_text(&mut svg, p.x, p.y + 15.0, &p.label);
     }
     svg.push_str("</svg>");
     apply_svg_theme(svg, &layout.theme, &layout.theme_vars)
@@ -14680,9 +14823,9 @@ mod tests {
                 assert!(!rects_overlap(a, b), "nodes {} and {} overlap", a.id, b.id);
             }
         }
-        // Diamond is taller than a plain node.
+        // Diamond is roughly square, taller than a plain node.
         let diamond = layout.nodes.iter().find(|n| n.id == "B").unwrap();
-        assert_eq!(diamond.h, 64.0);
+        assert!(diamond.h > 90.0, "diamond h {}", diamond.h);
         // Every edge starts on its source node's boundary and ends on its
         // target node's boundary.
         let by_id: HashMap<&str, &PlacedNode> =
@@ -14719,6 +14862,76 @@ mod tests {
             }
         }
         assert!(lr_layout.width > lr_layout.height);
+    }
+
+    #[test]
+    fn flowchart_decision_loop_keeps_branch_semantics() {
+        // The canonical decision loop: Yes -> Ship (upper right),
+        // No -> Fix (lower right), Fix loops back to Ready?. The
+        // back edge must not pull Fix in front of Ready?.
+        let d = flow(
+            "flowchart LR\n\
+             A[Start] --> B{Ready?}\n\
+             B -->|Yes| C[Ship]\n\
+             B -->|No| D[Fix]\n\
+             D --> B\n",
+        );
+        let layout = layout_flowchart(&d, &measure);
+        let node = |id: &str| layout.nodes.iter().find(|n| n.id == id).unwrap();
+        let (a, b, c, dd) = (node("A"), node("B"), node("C"), node("D"));
+        assert!(a.x < b.x, "Start before Ready?: {a:?} {b:?}");
+        assert!(b.x < c.x && b.x < dd.x, "branches right of Ready?");
+        assert!((c.x - dd.x).abs() < 0.01, "Ship/Fix share a layer");
+        assert!(c.y < dd.y, "Yes branch above No branch");
+        // Back edge routes below the nodes, not across them, and
+        // stays inside the canvas.
+        let back = layout
+            .edges
+            .iter()
+            .find(|e| e.from == "D" && e.to == "B")
+            .unwrap();
+        let max_y = back.points.iter().map(|p| p.1).fold(0.0f32, f32::max);
+        assert!(max_y > dd.y + dd.h, "return route below Fix");
+        assert!(max_y <= layout.height, "return route inside canvas");
+        // Edge labels stay attached to their branches.
+        let yes = layout.edges.iter().find(|e| e.to == "C").unwrap();
+        let no = layout.edges.iter().find(|e| e.to == "D").unwrap();
+        assert_eq!(yes.label.as_deref(), Some("Yes"));
+        assert_eq!(no.label.as_deref(), Some("No"));
+    }
+
+    #[test]
+    fn sequence_layout_actor_boxes_top_and_bottom() {
+        let d = seq(
+            "sequenceDiagram\n\
+             participant U as User\n\
+             participant E as Editor\n\
+             U->>E: Type\n\
+             E-->>U: Render\n",
+            "mermaid",
+        );
+        let layout = layout_sequence(&d, &measure);
+        assert_eq!(layout.participants.len(), 2);
+        for p in &layout.participants {
+            assert!(p.w >= 150.0 && p.h >= 65.0, "actor box {p:?}");
+        }
+        let pitch = layout.participants[1].x - layout.participants[0].x;
+        assert!(pitch >= 200.0, "actor pitch {pitch}");
+        // Bottom actor boxes below the last message, inside canvas.
+        let last_msg_y = layout
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                SeqRow::Message { y, .. } => Some(*y),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
+        assert!(layout.bottom_y > last_msg_y, "bottom boxes after messages");
+        assert!(layout.bottom_y + 65.0 <= layout.height);
+        let svg = sequence_to_svg(&layout);
+        // User/Editor labels appear twice (top + bottom boxes).
+        assert_eq!(svg.matches(">User<").count(), 2);
+        assert_eq!(svg.matches(">Editor<").count(), 2);
     }
 
     #[test]

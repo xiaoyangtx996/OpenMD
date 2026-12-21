@@ -211,6 +211,12 @@ pub struct TextSegment {
     /// markers inside a soft-break span, entities); offsets map
     /// through [`map_logical_to_source`].
     pub src: Range<usize>,
+    /// Clip rect the run was painted under (D-123): a
+    /// no-wrap code line extends past its horizontal-scroll
+    /// viewport in content coordinates, so the selection
+    /// highlight must be intersected with this or it paints
+    /// past the code block's right edge to the window edge.
+    pub clip: egui::Rect,
 }
 
 /// A rendered top-level block's rect, for endpoint snapping on
@@ -918,8 +924,11 @@ pub fn segment_highlight_rects(
         let rect = egui::Rect::from_min_max(
             seg.rect.min + egui::vec2(x0, row.pos.y),
             seg.rect.min + egui::vec2(x1.max(x0 + 1.0), row.pos.y + row.row.size.y),
-        );
-        rects.push(rect);
+        )
+        .intersect(seg.clip);
+        if rect.is_positive() {
+            rects.push(rect);
+        }
     }
     rects
 }
@@ -1195,6 +1204,34 @@ pub fn line_terminator_len(text: &str, pos: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_rects_clipped_to_segment_clip() {
+        // D-123: a no-wrap code line wider than its
+        // horizontal-scroll viewport must not paint the
+        // selection past the viewport's right edge.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let text = "x".repeat(200);
+        let seg = TextSegment {
+            rect: egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(2000.0, 20.0)),
+            display: text.as_str().into(),
+            logical: text.as_str().into(),
+            font: egui::FontId::monospace(14.0),
+            italics: false,
+            line_height: 20.0,
+            src: 0..200,
+            clip: egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(500.0, 20.0)),
+        };
+        let rects = ctx.fonts(|fonts| {
+            segment_highlight_rects(fonts, &text, &seg, &(0..200))
+        });
+        assert!(!rects.is_empty());
+        assert!(
+            rects.iter().all(|r| r.right() <= 600.0),
+            "highlight clipped at viewport edge: {rects:?}"
+        );
+    }
 
     #[test]
     fn word_range_inside_bold_and_link() {
@@ -1564,6 +1601,7 @@ mod tests {
                 italics: false,
                 line_height: 22.0,
                 src: i * 50..i * 50 + 21,
+                clip: egui::Rect::EVERYTHING,
             })
             .collect();
         let rects: Vec<BlockRect> = Vec::new();

@@ -11,7 +11,15 @@
 use std::path::{Path, PathBuf};
 
 /// Markdown/text extensions indexed for Quick Open and file search.
-pub const INDEX_EXTS: [&str; 6] = ["md", "markdown", "mdown", "mkd", "txt", "text"];
+/// Typora's supported Markdown/text extensions (D-66).
+pub const MARKDOWN_EXTS: [&str; 10] = [
+    "md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "mdtext", "mdtxt", "txt", "text",
+];
+pub const INDEX_EXTS: [&str; 10] = MARKDOWN_EXTS;
+
+pub fn is_markdown_ext(ext: &str) -> bool {
+    MARKDOWN_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+}
 
 pub fn is_indexed(path: &Path) -> bool {
     path.extension()
@@ -414,16 +422,37 @@ pub struct FileMatch {
     pub line_text: String,
     /// Byte offset of the line start in the file.
     pub line_start: usize,
+    /// Match byte ranges inside `line_text` (for the sidebar
+    /// highlight, D-84).
+    pub ranges: Vec<(usize, usize)>,
 }
 
 /// Search `query` (case-insensitive substring) in every indexed file
 /// under `root`. Files over 2 MiB are skipped; results are capped at
 /// `limit` matches. Returns matches in index order.
-pub fn search_files(_root: &Path, files: &[PathBuf], query: &str, limit: usize) -> Vec<FileMatch> {
+#[cfg(test)]
+pub fn search_files(root: &Path, files: &[PathBuf], query: &str, limit: usize) -> Vec<FileMatch> {
+    search_files_opts(root, files, query, limit, false, false, false).0
+}
+
+/// [`search_files`] with the sidebar toggles (D-33): case
+/// sensitivity, whole word, regex. The second return flags an
+/// invalid regex (no results, the UI shows the error).
+pub fn search_files_opts(
+    _root: &Path,
+    files: &[PathBuf],
+    query: &str,
+    limit: usize,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+) -> (Vec<FileMatch>, bool) {
     if query.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let q = query.to_lowercase();
+    if regex && crate::util::build_search_regex(query, case_sensitive, whole_word).is_err() {
+        return (Vec::new(), true);
+    }
     let mut out: Vec<FileMatch> = Vec::new();
     for path in files {
         if out.len() >= limit {
@@ -448,12 +477,20 @@ pub fn search_files(_root: &Path, files: &[PathBuf], query: &str, limit: usize) 
         }
         let mut offset = 0usize;
         for (i, line) in text.lines().enumerate() {
-            if line.to_lowercase().contains(&q) {
+            let trimmed = line.trim();
+            let ranges = if regex {
+                crate::util::find_matches_regex(trimmed, query, case_sensitive, whole_word)
+                    .unwrap_or_default()
+            } else {
+                crate::util::find_matches_ex(trimmed, query, case_sensitive, whole_word)
+            };
+            if !ranges.is_empty() {
                 out.push(FileMatch {
                     path: path.clone(),
                     line_no: i + 1,
-                    line_text: line.trim().to_string(),
+                    line_text: trimmed.to_string(),
                     line_start: offset,
+                    ranges,
                 });
                 if out.len() >= limit {
                     break;
@@ -462,7 +499,7 @@ pub fn search_files(_root: &Path, files: &[PathBuf], query: &str, limit: usize) 
             offset += line.len() + 1;
         }
     }
-    out
+    (out, false)
 }
 
 #[cfg(test)]
@@ -557,6 +594,39 @@ mod tests {
         assert_eq!(hits[0].line_text, "hello world");
         assert_eq!(hits[1].path.file_name().unwrap(), "b.md");
         assert_eq!(hits[1].line_no, 2);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_files_opts_case_whole_regex_and_ranges() {
+        let dir = tmp_dir("search-opts");
+        fs::write(
+            dir.join("a.md"),
+            "Heading One\nheading two\nHeadings three\ncat cot\n",
+        )
+        .unwrap();
+        let files = index_files(&dir);
+        // Case-insensitive default: 3 lines, ranges point at hits.
+        let (hits, err) = search_files_opts(&dir, &files, "heading", 10, false, false, false);
+        assert!(!err);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].ranges, vec![(0, 7)]);
+        // Case-sensitive: only the lowercase line.
+        let (hits, _) = search_files_opts(&dir, &files, "heading", 10, true, false, false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line_no, 2);
+        // Whole word drops "Headings".
+        let (hits, _) = search_files_opts(&dir, &files, "heading", 10, false, true, false);
+        assert_eq!(hits.len(), 2);
+        // Regex.
+        let (hits, err) = search_files_opts(&dir, &files, "c.t", 10, false, false, true);
+        assert!(!err);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].ranges, vec![(0, 3), (4, 7)]);
+        // Invalid regex flags the error, no hits.
+        let (hits, err) = search_files_opts(&dir, &files, "[invalid", 10, false, false, true);
+        assert!(err);
+        assert!(hits.is_empty());
         fs::remove_dir_all(&dir).ok();
     }
 

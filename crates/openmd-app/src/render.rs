@@ -230,6 +230,84 @@ pub(crate) fn prewarm_code_highlights(app: &mut OpenMdApp) {
 /// and ignoring a leading dot or trailing attributes (`rust,ignore`
 /// / `python title=x` take the first token). Unknown languages
 /// fall back to plain text.
+/// Layout job for editing a fenced code block in place
+/// (R3 D-43): Typora keeps the highlighted code and the
+/// language box on click instead of expanding to plain
+/// source with visible fences. The job partitions the edit
+/// buffer exactly (caret offsets stay source offsets); the
+/// fence lines render at ~zero height in transparent ink,
+/// the content lines highlighted like the preview.
+///
+/// (see above) Layout job for editing a fenced code block.
+fn code_editor_layout_job(
+    text: &str,
+    lang: &str,
+    tokens: &crate::theme::ThemeTokens,
+    size: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let fence_format = egui::text::TextFormat {
+        font_id: FontId::monospace(1.0),
+        color: Color32::TRANSPARENT,
+        line_height: Some(1.0),
+        ..Default::default()
+    };
+    // Line pitch is a per-theme token (R4 D-73: 21-26px);
+    // `size` is body*0.875, so scale back to the body size.
+    let pitch = tokens.typo.code_geom.5 * size / (0.875 * 16.0);
+    let plain_format = egui::text::TextFormat {
+        font_id: FontId::monospace(size),
+        color: tokens.code_text,
+        line_height: Some(pitch),
+        ..Default::default()
+    };
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let is_fence = |l: &str| {
+        let t = l.trim();
+        t.starts_with("```") || t.starts_with("~~~")
+    };
+    let first_fence = lines.first().is_some_and(|l| is_fence(l));
+    let last_fence = lines.len() > 1 && lines.last().is_some_and(|l| is_fence(l));
+    let content_start = if first_fence { 1 } else { 0 };
+    let content_end = if last_fence {
+        lines.len() - 1
+    } else {
+        lines.len()
+    };
+    if first_fence {
+        job.append(lines[0], 0.0, fence_format.clone());
+    }
+    let syntax = syntax_for_lang(lang);
+    let theme = code_theme_for(tokens);
+    let mut hl = syntect::easy::HighlightLines::new(syntax, &theme);
+    for line in &lines[content_start..content_end] {
+        match hl.highlight_line(line, syntax_set()) {
+            Ok(styles) => {
+                for (style, run) in styles {
+                    let mut format = plain_format.clone();
+                    format.color = Color32::from_rgb(
+                        style.foreground.r,
+                        style.foreground.g,
+                        style.foreground.b,
+                    );
+                    // R6 D-44: Typora colours the whole Rust
+                    // string literal (incl. {value}) string-red;
+                    // no placeholder recolour.
+                    job.append(run, 0.0, format);
+                }
+            }
+            Err(_) => job.append(line, 0.0, plain_format.clone()),
+        }
+    }
+    if last_fence {
+        job.append(lines[lines.len() - 1], 0.0, fence_format);
+    }
+    if job.text.is_empty() {
+        job.append("", 0.0, plain_format);
+    }
+    job
+}
+
 fn syntax_for_lang(lang: &str) -> &'static syntect::parsing::SyntaxReference {
     let token = lang
         .trim()
@@ -244,6 +322,58 @@ fn syntax_for_lang(lang: &str) -> &'static syntect::parsing::SyntaxReference {
         .or_else(|| syntax_set().find_syntax_by_extension(canonical))
         .or_else(|| syntax_set().find_syntax_by_token(&token))
         .unwrap_or_else(|| syntax_set().find_syntax_plain_text())
+}
+
+/// Warm syntect's per-language regex compilation on a
+/// background thread (F-27). The first rendered (non-editing)
+/// code block otherwise pays it inside that frame: exiting a
+/// freshly typed fence with Down committed and rendered the
+/// block, the frame stalled for seconds in a debug build, and
+/// keystrokes typed during the stall never reached the app —
+/// the whole word (and a batched Ctrl+S) was lost. Called when
+/// a code block's editor opens, so compilation overlaps typing
+/// in the fence instead of blocking the exit frame. Once per
+/// canonical language token per process.
+pub(crate) fn warm_code_language(lang: &str) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static WARMED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let token = canonical_syntax_token(
+        &lang
+            .trim()
+            .trim_start_matches('.')
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase(),
+    )
+    .to_string();
+    if token.is_empty() || token == "text" {
+        return;
+    }
+    {
+        let mut warmed = WARMED.lock().unwrap();
+        let set = warmed.get_or_insert_with(HashSet::new);
+        if !set.insert(token.clone()) {
+            return;
+        }
+    }
+    let lang = lang.to_string();
+    std::thread::spawn(move || {
+        let syntax = syntax_for_lang(&lang);
+        let theme = &theme_set().themes["base16-ocean.light"];
+        let mut hl = syntect::easy::HighlightLines::new(syntax, theme);
+        // A sample touching comments/strings/numbers/keywords
+        // so the common contexts compile now, not on exit.
+        for line in [
+            "// comment \"string\" 123\n",
+            "fn main() { let x = 1; }\n",
+            "# comment 'string' 456\n",
+            "class Foo extends Bar { }\n",
+        ] {
+            let _ = hl.highlight_line(line, syntax_set());
+        }
+    });
 }
 
 /// Fence-language alias -> syntect token. Identity for anything
@@ -352,6 +482,101 @@ fn code_hash(code: &str) -> u64 {
     hash ^ (bytes.len() as u64).wrapping_mul(0x9e_37_79_b9_7f_4a_7c_15)
 }
 
+/// Build a syntect theme from the app theme's code-token colours.
+pub(crate) fn code_theme_from_tokens(
+    tokens: &crate::theme::ThemeTokens,
+) -> syntect::highlighting::Theme {
+    use std::str::FromStr;
+    use syntect::highlighting::{Color, ScopeSelectors, StyleModifier, Theme, ThemeItem};
+    let color = |c: Color32| Color {
+        r: c.r(),
+        g: c.g(),
+        b: c.b(),
+        a: 255,
+    };
+    let item = |scope: &str, c: Color32| ThemeItem {
+        scope: ScopeSelectors::from_str(scope).unwrap_or_default(),
+        style: StyleModifier {
+            foreground: Some(color(c)),
+            ..Default::default()
+        },
+    };
+    Theme {
+        name: Some(tokens.name.to_string()),
+        author: None,
+        settings: syntect::highlighting::ThemeSettings {
+            foreground: Some(color(tokens.code_text)),
+            background: Some(color(tokens.code_bg)),
+            ..Default::default()
+        },
+        scopes: vec![
+            item("comment", tokens.code_comment),
+            // R4 D-44: docstring body is Typora's operator
+            // orange #C1742E (the quotes stay string red via
+            // the punctuation rule below), annotations/types
+            // #3300AA, operators #C1742E, interpolated
+            // variables #DD672D.
+            item(
+                "string.quoted.docstring, comment.block.documentation",
+                tokens.code_operator,
+            ),
+            item(
+                "keyword, storage, storage.type, keyword.control",
+                tokens.code_keyword,
+            ),
+            item("keyword.operator", tokens.code_operator),
+            item("string", tokens.code_string),
+            item(
+                "punctuation.definition.string",
+                tokens.code_string,
+            ),
+            item(
+                "meta.interpolation, string.interpolated, variable.other.interpolation",
+                tokens.code_variable,
+            ),
+            // R6 D-44: Typora keeps Rust format placeholders
+            // string-coloured (whole literal red in light
+            // themes); Python f-string interpolation is the
+            // orange variable colour above.
+            item("constant.other.placeholder", tokens.code_string),
+            item("constant.numeric", tokens.code_number),
+            item(
+                "constant.language, support.constant, support.macro, entity.name.macro",
+                tokens.code_builtin,
+            ),
+            item(
+                "entity.name.function, support.function, entity.name.class",
+                tokens.code_function,
+            ),
+            item(
+                "entity.name.type, support.type, support.class, entity.other.inherited-class",
+                tokens.code_type,
+            ),
+            item("entity.name.tag", tokens.code_keyword),
+            item("entity.other.attribute-name", tokens.code_builtin),
+            item("markup.heading", tokens.code_keyword),
+            item("markup.bold, markup.italic", tokens.code_text),
+            item("markup.raw", tokens.code_string),
+            item("invalid", tokens.code_string),
+        ],
+    }
+}
+
+/// The syntect theme preview and export share: a user theme's
+/// `code_theme` token picks a stock syntect theme, otherwise
+/// the theme's own code-token colours.
+pub(crate) fn code_theme_for(
+    tokens: &crate::theme::ThemeTokens,
+) -> syntect::highlighting::Theme {
+    match tokens
+        .code_theme
+        .filter(|name| theme_set().themes.contains_key(*name))
+    {
+        Some(name) => theme_set().themes[name].clone(),
+        None => code_theme_from_tokens(tokens),
+    }
+}
+
 fn highlight(app: &mut OpenMdApp, lang: &str, code: &str) -> std::sync::Arc<HlLines> {
     // The key includes the theme: light and dark syntect themes produce
     // different colors for the same code, and a theme switch must not
@@ -373,29 +598,73 @@ fn highlight(app: &mut OpenMdApp, lang: &str, code: &str) -> std::sync::Arc<HlLi
     }
     let mut out: HlLines = Vec::new();
     let syntax = syntax_for_lang(lang);
-    // A user theme's `code_theme` token picks the syntect theme;
-    // unknown names fall back to the light/dark default.
-    let default_theme = if app.theme.dark {
-        "base16-ocean.dark"
-    } else {
-        "InspiredGitHub"
-    };
-    let theme_name = app
+    // A user theme's `code_theme` token picks a stock syntect
+    // theme; otherwise the theme's own code-token colours are
+    // used (Typora's palette matches no stock syntect theme:
+    // orange comments, purple keywords, red strings).
+    let owned_theme;
+    let theme = match app
         .theme
         .code_theme
         .filter(|name| theme_set().themes.contains_key(*name))
-        .unwrap_or(default_theme);
-    let theme = &theme_set().themes[theme_name];
+    {
+        Some(name) => &theme_set().themes[name],
+        None => {
+            owned_theme = code_theme_from_tokens(&app.theme);
+            &owned_theme
+        }
+    };
     let mut hl = syntect::easy::HighlightLines::new(syntax, theme);
     for line in syntect::util::LinesWithEndings::from(code) {
         let mut runs: Vec<(Color32, String)> = Vec::new();
         match hl.highlight_line(line, syntax_set()) {
             Ok(styles) => {
                 for (style, text) in styles {
-                    runs.push((
-                        Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b),
-                        text.to_string(),
-                    ));
+                    let color = Color32::from_rgb(
+                        style.foreground.r,
+                        style.foreground.g,
+                        style.foreground.b,
+                    );
+                    // Docstring quotes stay string-red while
+                    // the body is operator orange (R4 D-44);
+                    // syntect gives the whole run one scope.
+                    let mut pushed = false;
+                    if color == app.theme.code_operator {
+                        for q in ["\"\"\"", "'''"] {
+                            if let Some(start) = text.find(q) {
+                                let (pre, rest) = text.split_at(start);
+                                if !pre.is_empty() {
+                                    runs.push((color, pre.to_string()));
+                                }
+                                runs.push((
+                                    app.theme.code_string,
+                                    q.to_string(),
+                                ));
+                                let rest = &rest[q.len()..];
+                                if let Some(end) = rest.find(q) {
+                                    let (body, tail) = rest.split_at(end);
+                                    if !body.is_empty() {
+                                        runs.push((color, body.to_string()));
+                                    }
+                                    runs.push((
+                                        app.theme.code_string,
+                                        q.to_string(),
+                                    ));
+                                    let tail = &tail[q.len()..];
+                                    if !tail.is_empty() {
+                                        runs.push((color, tail.to_string()));
+                                    }
+                                } else if !rest.is_empty() {
+                                    runs.push((color, rest.to_string()));
+                                }
+                                pushed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !pushed {
+                        runs.push((color, text.to_string()));
+                    }
                 }
             }
             Err(_) => {
@@ -458,6 +727,7 @@ fn span_font(app: &OpenMdApp, span: &InlineSpan, size: f32, strong: bool) -> (Fo
 /// `span.text` this run shows.
 fn record_span_segment(
     app: &mut OpenMdApp,
+    clip: egui::Rect,
     rect: egui::Rect,
     span: &InlineSpan,
     piece: std::ops::Range<usize>,
@@ -496,6 +766,7 @@ fn record_span_segment(
         italics: span.italic,
         line_height,
         src: src_start..src_end.max(src_start),
+        clip,
     });
 }
 
@@ -503,6 +774,7 @@ fn record_span_segment(
 /// math fallback) whose logical text is a source slice.
 fn record_raw_segment(
     app: &mut OpenMdApp,
+    clip: egui::Rect,
     rect: egui::Rect,
     text: &str,
     src: std::ops::Range<usize>,
@@ -521,6 +793,7 @@ fn record_raw_segment(
         italics: false,
         line_height,
         src,
+        clip,
     });
 }
 
@@ -592,14 +865,20 @@ pub fn render_blocks(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, viewpo
 }
 
 fn render_blocks_column(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, viewport: egui::Rect) {
+    // Typora #write top padding (36px incl. the central panel's
+    // 8px inset): the first block never hugs the menu bar.
+    // Per-theme: Pixyll's YAML hugs it, Whitey's starts higher.
+    ui.add_space(app.theme.typo.top_padding);
     // Centre the document column and cap its width (Typora-style):
     // on a wide window the text stays at a readable measure
     // instead of stretching edge to edge.
     // A user theme's `content_width` token restyles the measure.
-    let max_content_width = app.theme.content_width.unwrap_or(860.0);
+    let max_content_width = app.theme.content_width.unwrap_or(964.0);
     let avail = ui.available_width();
     if avail > max_content_width + 32.0 {
-        let margin = (avail - max_content_width) / 2.0;
+        // Typora's column sits 6px left of true centre at
+        // 1400px (x212 vs 218, D-11).
+        let margin = ((avail - max_content_width) / 2.0 - 6.0).max(0.0);
         ui.horizontal(|ui| {
             ui.add_space(margin);
             ui.vertical(|ui| {
@@ -622,6 +901,13 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
     }
     app.spell_word_rects.clear();
     app.images.clear_frame_rects();
+    // The selected-image px box re-records its rect while
+    // its block renders (before that row's click routing);
+    // clearing here means a deselected or virtualised-away
+    // image leaves no stale rect to steal clicks (R6).
+    app.image_px_rect = None;
+    app.image_slider_rect = None;
+    app.code_block_rects.clear();
     let count = app.parsed.blocks.len();
     // Table toolbar rects are NOT cleared here: render_table needs
     // last frame's rects to decide hover (the toolbar is wider than
@@ -640,12 +926,16 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
         // (or just typing — it takes focus on an empty start) begins
         // the document; the first real character commits and turns
         // into a normal block editor. Merely showing the placeholder
-        // never dirties the document.
-        ui.add_space(24.0);
+        // never dirties the document. The top space matches
+        // the first-paragraph top (D-116) so the caret sits
+        // where the first line of text will (D-121: the old
+        // fixed 24 put it 10px low on Github).
+        ui.add_space(
+            app.theme.typo.first_paragraph_top * app.font_size() / 16.0 * app.zoom + 1.0,
+        );
         if !interactive {
-            ui.label(
-                RichText::new(app.t("render.empty_doc")).color(app.theme.muted),
-            );
+            // Blank, like Typora's empty document (no text).
+            ui.label(RichText::new(""));
             return;
         }
         if !app.editing_placeholder {
@@ -653,17 +943,46 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
             app.edit_buf = app.text.clone();
             app.prev_edit_buf = app.edit_buf.clone();
         }
-        let hint = app.t("render.start_typing");
         let font = FontId::new(
             app.font_size() * app.zoom,
             app.body_font_family(),
         );
+        // D-121: Typora's empty document shows a blinking
+        // caret at the body start (R7 re-measure: x218,
+        // y74-95 Github 16px; the R6 round read the blink
+        // off-phase as no caret and hid ours — reverted).
+        // The placeholder takes focus on open, so the
+        // TextEdit caret blinks here as in Typora; typing
+        // commits to a real block editor. The layouter pins
+        // the row height so the caret (row + egui's 3px
+        // expansion) is Typora's 22px at 16px; the font's
+        // natural row height gave 26.
+        let caret_row = app.font_size() * app.zoom * 1.1875;
+        let text_color = app.theme.text;
+        let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+            let mut job = egui::text::LayoutJob::simple(
+                buf.as_str().to_string(),
+                font.clone(),
+                text_color,
+                wrap_width,
+            );
+            for section in &mut job.sections {
+                section.format.line_height = Some(caret_row);
+            }
+            ui.fonts(|f| f.layout_job(job))
+        };
+        // egui sizes the caret from the TextEdit font's row
+        // height, not the layouter's line height.
+        let caret_font = FontId::new(
+            app.font_size() * app.zoom * 0.73,
+            app.body_font_family(),
+        );
         let out = egui::TextEdit::multiline(&mut app.edit_buf)
-            .font(font)
-            .hint_text(RichText::new(hint).color(app.theme.muted))
+            .font(caret_font)
             .desired_width(f32::INFINITY)
             .desired_rows(3)
             .frame(false)
+            .layouter(&mut layouter)
             .show(ui);
         if app.placeholder_focus_requested {
             out.response.request_focus();
@@ -674,20 +993,40 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
             app.doc_editor_ids.push(out.response.id);
         }
         if out.response.changed() {
+            app.note_typing();
             let prev_buf = app.prev_edit_buf.clone();
             let mut transform_cursor: Option<usize> = None;
-            if let Some((text, cursor)) = app.typing_transform(
-                &prev_buf,
-                &app.edit_buf.clone(),
-                false,
-            ) {
+            let (batched, shift_enter) = ui.input(|i| {
+                (
+                    !i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.shift)
+                    }),
+                )
+            });
+            let cursor_char = out.cursor_range.map(|r| r.primary.index);
+            if !shift_enter {
+                if let Some((text, cursor)) = app.typing_transform_ctx(
+                    &prev_buf,
+                    &app.edit_buf.clone(),
+                    false,
+                    true,
+                    cursor_char,
+                    batched,
+                ) {
                 app.edit_buf = text;
                 transform_cursor = Some(cursor);
                 let mut state = out.state.clone();
                 state.cursor.set_char_range(Some(
                     egui::text::CCursorRange::one(egui::text::CCursor::new(cursor)),
                 ));
-                state.store(ui.ctx(), out.response.id);
+                    state.store(ui.ctx(), out.response.id);
+                }
             }
             if app.prev_edit_buf != app.edit_buf {
                 app.prev_edit_buf = app.edit_buf.clone();
@@ -717,7 +1056,7 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
         }
         return;
     }
-    let avail_w = ui.available_width().max(50.0);
+    let avail_w = (ui.available_width() - 2.0 * app.theme.typo.content_inset).max(50.0);
     app.virt_ensure(avail_w);
     if app.virt_width_pending {
         // Deferred width rebuild (resize drag): wake for the
@@ -847,11 +1186,59 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
 /// edited) plus the click interaction and the 8 px gap after it.
 /// Returns the block's measured height including the gap.
 fn render_block_row(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interactive: bool) -> f32 {
+    // Whitey/Pixyll body text is inset inside the column while
+    // the YAML block spans it full-width (R3 D-71/D-72).
+    let inset = app.theme.typo.content_inset;
+    if inset > 0.0
+        && !matches!(app.parsed.blocks[idx].kind, BlockKind::Yaml)
+    {
+        let top = ui.cursor().min.y;
+        let avail = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            ui.add_space(inset);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.set_width((avail - 2.0 * inset).max(50.0));
+                render_block_row_inner(app, ui, idx, interactive);
+            });
+        });
+        return ui.cursor().min.y - top;
+    }
+    render_block_row_inner(app, ui, idx, interactive)
+}
+
+fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interactive: bool) -> f32 {
     let top = ui.cursor().min.y;
     if interactive && app.editing == Some(idx) {
         let top_y = ui.cursor().min.y;
-        render_editor(app, ui, idx);
-        ui.add_space(8.0);
+        if matches!(app.parsed.blocks[idx].kind, BlockKind::Table) {
+            // Cell-in-place editing (F-22): the grid stays
+            // rendered, only the active cell becomes a text
+            // field — never the whole-table source.
+            let block = app.parsed.blocks[idx].clone();
+            render_table(app, ui, &block, idx, interactive);
+        } else {
+            // Match the rendered first-paragraph top space
+            // (D-116) so clicking into it does not jump.
+            if matches!(app.parsed.blocks[idx].kind, BlockKind::Paragraph)
+                && first_paragraph_top_applies(
+                    idx,
+                    app.parsed.blocks[idx].source_start,
+                    true,
+                )
+            {
+                ui.add_space(
+                    app.theme.typo.first_paragraph_top * app.font_size()
+                        / 16.0
+                        * app.zoom,
+                );
+            }
+            render_editor(app, ui, idx);
+        }
+        let next_block = app.parsed.blocks.get(idx + 1);
+        let gap = block_gap_after(app, &app.parsed.blocks[idx].kind, next_block);
+        ui.add_space(gap);
         // Typewriter mode: keep the block being edited centred. (The
         // editing branch returns early, so this cannot live in the
         // shared code below.)
@@ -879,7 +1266,7 @@ fn render_block_row(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interactive: b
     let mut block = app.parsed.blocks[idx].clone();
     let top_y = ui.cursor().min.y;
     let x0 = ui.cursor().min.x;
-    render_block(app, ui, &block, idx, interactive);
+    render_block(app, ui, &block, idx, interactive, true);
     let bottom = ui.cursor().min.y;
     let rect = egui::Rect::from_min_max(
         egui::pos2(x0, top_y),
@@ -978,24 +1365,49 @@ fn render_block_row(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interactive: b
                     // this row interact, so their clicked() never
                     // fires — dispatch by coordinate like the other
                     // inner widgets below.
+                    app.table_toolbar_click_frame =
+                        ui.ctx().cumulative_frame_nr();
                     match action {
-                        TableToolbarAction::AddRow => app.table_edit(
-                            idx,
-                            crate::util::table_add_row as fn(&str) -> String,
-                        ),
-                        TableToolbarAction::DelRow => app.table_edit(
-                            idx,
-                            crate::util::table_del_row as fn(&str) -> String,
-                        ),
-                        TableToolbarAction::AddCol => app.table_edit(
-                            idx,
-                            crate::util::table_add_col as fn(&str) -> String,
-                        ),
-                        TableToolbarAction::DelCol => app.table_edit(
-                            idx,
-                            crate::util::table_del_col as fn(&str) -> String,
-                        ),
+                        TableToolbarAction::AlignLeft => {
+                            app.table_toolbar_align(idx, ":---")
+                        }
+                        TableToolbarAction::AlignCenter => {
+                            app.table_toolbar_align(idx, ":---:")
+                        }
+                        TableToolbarAction::AlignRight => {
+                            app.table_toolbar_align(idx, "---:")
+                        }
+                        TableToolbarAction::Menu => {
+                            if app.table_toolbar_menu == Some(idx) {
+                                app.table_toolbar_menu = None;
+                            } else {
+                                app.open_table_toolbar_menu(idx);
+                            }
+                        }
+                        TableToolbarAction::DeleteTable => {
+                            app.delete_table_block(idx)
+                        }
                     }
+                    handled = true;
+                } else if image_px_hit(
+                    app.image_px_rect,
+                    idx,
+                    pos,
+                    ui.ctx().cumulative_frame_nr(),
+                ) {
+                    // Selected-image px width box owns its
+                    // clicks (F-42): forward focus explicitly,
+                    // the row interact is topmost.
+                    app.request_image_px_focus(ui.input(|i| i.time));
+                    handled = true;
+                } else if app
+                    .image_src_rect
+                    .is_some_and(|r| r.contains(pos))
+                {
+                    // Expanded image source line owns its clicks:
+                    // the row interact is topmost, so forward
+                    // focus to the field explicitly.
+                    app.image_src_focus_requested = true;
                     handled = true;
                 } else if let Some(label) = app
                     .footnote_rects
@@ -1064,12 +1476,60 @@ fn render_block_row(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interactive: b
                     ui.ctx().request_repaint();
                     handled = true;
                 } else if app.images.handle_hit(idx, pos) || app.images.controls_hit(idx, pos) {
+                    // F-43: clicking the image controls must
+                    // not retain a document selection — typing
+                    // after clicking what looks like a width
+                    // control would replace the selection.
+                    // Clearing the selection was not enough
+                    // (R7): focus stayed with the document,
+                    // so Ctrl+A re-selected the whole
+                    // document and typing replaced it. Any
+                    // click in the width area (label, slider
+                    // track/knob, handles) now forwards
+                    // keyboard focus to the px width box,
+                    // like clicking the box itself: Ctrl+A
+                    // and typing are field-local there.
+                    app.preview_select_all = false;
+                    app.doc_sel = None;
+                    app.request_image_px_focus(ui.input(|i| i.time));
+                    // D-122: a click on the slider track
+                    // jumps the width to the click position
+                    // (the row interact steals the click
+                    // from the egui slider, so it never
+                    // jumped on its own). A click on/near
+                    // the knob maps to ~the current width
+                    // and must not nudge it.
+                    if let Some((bidx, rect, frame, cur_w, url, source_start)) =
+                        app.image_slider_rect.clone()
+                    {
+                        if bidx == idx
+                            && crate::app::table_toolbar_rect_fresh(
+                                frame,
+                                ui.ctx().cumulative_frame_nr(),
+                            )
+                            && rect.contains(pos)
+                        {
+                            let next = slider_click_width(rect, pos.x);
+                            if next.abs_diff(cur_w) > 12 {
+                                // Delayed past the double-click
+                                // window (see image_slider_jump).
+                                let now = ui.input(|i| i.time);
+                                app.schedule_image_slider_jump(
+                                    now, idx, url, source_start, next,
+                                );
+                                ui.ctx().request_repaint_after(
+                                    std::time::Duration::from_millis(360),
+                                );
+                            }
+                        }
+                    }
                     handled = true;
                 } else if let Some((url, source_start)) = app.images.image_at(idx, pos) {
                     handled = true;
                     if app.images.is_selected(idx, &url, source_start) {
                         app.start_editing(idx);
                     } else {
+                        app.clear_pending_image_controls();
                         app.images.select(idx, &url, source_start);
                     }
                 } else if let Some(offset) = table_cell_click_offset(app, &block, pos) {
@@ -1115,19 +1575,74 @@ fn render_block_row(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interactive: b
                 // possibly commits another block; the offset is
                 // kept relative to this block's source, which a
                 // commit above it does not change.
-                let click_byte = if crate::inline_edit::supports(&block.kind) {
+                // F-44: code blocks too — their lines record
+                // raw segments at content offsets, so the hit
+                // test lands inside the clicked line. Without
+                // this the editor opened at the block end
+                // (after the closing fence) and typing
+                // corrupted the fence (```X).
+                let click_byte = if crate::inline_edit::supports(&block.kind)
+                    || matches!(block.kind, BlockKind::CodeBlock { .. })
+                {
                     ui.input(|i| i.pointer.interact_pos())
                         .and_then(|pos| app.hit_test_offset(ui, pos))
                         .map(|hit| {
-                            crate::inline_edit::click_cursor_byte(
+                            let byte = crate::inline_edit::click_cursor_byte(
                                 block.source_start..block.source_end,
                                 hit,
                                 &block.source,
-                            )
+                            );
+                            if matches!(block.kind, BlockKind::CodeBlock { .. }) {
+                                code_click_byte_clamp(&block.source, byte)
+                            } else {
+                                byte
+                            }
                         })
                 } else {
                     None
                 };
+                // No hit (empty / folded code block): still
+                // land inside the fences, never after the
+                // closing fence (F-44).
+                let click_byte = click_byte.or_else(|| {
+                    matches!(block.kind, BlockKind::CodeBlock { .. })
+                        .then(|| code_click_byte_clamp(&block.source, usize::MAX))
+                });
+                // A code child inside a list/quote: the
+                // generic hit test lands on the nearest text
+                // segment (the item text) because an empty /
+                // folded child records none. The recorded
+                // code rect wins (F-44).
+                let click_byte = ui
+                    .input(|i| i.pointer.interact_pos())
+                    .and_then(|pos| {
+                        app.code_block_rects
+                            .iter()
+                            .find(|(bidx, start, end, rect, frame)| {
+                                *bidx == idx
+                                    && crate::app::table_toolbar_rect_fresh(
+                                        *frame,
+                                        ui.ctx().cumulative_frame_nr(),
+                                    )
+                                    && rect.contains(pos)
+                                    && *start >= block.source_start
+                                    && *end <= block.source_end
+                                    && *end > *start
+                            })
+                            .map(|(_, start, end, _, _)| (*start, *end))
+                    })
+                    .map(|(start, end)| {
+                        let rel = start - block.source_start;
+                        let child = &block.source[rel..end - block.source_start];
+                        let inner = click_byte
+                            .filter(|byte| {
+                                *byte >= rel && *byte <= rel + child.len()
+                            })
+                            .map(|byte| byte - rel)
+                            .unwrap_or(usize::MAX);
+                        rel + code_click_byte_clamp(child, inner)
+                    })
+                    .or(click_byte);
                 app.start_editing(idx);
                 if let Some(byte) = click_byte {
                     if app.editing.is_some() {
@@ -1184,109 +1699,10 @@ fn render_block_row(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interactive: b
                 }
             }
             resp.context_menu(|ui| {
-                if doc_sel_context_menu(app, ui) {
+                if doc_sel_context_menu(app, ui, idx) {
                     return;
                 }
-                // Same row styling as the generic block context
-                // menu (v17 fix2: table items, alignment
-                // included, used stock buttons).
-                use crate::menus::{row, sep, style_of, Row};
-                let st = style_of(app);
-                let k = "ctx-menu";
-                let w = 230.0;
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                let target = app.table_menu_target.filter(|(bidx, _, _)| *bidx == idx);
-                let Some((bidx, row_idx, col)) = target else {
-                    // No cell resolved (grip column / toolbar
-                    // strip): still show a menu instead of an
-                    // empty invisible popup.
-                    if row(ui, &st, k, w, Row::new(&app.t("render.edit_source"))).clicked() {
-                        app.start_editing(idx);
-                        ui.close();
-                    }
-                    if row(ui, &st, k, w, Row::new(&app.t("edit.copy"))).clicked() {
-                        app.context_copy_block(idx);
-                        ui.close();
-                    }
-                    if row(ui, &st, k, w, Row::new(&app.t("edit.copy_markdown"))).clicked() {
-                        app.context_copy_markdown_block(idx);
-                        ui.close();
-                    }
-                    return;
-                };
-                let nbody = block.rows.len().saturating_sub(1);
-                let ncols = table_ncols(&block);
-                if let Some(r) = row_idx {
-                    if row(ui, &st, k, w, Row::new(&app.t("table.menu_insert_row_above"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_insert_row_at(src, r));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                    if row(ui, &st, k, w, Row::new(&app.t("table.menu_insert_row_below"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_insert_row_at(src, r + 1));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                    if row(ui, &st, k, w, Row::new(&app.t("table.menu_delete_row"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_delete_row_at(src, r));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                    if r > 0 && row(ui, &st, k, w, Row::new(&app.t("table.menu_move_row_up"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_move_row(src, r, r - 1));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                    if r + 1 < nbody && row(ui, &st, k, w, Row::new(&app.t("table.menu_move_row_down"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_move_row(src, r, r + 1));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                }
-                if let Some(c) = col {
-                    if row_idx.is_some() {
-                        sep(ui, &st, k, w);
-                    }
-                    if row(ui, &st, k, w, Row::new(&app.t("table.menu_insert_col_left"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_insert_col_at(src, c));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                    if row(ui, &st, k, w, Row::new(&app.t("table.menu_insert_col_right"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_insert_col_at(src, c + 1));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                    if row(ui, &st, k, w, Row::new(&app.t("table.menu_delete_col"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_delete_col_at(src, c));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                    if c > 0 && row(ui, &st, k, w, Row::new(&app.t("table.menu_move_col_left"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_move_col(src, c, c - 1));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                    if c + 1 < ncols && row(ui, &st, k, w, Row::new(&app.t("table.menu_move_col_right"))).clicked() {
-                        app.table_edit(bidx, |src| crate::util::table_move_col(src, c, c + 1));
-                        app.table_menu_target = None;
-                        ui.close();
-                    }
-                    sep(ui, &st, k, w);
-                    for (label_key, token) in [
-                        ("table.menu_align_left", ":---"),
-                        ("table.menu_align_center", ":---:"),
-                        ("table.menu_align_right", "---:"),
-                    ] {
-                        if row(ui, &st, k, w, Row::new(&app.t(label_key))).clicked() {
-                            app.table_edit(bidx, |src| {
-                                crate::util::table_set_col_align(src, c, token)
-                            });
-                            app.table_menu_target = None;
-                            ui.close();
-                        }
-                    }
-                }
+                crate::menus::context_menu(app, ui, idx);
             });
         } else {
             // Spell right-click menu, driven from the row response
@@ -1331,133 +1747,38 @@ fn render_block_row(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interactive: b
                 }
             }
             resp.context_menu(|ui| {
-                if doc_sel_context_menu(app, ui) {
+                if doc_sel_context_menu(app, ui, idx) {
                     return;
                 }
-                // Generic block menu when the right-click was not
-                // on a misspelled word. Previously the closure
-                // returned without adding any widget in that
-                // case, so egui opened an empty (invisible)
-                // popup and right-click appeared to do nothing
-                // on ordinary paragraphs/headings/code.
                 let spell_target = app
                     .spell_menu_target
                     .clone()
                     .filter(|(bidx, _, _, _)| *bidx == idx);
                 let Some((_, word, src_start, src_end)) = spell_target else {
-                    // Typora-style context menu: same row styling
-                    // as the menu bar (shortcut right-aligned,
-                    // accent hover), Cut greyed without a
-                    // selection, Paste landing after this block.
-                    use crate::menus::{row, sc, sep, style_of, Row};
-                    let st = style_of(app);
-                    let k = "ctx-menu";
-                    let w = 230.0;
-                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                    if row(ui, &st, k, w, Row::new(&app.t("render.edit_source"))).clicked() {
-                        app.start_editing(idx);
-                        ui.close();
-                    }
-                    sep(ui, &st, k, w);
-                    let can_cut = app.context_can_cut();
-                    if row(
-                        ui,
-                        &st,
-                        k,
-                        w,
-                        Row::new(&app.t("edit.cut"))
-                            .shortcut(sc(app, "cut"))
-                            .enabled(can_cut),
-                    )
-                    .clicked()
-                    {
-                        app.edit_cut();
-                        ui.close();
-                    }
-                    if row(
-                        ui,
-                        &st,
-                        k,
-                        w,
-                        Row::new(&app.t("edit.copy")).shortcut(sc(app, "copy")),
-                    )
-                    .clicked()
-                    {
-                        app.context_copy_block(idx);
-                        ui.close();
-                    }
-                    if row(
-                        ui,
-                        &st,
-                        k,
-                        w,
-                        Row::new(&app.t("edit.copy_markdown"))
-                            .shortcut(sc(app, "copy_markdown")),
-                    )
-                    .clicked()
-                    {
-                        app.context_copy_markdown_block(idx);
-                        ui.close();
-                    }
-                    if row(
-                        ui,
-                        &st,
-                        k,
-                        w,
-                        Row::new(&app.t("edit.paste")).shortcut(sc(app, "paste")),
-                    )
-                    .clicked()
-                    {
-                        let ctx = ui.ctx().clone();
-                        app.context_paste_block(&ctx, idx);
-                        ui.close();
-                    }
-                    sep(ui, &st, k, w);
-                    // Format / Paragraph / Insert submenus
-                    // (Typora's right-click structure, v19),
-                    // acting on this block / the selection.
-                    crate::menus::submenu(ui, &st, k, w, &app.t("menu.format"), |ui| {
-                        crate::menus::format_items(app, ui, &st);
-                    });
-                    crate::menus::submenu(ui, &st, k, w, &app.t("menu.paragraph"), |ui| {
-                        crate::menus::paragraph_items(app, ui, &st);
-                    });
-                    crate::menus::submenu(ui, &st, k, w, &app.t("menu.insert"), |ui| {
-                        crate::menus::insert_items(app, ui, &st);
-                    });
-                    sep(ui, &st, k, w);
-                    if row(
-                        ui,
-                        &st,
-                        k,
-                        w,
-                        Row::new(&app.t("edit.select_all"))
-                            .shortcut(sc(app, "select_all")),
-                    )
-                    .clicked()
-                    {
-                        app.context_select_all();
-                        ui.close();
-                    }
+                    crate::menus::context_menu(app, ui, idx);
                     return;
                 };
+                use crate::menus::{row, sep, Row};
+                let st = crate::menus::ctx_style(app);
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 let suggestions = app.spell_suggest(&word);
                 if suggestions.is_empty() {
-                    ui.label(app.t("spell.no_suggestions"));
+                    row(ui, &st, "ctx-spell", 220.0, Row::new(&app.t("spell.no_suggestions")).enabled(false));
                 }
                 for sug in suggestions {
-                    if ui.button(&sug).clicked() {
+                    if row(ui, &st, "ctx-spell", 220.0, Row::new(&sug)).clicked() {
                         app.replace_source_range(src_start..src_end, &word, &sug);
                         app.spell_menu_target = None;
                         ui.close();
                     }
                 }
-                if ui.button(app.t("spell.add_to_dictionary")).clicked() {
+                sep(ui, &st, "ctx-spell", 220.0);
+                if row(ui, &st, "ctx-spell", 220.0, Row::new(&app.t("spell.add_to_dictionary"))).clicked() {
                     app.spell_add_to_dictionary(&word);
                     app.spell_menu_target = None;
                     ui.close();
                 }
-                if ui.button(app.t("spell.ignore")).clicked() {
+                if row(ui, &st, "ctx-spell", 220.0, Row::new(&app.t("spell.ignore"))).clicked() {
                     app.spell_ignore(&word);
                     app.spell_menu_target = None;
                     ui.close();
@@ -1485,120 +1806,127 @@ fn render_block_row(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interactive: b
             Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 95),
         );
     }
-    ui.add_space(8.0);
+    let next_block = app.parsed.blocks.get(idx + 1);
+    ui.add_space(block_gap_after(app, &block.kind, next_block));
     ui.cursor().min.y - top
+}
+
+/// Vertical gap after a top-level block (Typora Github margins,
+/// measured at 16px body: paragraph pitch extra ~12px, headings
+/// get their extra top space in `render_block`). Replaces the
+/// old uniform 8px, which made every block pair equally tight.
+fn block_gap_after(app: &OpenMdApp, kind: &BlockKind, next_block: Option<&Block>) -> f32 {
+    let next = next_block.map(|b| &b.kind);
+    match kind {
+        // Heading bottom margin is a per-theme typography
+        // token (px at a 16px body, scaled with body size).
+        // The Github/Night token values fold in lane E's
+        // measured gaps (7/10/10/10/10/18 at its 1.3 heading
+        // line height) plus the 1.25-line-height compensation,
+        // so the measured heading ink tops do not move.
+        BlockKind::Heading(level) => {
+            let m = app.theme.typo.heading_margins[(*level).clamp(1, 6) as usize - 1].1
+                * app.font_size()
+                / 16.0
+                * app.zoom;
+            // Heading -> table collapses in Typora: the table
+            // frame sits 13px higher than the heading's normal
+            // bottom margin puts it (R3 D-41, border y138 vs
+            // our 151 under an H1 ink-identical at y83).
+            if matches!(next, Some(BlockKind::Table)) {
+                m - app.theme.typo.heading_table_collapse * app.zoom
+            } else if next_block.is_some_and(|b| {
+                matches!(b.kind, BlockKind::Paragraph)
+                    && b.spans.iter().any(|sp| sp.image.is_some())
+                    && b.spans
+                        .iter()
+                        .all(|sp| sp.image.is_some() || sp.text.trim().is_empty())
+            }) {
+                // R6 D-115: heading -> image top margin is
+                // per-theme (see `heading_image_gap`).
+                m + app.theme.typo.heading_image_gap * app.font_size() / 16.0 * app.zoom
+            } else if matches!(next, Some(BlockKind::List { .. })) {
+                // R4 D-21: first list item ink sat low.
+                m - 2.0 * app.zoom
+            } else {
+                m
+            }
+        }
+        // Paragraph -> quote is tighter (R3: quote ink 5px low;
+        // the quote frame's own top margin gives back 2 more).
+        BlockKind::Paragraph if matches!(next, Some(BlockKind::BlockQuote)) => {
+            app.theme.typo.quote_gap_before
+        }
+        // Paragraph -> display math: Typora's formula ink sits
+        // 15px higher than the normal paragraph gap puts it.
+        BlockKind::Paragraph if matches!(next, Some(BlockKind::Math { .. })) => -6.0,
+        // Paragraph margin is per-theme (R7 D-116附注: Night
+        // second paragraph -9 and Github list +14 under the
+        // old uniform 12; see `paragraph_gap_after`). A list
+        // following a paragraph additionally takes the
+        // theme's own paragraph -> list gap (Github 1).
+        BlockKind::Paragraph if matches!(next, Some(BlockKind::List { .. })) => {
+            app.theme.typo.paragraph_list_gap_after * app.font_size() / 16.0 * app.zoom
+        }
+        BlockKind::Paragraph => {
+            app.theme.typo.paragraph_gap_after * app.font_size() / 16.0 * app.zoom
+        }
+        // List -> quote is much tighter in Typora (R4 probe:
+        // quote ink +10 low after a list).
+        BlockKind::List { .. } if matches!(next, Some(BlockKind::BlockQuote)) => 3.0,
+        // List -> list gap is per-theme too (R7: Github
+        // ordered list +13 after the unordered one, last
+        // task item only +2).
+        BlockKind::List { .. } if matches!(next, Some(BlockKind::List { .. })) => {
+            app.theme.typo.list_list_gap_after * app.font_size() / 16.0 * app.zoom
+        }
+        BlockKind::List { .. } | BlockKind::DefinitionList => 12.0,
+        // Quote -> hr: Typora's rule sits 17px under the quote
+        // bar (R3), not 21.
+        BlockKind::BlockQuote if matches!(next, Some(BlockKind::Hr)) => {
+            app.theme.typo.quote_hr_gap
+        }
+        BlockKind::BlockQuote | BlockKind::Callout { .. } => 12.0,
+        BlockKind::CodeBlock { .. } => app.theme.typo.code_gap_after,
+        // Diagrams carry their own layout margin; Typora's
+        // gap after one is just that margin (R4 D-46).
+        BlockKind::Diagram { .. } => 0.0,
+        // Table -> code gap is 21px in Typora (R3).
+        BlockKind::Table => app.theme.typo.table_gap_after,
+        BlockKind::Hr => 7.0,
+        BlockKind::Math { .. } => 13.0,
+        // YAML -> heading: Typora collapses the margins, so the
+        // pair is much tighter than YAML -> paragraph (lane E
+        // measured 7/14; the YAML block grew 5px in R3 to its
+        // measured 71px, so the gap gives those 5 back and the
+        // H1 ink top stays where E verified it, D-83).
+        BlockKind::Yaml if matches!(next, Some(BlockKind::Heading(_))) => 2.0,
+        // TOC -> heading: per-theme gap under the TOC list
+        // (R4 D-112 Github; R5 D-115 the other themes).
+        BlockKind::Toc => {
+            app.theme.typo.toc_geom.2 * app.font_size() / 16.0 * app.zoom
+        }
+        BlockKind::Yaml => 14.0,
+        BlockKind::FootnoteDef { .. } => 12.0,
+        BlockKind::Html => 12.0,
+    }
 }
 
 
 /// Context menu for a cross-block selection (Copy/Cut/Paste/
 /// Select All on the selection, Typora-style). Returns true when
 /// shown, replacing the block/spell/table menu.
-fn doc_sel_context_menu(app: &mut OpenMdApp, ui: &mut Ui) -> bool {
+fn doc_sel_context_menu(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) -> bool {
     if app.doc_sel_range().is_none() {
         return false;
     }
-    use crate::menus::{row, sc, sep, style_of, Row};
-    let st = style_of(app);
-    let k = "ctx-menu";
-    let w = 230.0;
-    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-    if row(ui, &st, k, w, Row::new(&app.t("edit.copy")).shortcut(sc(app, "copy"))).clicked() {
-        app.edit_copy();
-        ui.close();
-    }
-    if row(
-        ui,
-        &st,
-        k,
-        w,
-        Row::new(&app.t("edit.copy_markdown")).shortcut(sc(app, "copy_markdown")),
-    )
-    .clicked()
-    {
-        app.copy_markdown();
-        ui.close();
-    }
-    if row(ui, &st, k, w, Row::new(&app.t("edit.cut")).shortcut(sc(app, "cut"))).clicked() {
-        app.edit_cut();
-        ui.close();
-    }
-    if row(ui, &st, k, w, Row::new(&app.t("edit.paste")).shortcut(sc(app, "paste"))).clicked() {
-        let ctx = ui.ctx().clone();
-        app.context_paste_selection(&ctx);
-        ui.close();
-    }
-    sep(ui, &st, k, w);
-    crate::menus::submenu(ui, &st, k, w, &app.t("menu.format"), |ui| {
-        crate::menus::format_items(app, ui, &st);
-    });
-    crate::menus::submenu(ui, &st, k, w, &app.t("menu.paragraph"), |ui| {
-        crate::menus::paragraph_items(app, ui, &st);
-    });
-    crate::menus::submenu(ui, &st, k, w, &app.t("menu.insert"), |ui| {
-        crate::menus::insert_items(app, ui, &st);
-    });
-    sep(ui, &st, k, w);
-    if row(
-        ui,
-        &st,
-        k,
-        w,
-        Row::new(&app.t("edit.select_all")).shortcut(sc(app, "select_all")),
-    )
-    .clicked()
-    {
-        app.context_select_all();
-        ui.close();
-    }
+    crate::menus::context_menu(app, ui, idx);
     true
 }
 
-fn render_footnotes(app: &mut OpenMdApp, ui: &mut Ui) {
-    if app.parsed.footnotes.is_empty() {
-        return;
-    }
-    // Footnote definitions render out of source order at the end
-    // of the document, but their text runs record selection
-    // geometry with their true source offsets (v19): dragging
-    // within the footnote area selects/copies the definition
-    // text. (Hit-testing is by screen geometry, so the
-    // out-of-order source position is not a problem.)
-    ui.separator();
-    ui.label(
-        RichText::new(app.t("render.footnotes"))
-            .small()
-            .family(crate::cjk_fonts::bold_family_of(&app.body_font_family()))
-            .color(app.theme.muted),
-    );
-    // Definitions are collected here once, in first-reference
-    // order, numbered to match the superscript references;
-    // duplicate definitions of one label show only the first.
-    let mut seen = std::collections::HashSet::new();
-    let notes: Vec<_> = app
-        .parsed
-        .footnotes
-        .iter()
-        .filter(|f| seen.insert(f.label.clone()))
-        .cloned()
-        .collect();
-    for (i, fnote) in notes.iter().enumerate() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let label = RichText::new(format!("{}. ", i + 1))
-                .small()
-                .color(app.theme.link);
-            if ui.link(label).clicked() {
-                // Clicking the number edits the definition source.
-                if let Some(bi) = app.parsed.blocks.iter().position(|b| {
-                    matches!(&b.kind, BlockKind::FootnoteDef { label: l } if *l == fnote.label)
-                }) {
-                    app.inner_click = true;
-                    app.start_editing(bi);
-                }
-            }
-            render_span_widgets(app, ui, &fnote.spans, app.font_size() - 1.0, false);
-        });
-    }
+fn render_footnotes(_app: &mut OpenMdApp, _ui: &mut Ui) {
+    // Definitions render in place at their source position
+    // (Typora, R3 D-49); there is no collected end section.
 }
 
 /// `OPENMD_VIRT_DEBUG=1` enables one-line-per-block stderr logging of
@@ -1627,6 +1955,20 @@ fn virt_frame_log(viewport: egui::Rect, first: usize, last: usize, total: f32) {
 
 fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
     let block = app.parsed.blocks[idx].clone();
+    // F-27: a fence typed live gains its language inside the
+    // editor (no fresh start_editing), so warm from the buffer's
+    // fence line too; the call de-duplicates per language.
+    if matches!(block.kind, BlockKind::CodeBlock { .. }) {
+        let first = app.edit_buf.lines().next().unwrap_or("");
+        let lang = first
+            .trim_start()
+            .trim_start_matches('`')
+            .trim_start_matches('~')
+            .trim();
+        if !lang.is_empty() {
+            warm_code_language(lang);
+        }
+    }
     let rows = block.source.lines().count().max(1).min(30);
     // Typora-like in-place editing (small cut of the whole-block
     // source-frame item): no blue focus frame, proportional font
@@ -1639,15 +1981,23 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
             | BlockKind::Table
             | BlockKind::Html
     );
-    let font = if mono {
+    let code_lang = match &block.kind {
+        BlockKind::CodeBlock { lang } => Some(lang.clone().unwrap_or_default()),
+        _ => None,
+    };
+    let font = if code_lang.is_some() {
+        // Same size as the rendered code block (R3 D-43).
+        FontId::monospace(app.font_size() * 0.875 * app.zoom)
+    } else if mono {
         FontId::monospace(app.font_size() * app.zoom)
     } else {
+        // F-36: instant rendering on shows a heading as
+        // body-size source, so the editor font (caret
+        // metrics) follows suit.
         let size = match &block.kind {
-            BlockKind::Heading(1) => app.font_size() + 13.0,
-            BlockKind::Heading(2) => app.font_size() + 9.0,
-            BlockKind::Heading(3) => app.font_size() + 5.0,
-            BlockKind::Heading(4) => app.font_size() + 2.0,
-            BlockKind::Heading(6) => app.font_size() - 1.0,
+            BlockKind::Heading(level) if !app.config.instant_render => {
+                app.theme.heading_size(*level, app.font_size())
+            }
             _ => app.font_size(),
         } * app.zoom;
         FontId::new(size, app.body_font_family())
@@ -1664,14 +2014,8 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         body_family: app.body_font_family(),
         bold_family: crate::cjk_fonts::bold_family_of(&app.body_font_family()),
         size: app.font_size() * app.zoom,
-        heading_sizes: [
-            (app.font_size() + 13.0) * app.zoom,
-            (app.font_size() + 9.0) * app.zoom,
-            (app.font_size() + 5.0) * app.zoom,
-            (app.font_size() + 2.0) * app.zoom,
-            app.font_size() * app.zoom,
-            (app.font_size() - 1.0) * app.zoom,
-        ],
+        heading_sizes: [1, 2, 3, 4, 5, 6]
+            .map(|level| app.theme.heading_size(level, app.font_size()) * app.zoom),
         line_height_mult: app.line_height_mult(),
         text: app.theme.text,
         muted: app.theme.muted,
@@ -1680,13 +2024,48 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         code_bg: app.theme.code_bg,
         code_text: app.theme.code_text,
         highlight: app.theme.highlight,
+        marker: if app.theme.dark {
+            Color32::from_rgb(0x6a, 0x73, 0x7d)
+        } else {
+            Color32::from_rgb(0xc4, 0xc9, 0xce)
+        },
     };
     let kind_for_layout = block.kind.clone();
     let ext_for_layout = app.ext;
+    // F-36: instant_render on = block source at body size +
+    // all inline markers; off = construct under cursor only,
+    // block prefix hidden (Typora measured in R5).
+    let show_all_markers = app.config.instant_render;
+    let cursor_for_layout = app.edit_cursor.clone().unwrap_or(0..0);
+    // D-10: code_wrap off must not wrap in the editor
+    // either (see editor_wrap_max_width).
+    let no_wrap_code = code_lang.is_some() && !app.config.code_wrap;
+    let code_tokens = app.theme.clone();
+    let code_size = app.font_size() * 0.875 * app.zoom;
+    let search_highlights = editor_search_highlights(app);
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
         let text = buf.as_str();
-        let mut job = if text.len() <= crate::inline_edit::MAX_STYLED_BYTES {
-            crate::inline_edit::layout_job(text, &kind_for_layout, &ext_for_layout, &edit_theme)
+        let mut job = if let Some(lang) = &code_lang {
+            // Highlighted in-place code editing (R3 D-43).
+            if text.len() <= crate::inline_edit::MAX_STYLED_BYTES {
+                code_editor_layout_job(text, lang, &code_tokens, code_size)
+            } else {
+                egui::text::LayoutJob::simple(
+                    text.to_string(),
+                    FontId::monospace(code_size),
+                    code_tokens.code_text,
+                    wrap_width,
+                )
+            }
+        } else if text.len() <= crate::inline_edit::MAX_STYLED_BYTES {
+            crate::inline_edit::layout_job_ex(
+                text,
+                &kind_for_layout,
+                &ext_for_layout,
+                &edit_theme,
+                cursor_for_layout.clone(),
+                show_all_markers,
+            )
         } else {
             // Oversized block: plain editor, but at the
             // block's own size — a giant heading must not
@@ -1704,73 +2083,423 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                 wrap_width,
             )
         };
-        job.wrap.max_width = wrap_width;
+        job.wrap.max_width = editor_wrap_max_width(no_wrap_code, wrap_width);
+        apply_search_highlight(&mut job, &search_highlights);
         ui.fonts(|f| f.layout_job(job))
     };
     // A quote keeps its bar + indent while editing, and a
     // level-1/2 heading keeps its rule, so focus/blur does not
     // shift the block vertically or horizontally.
+    // F-36: this holds with instant rendering on too —
+    // Typora's active quote keeps the bar and never shows
+    // `>` (the heading `#` is the one that shows).
     let is_quote = matches!(block.kind, BlockKind::BlockQuote);
+    if !no_wrap_code
+        && app
+            .code_hscroll_bar
+            .is_some_and(|(bidx, _, _, _)| bidx == idx)
+    {
+        // Wrap back on (or another block kind): the
+        // recorded scrollbar rect must not keep stealing
+        // presses from text selection (D-10).
+        app.code_hscroll_bar = None;
+        app.code_hscroll_drag = None;
+    }
     let frame_margin = if is_quote {
         egui::Margin {
-            left: 16,
+            left: app.theme.typo.quote_geom.0,
             right: 0,
-            top: 2,
+            top: 0,
             bottom: 2,
+        }
+    } else if code_lang.is_some() {
+        // Match the rendered code block's frame so clicking
+        // into it does not shift the text or the next block
+        // (R6 D-43: the editor is 4px taller than the
+        // rendered block — egui TextEdit's default (4,2)
+        // margin, now zeroed below for code — and the hidden
+        // fence lines add 1px top and bottom, so the frame
+        // margins give 1 back on each side).
+        let cg = app.theme.typo.code_geom;
+        egui::Margin {
+            left: cg.2,
+            right: cg.2,
+            top: cg.3 - 1,
+            bottom: cg.4 - 1,
         }
     } else {
         egui::Margin::ZERO
     };
-    let out = egui::Frame::new()
-        .inner_margin(frame_margin)
-        .show(ui, |ui| {
+    let mut frame = egui::Frame::new().inner_margin(frame_margin);
+    if code_lang.is_some() {
+        let cg = app.theme.typo.code_geom;
+        frame = frame
+            .fill(app.theme.code_bg)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                cg.6.unwrap_or(Color32::TRANSPARENT),
+            ))
+            .corner_radius(cg.7);
+    }
+    // Code blocks sit inset inside the column in some themes
+    // (R4 D-73); the editor keeps the same inset.
+    let code_inset = if code_lang.is_some() {
+        app.theme.typo.code_geom
+    } else {
+        (0.0, 0.0, 0, 0, 0, 0.0, None, 0.0)
+    };
+    let frame_out = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            ui.add_space(code_inset.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let w = (ui.available_width() - code_inset.1).max(50.0);
+                ui.set_width(w);
+                frame.show(ui, |ui| {
+            // R5 D-10: code_wrap off must not wrap in the
+            // editor either — give the TextEdit the longest
+            // line's width inside a horizontal scroll area,
+            // like the rendered block. (The layouter also
+            // ignores egui's viewport-capped wrap width;
+            // sizing alone still wrapped, R6.)
+            let editor_width = if no_wrap_code {
+                // Actual layout width of the longest line
+                // (R6 review): chars * width('M') under-
+                // measured CJK and Tab lines, which still
+                // wrapped with code_wrap off.
+                let longest = longest_line_layout_width(
+                    ui,
+                    &app.edit_buf,
+                    FontId::monospace(code_size),
+                    app.config.tab_width.max(1) as usize,
+                    app.theme.text,
+                );
+                (longest + 24.0).max(ui.available_width())
+            } else {
+                f32::INFINITY
+            };
+            // Code blocks: desired_rows must not count the
+            // fence lines — egui's minimum height is
+            // rows*row_height, so counting fences made the
+            // editor 4px taller than the rendered block
+            // (one-line blocks a full pitch taller) and the
+            // next block jumped on click (R5 D-43). The
+            // galley (content pitch + 1px fence lines)
+            // drives the height instead.
+            let editor_rows = if code_lang.is_some() { 1 } else { rows };
             let editor = egui::TextEdit::multiline(&mut app.edit_buf)
+                // Stable id (F-15): the auto id shifted when
+                // the find bar closed, so the editor that
+                // Esc-from-find landed in lost its focus and
+                // committed before typing could land.
+                .id_salt(("block-editor", idx))
                 .font(font)
                 .frame(false)
-                .desired_width(f32::INFINITY)
-                .desired_rows(rows);
-            if inline_expand {
+                // Code editor: no TextEdit margin (see frame
+                // margin above); prose keeps the default.
+                // List editor (F-36 R7): item rows carry the
+                // rendered pitch (see inline_edit
+                // list_row_overrides) with glyphs top-aligned,
+                // so the top margin grows by 2 to put the
+                // first ink where the rendered row puts it,
+                // and the bottom margin goes negative — the
+                // last row's pitch padding already covers the
+                // space the rendered block leaves below its
+                // last item, so the next block does not move.
+                .margin(if code_lang.is_some() {
+                    egui::Margin::ZERO
+                } else if matches!(block.kind, BlockKind::List { .. }) {
+                    egui::Margin {
+                        left: 4,
+                        right: 4,
+                        top: 4,
+                        bottom: -6,
+                    }
+                } else {
+                    egui::Margin::symmetric(4, 2)
+                })
+                .desired_width(editor_width)
+                .desired_rows(editor_rows);
+            if no_wrap_code {
+                // D-10: drive the horizontal scrollbar from
+                // raw pointer state (like image handles).
+                // The egui scrollbar under the block row /
+                // TextEdit never won the drag — it became a
+                // text selection instead of scrolling.
+                if app
+                    .code_hscroll_bar
+                    .is_some_and(|(bidx, _, _, _)| bidx != idx)
+                {
+                    app.code_hscroll_offset = 0.0;
+                    app.code_hscroll_drag = None;
+                }
+                let (pressed, down, released, pointer_pos) = ui.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.primary_released(),
+                        i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                    )
+                });
+                if let (Some((bidx, bar, content_w, viewport_w)), Some(pos)) =
+                    (app.code_hscroll_bar, pointer_pos)
+                {
+                    if bidx == idx && content_w > viewport_w {
+                        let max_off = content_w - viewport_w;
+                        let thumb_w = (viewport_w * viewport_w / content_w)
+                            .clamp(24.0, bar.width());
+                        let track = (bar.width() - thumb_w).max(1.0);
+                        if pressed && bar.contains(pos) {
+                            let thumb_left = bar.left()
+                                + track * (app.code_hscroll_offset / max_off);
+                            let grab = pos.x - thumb_left;
+                            app.code_hscroll_drag = Some(
+                                if (0.0..=thumb_w).contains(&grab) {
+                                    grab
+                                } else {
+                                    thumb_w / 2.0
+                                },
+                            );
+                        }
+                        if let Some(grab) = app.code_hscroll_drag {
+                            if down {
+                                app.code_hscroll_offset =
+                                    ((pos.x - grab - bar.left()) / track * max_off)
+                                        .clamp(0.0, max_off);
+                                app.inner_click = true;
+                                ui.ctx().request_repaint();
+                            }
+                            if released || !down {
+                                app.code_hscroll_drag = None;
+                                app.inner_click = true;
+                            }
+                        }
+                    }
+                }
+                let scroll_out = egui::ScrollArea::horizontal()
+                    .id_salt(("code-editor-hscroll", idx))
+                    .auto_shrink([false, true])
+                    .horizontal_scroll_offset(app.code_hscroll_offset)
+                    .show(ui, |ui| {
+                        ui.set_min_width(editor_width);
+                        editor.layouter(&mut layouter).show(ui)
+                    });
+                if app.code_hscroll_drag.is_none() {
+                    // Wheel / scroll-to-caret readback.
+                    app.code_hscroll_offset = scroll_out.state.offset.x;
+                }
+                let inner_rect = scroll_out.inner_rect;
+                app.code_hscroll_bar = Some((
+                    idx,
+                    // inner_rect is the prepare-stage rect
+                    // (its height is not the content height);
+                    // the bar sits below the content.
+                    egui::Rect::from_min_size(
+                        egui::pos2(
+                            inner_rect.left(),
+                            inner_rect.top() + scroll_out.content_size.y,
+                        ),
+                        egui::vec2(inner_rect.width(), 14.0),
+                    ),
+                    scroll_out.content_size.x,
+                    inner_rect.width(),
+                ));
+                scroll_out.inner
+            } else if inline_expand || code_lang.is_some() {
                 editor.layouter(&mut layouter).show(ui)
             } else {
                 editor.show(ui)
             }
+                })
+            })
+            .inner
         })
         .inner;
+    let out = frame_out.inner;
     if is_quote {
-        let rect = out.response.rect;
+        let rect = frame_out.response.rect;
         ui.painter().rect_filled(
             egui::Rect::from_min_size(
-                egui::pos2(rect.min.x - 16.0, rect.min.y - 2.0),
-                egui::vec2(3.0, rect.height() + 4.0),
+                egui::pos2(
+                    rect.min.x + app.theme.typo.quote_geom.1,
+                    rect.min.y,
+                ),
+                egui::vec2(app.theme.typo.quote_geom.2, rect.height()),
             ),
             0.0,
             app.theme.quote_bar,
         );
     }
-    if matches!(block.kind, BlockKind::Heading(1 | 2)) {
+    if inline_expand {
+        // F-36: paint the rendered bullet / number /
+        // checkbox / nested quote bar over the hidden
+        // prefix slot (see inline_edit::prefix_overlays).
+        draw_editor_prefix_overlays(app, ui, &out, &block.kind);
+    }
+    if let Some(lang) = &code_lang {
+        // Language box below the block's bottom-right while
+        // the cursor is inside it, like Typora (R3 D-43).
+        if !lang.is_empty() {
+            let rect = frame_out.response.rect;
+            let font = FontId::monospace(12.0);
+            // Typora's language box is a fixed 182x26 input
+            // with the text centred, not a shrink-wrapped
+            // pill at the right edge (R4 D-43).
+            // R8 D-43: Typora's box top is 471, 4px below
+            // ours on the frame bottom (467).
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(rect.right() - 182.0, rect.bottom() + 4.0),
+                egui::vec2(182.0, 26.0),
+            );
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new(("code-lang-box", idx)),
+            ));
+            // Boxed input look (R5 D-43): Typora's label is a
+            // white bordered box with centred text; the old
+            // panel_alt fill had no border and read as plain
+            // text pressed against the next block.
+            painter.rect(
+                bar,
+                2.0,
+                app.theme.bg,
+                egui::Stroke::new(1.0_f32, app.theme.border),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                bar.center() - egui::vec2(0.0, 1.0),
+                Align2::CENTER_CENTER,
+                lang,
+                font,
+                app.theme.text,
+            );
+        }
+    }
+    if matches!(block.kind, BlockKind::Heading(1 | 2)) && !app.config.instant_render {
         ui.separator();
     }
+    // F-39: the active block gets spell wavy underlines too
+    // (previously only non-active rendered blocks did, so
+    // clicking into a misspelled paragraph hid every wave).
+    if inline_expand && app.spell_enabled() {
+        draw_editor_spell_waves(app, ui, &out.galley, out.galley_pos, &block.kind);
+    }
     // Typing transforms (auto-pair / smart punctuation / tab
-    // width); disabled inside code/diagram blocks.
+    // width / Enter continuation + Preview block generation);
+    // disabled inside code/diagram blocks. Shift+Enter is a
+    // soft break: no transform at all that frame.
     if out.response.changed() {
-        let in_code = matches!(
+        app.note_typing();
+        // A lone fence opener line (` ```rust ` / `$$`) parses as
+        // a code/math block already, but Enter must still run
+        // the Preview transform that generates the closing
+        // fence (F-02).
+        let fence_opener_only = {
+            let prev = app.prev_edit_buf.trim();
+            !prev.contains('\n')
+                && (prev.starts_with("```")
+                    || prev.starts_with("~~~")
+                    || prev == "$$")
+        };
+        let in_code = !fence_opener_only
+            && matches!(
+                block.kind,
+                openmd_markdown::BlockKind::CodeBlock { .. }
+                    | openmd_markdown::BlockKind::Diagram { .. }
+            );
+        let preview_breaks = fence_opener_only
+            || !matches!(
             block.kind,
             openmd_markdown::BlockKind::CodeBlock { .. }
                 | openmd_markdown::BlockKind::Diagram { .. }
-        );
-        if let Some((text, cursor)) = app.typing_transform(
-            &app.prev_edit_buf.clone(),
-            &app.edit_buf.clone(),
-            in_code,
-        ) {
-            app.edit_buf = text;
-            let mut state = out.state.clone();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(cursor),
-                )));
-            state.store(ui.ctx(), out.response.id);
+                | openmd_markdown::BlockKind::Math { .. }
+                | openmd_markdown::BlockKind::Table
+                | openmd_markdown::BlockKind::Html
+                | openmd_markdown::BlockKind::Yaml
+                | openmd_markdown::BlockKind::FootnoteDef { .. }
+            );
+        let (batched, shift_enter) = ui.input(|i| {
+            (
+                !i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.shift)
+                }),
+            )
+        });
+        let mut cursor_byte = out.cursor_range.map(|r| {
+            let range = r.as_sorted_char_range();
+            crate::util::char_range_to_byte_range(
+                &app.edit_buf,
+                range.start,
+                range.end,
+            )
+            .0
+        });
+        if !shift_enter {
+            // F-44: typing at the closing fence's line
+            // start (empty/folded code landing) becomes a
+            // content line, never merges into the fence.
+            let fence_fix = {
+                let primary_byte = out.cursor_range.map(|r| {
+                    app.edit_buf
+                        .char_indices()
+                        .nth(r.primary.index)
+                        .map(|(b, _)| b)
+                        .unwrap_or(app.edit_buf.len())
+                });
+                code_fence_end_insert_fix(
+                    &app.prev_edit_buf.clone(),
+                    &app.edit_buf.clone(),
+                    primary_byte,
+                )
+            };
+            if let Some((text, cursor)) = fence_fix.or_else(|| {
+                app.typing_transform_ctx(
+                    &app.prev_edit_buf.clone(),
+                    &app.edit_buf.clone(),
+                    in_code,
+                    preview_breaks,
+                    out.cursor_range.map(|r| r.primary.index),
+                    batched,
+                )
+            }) {
+                app.edit_buf = text;
+                cursor_byte = Some(
+                    app.edit_buf
+                        .char_indices()
+                        .nth(cursor)
+                        .map(|(b, _)| b)
+                        .unwrap_or(app.edit_buf.len()),
+                );
+                if let Some(byte) = cursor_byte {
+                    app.edit_cursor = Some(byte..byte);
+                }
+                let mut state = out.state.clone();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(cursor),
+                    )));
+                state.store(ui.ctx(), out.response.id);
+            }
+        }
+        if app.prev_edit_buf != app.edit_buf {
+            app.prev_edit_buf = app.edit_buf.clone();
+        }
+        // The buffer became a different block (or several):
+        // commit and re-enter at the cursor so the rest of
+        // the session edits the block the cursor is actually
+        // in, with that block's rendering and Enter rules.
+        if let Some(byte) = cursor_byte {
+            if app.maybe_commit_structural_edit(byte) {
+                return;
+            }
         }
     }
     if app.prev_edit_buf != app.edit_buf {
@@ -1807,9 +2536,26 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                 .nth(cursor_char)
                 .map(|(b, _)| b)
                 .unwrap_or(app.edit_buf.len());
+            let prev_buf = app.edit_buf.clone();
             app.edit_buf.insert_str(byte, &typed);
+            // F-44: same fence-end protection on this
+            // buffered-typing path as on changed() above.
+            let (fixed, fixed_char) = {
+                match code_fence_end_insert_fix(
+                    &prev_buf,
+                    &app.edit_buf.clone(),
+                    Some(byte + typed.len()),
+                ) {
+                    Some((text, cursor)) => (Some(text), Some(cursor)),
+                    None => (None, None),
+                }
+            };
+            if let Some(text) = fixed {
+                app.edit_buf = text;
+            }
             app.prev_edit_buf = app.edit_buf.clone();
-            let new_char = cursor_char + typed.chars().count();
+            let new_char =
+                fixed_char.unwrap_or_else(|| cursor_char + typed.chars().count());
             app.pending_edit_cursor = Some(egui::text::CCursorRange::one(
                 egui::text::CCursor::new(new_char),
             ));
@@ -1827,7 +2573,9 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         m.set_focus_lock_filter(
             out.response.id,
             egui::EventFilter {
-                tab: app.completion.is_some(),
+                // Tab is editor input (table cells, list indent,
+                // literal tab), never focus traversal (F-22).
+                tab: true,
                 horizontal_arrows: true,
                 vertical_arrows: true,
                 escape: true,
@@ -1852,6 +2600,20 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
     // and pending_edit_cursor together; the widget still reports the
     // old cursor this frame, so keep the programmatic one until the
     // pending cursor has been applied below.
+    if !show_all_markers {
+        // Marker visibility follows the cursor (F-36); the
+        // layouter captured the cursor from frame start, so a
+        // move inside the widget needs one more frame.
+        let now = out.cursor_range.map(|r| {
+            let range = r.as_sorted_char_range();
+            let (s, e) =
+                char_range_to_byte_range(&app.edit_buf, range.start, range.end);
+            s..e
+        });
+        if now.as_ref() != Some(&cursor_for_layout) {
+            ui.ctx().request_repaint();
+        }
+    }
     if app.pending_edit_cursor.is_none() {
         app.edit_cursor = out.cursor_range.map(|r| {
         let range = r.as_sorted_char_range();
@@ -1878,9 +2640,15 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
     // characters would insert there, reordering the input
     // ("au" + pending 2, then "tof" already in, then "oc"
     // inserted at 2). Keep the cursor where the typing left it.
+    let was_just_started = app.edit_just_started;
     let just_started_typed = app.edit_just_started && out.response.changed();
     if app.edit_just_started {
         out.response.request_focus();
+        // Focus only takes effect next frame; make sure that
+        // frame happens even when nothing else repaints (F-15:
+        // Esc from find landed in the editor but no frame
+        // followed, so typing went nowhere).
+        ui.ctx().request_repaint();
         if !just_started_typed {
             // Put the cursor at the end of the block source.
             let mut state = out.state.clone();
@@ -1906,6 +2674,28 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         }
     }
     if out.response.lost_focus() {
+        // F-28: this editor session started this very frame
+        // (blank-area click above/below while another edit was
+        // open: the click surrendered the old editor's focus,
+        // the pointer handler committed it and re-entered at
+        // the click offset, and this widget — same id — reports
+        // that surrender as lost_focus). Committing here closed
+        // the brand-new session before any typing, so the next
+        // word went nowhere. Keep the session and take focus.
+        if was_just_started {
+            out.response.request_focus();
+            return;
+        }
+        // D-10: pressing the no-wrap code editor's
+        // horizontal scrollbar surrenders the TextEdit's
+        // focus; committing here exited the editor before
+        // the drag could scroll. Keep the session (the
+        // drag state was set above, before the widget
+        // showed) and take focus back.
+        if app.code_hscroll_drag.is_some() {
+            out.response.request_focus();
+            return;
+        }
         // Defence in depth (B1): Escape is normally consumed in
         // handle_shortcuts before rendering, so focus is never
         // lost to it. If an Escape still lands here (a path
@@ -1986,25 +2776,39 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                         out.response.rect.max.y + 2.0,
                     ))
                     .show(ui.ctx(), |ui| {
+                        // Typora completion card: white, soft
+                        // shadow, ~172px wide, left-aligned
+                        // 32px rows (emoji + :name:).
                         egui::Frame::new()
-                            .fill(app.theme.panel)
+                            .fill(app.theme.bg)
                             .stroke(egui::Stroke::new(1.0_f32, app.theme.border))
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(4, 3))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(4, 4))
+                            .shadow(egui::Shadow {
+                                offset: [0, 4],
+                                blur: 16,
+                                spread: 0,
+                                color: Color32::from_black_alpha(50),
+                            })
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
                                     for (i, (label, _)) in comp.items.iter().enumerate() {
-                                        let btn = ui.add_sized(
-                                            [180.0, 22.0],
-                                            egui::Button::new(label)
-                                                .frame(i == comp.selected)
-                                                .fill(if i == comp.selected {
-                                                    app.theme.panel_alt
-                                                } else {
-                                                    Color32::TRANSPARENT
-                                                }),
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(172.0, 32.0),
+                                            egui::Sense::click(),
                                         );
-                                        if btn.clicked() {
+                                        if i == comp.selected || resp.hovered() {
+                                            ui.painter().rect_filled(rect, 4.0, app.theme.panel_alt);
+                                        }
+                                        ui.painter().text(
+                                            egui::Pos2::new(rect.left() + 10.0, rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            label,
+                                            egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                                            app.theme.text,
+                                        );
+                                        if resp.clicked() {
                                             clicked = Some(i);
                                         }
                                     }
@@ -2030,35 +2834,223 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         app.cancel_edit();
         return;
     }
-    if !app.ime_composing
-        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-        && matches!(block.kind, BlockKind::Heading(_))
-    {
-        // Enter in a heading starts the next paragraph and keeps
-        // editing (v17-c; this used to commit + exit, dropping the
-        // following keystrokes for keyboard-only users).
-        app.heading_enter_new_paragraph();
+    // Enter semantics (heading -> new paragraph, list/quote
+    // continuation, table/fence generation, paragraph break)
+    // live in the typing transform above, keyed on the cursor
+    // line — not on the block kind the session started in.
+    // The old heading-only branch here fired on every Enter
+    // of a session that began in a heading and shredded list
+    // continuation markers.
+}
+
+/// Mark every span in a block tree italic (quote typography
+/// for themes whose blockquotes are italic throughout).
+fn force_italic_block(block: &mut Block) {
+    for span in &mut block.spans {
+        span.italic = true;
+    }
+    for item in &mut block.items {
+        for span in &mut item.spans {
+            span.italic = true;
+        }
+        for child in &mut item.children {
+            force_italic_block(child);
+        }
+    }
+    for row in &mut block.rows {
+        for cell in row {
+            for span in cell {
+                span.italic = true;
+            }
+        }
+    }
+    for child in &mut block.children {
+        force_italic_block(child);
     }
 }
 
-fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, interactive: bool) {
+/// True when a display formula carries its own number
+/// (`\tag`, `\notag`, or a numbered environment), so
+/// auto-numbering neither renumbers it nor counts it —
+/// the same rule the HTML exporter applies on the parsed
+/// tree (here a source scan, since Preview must not
+/// re-parse TeX per frame; a `\tag` inside `\text{}` is
+/// the accepted false positive).
+fn tex_has_own_number(tex: &str) -> bool {
+    tex.contains("\\tag")
+        || tex.contains("\\notag")
+        || tex.contains("\\nonumber")
+        || tex.contains("\\begin{align}")
+        || tex.contains("\\begin{gather}")
+        || tex.contains("\\begin{multline}")
+        || tex.contains("\\begin{equation}")
+}
+
+/// Auto-number for a display math block (R7 review P1-2):
+/// its 1-based ordinal among display equations without
+/// their own number, in document order (quote/list/callout
+/// children included), or `None` when the setting is off
+/// or the equation numbers itself.
+fn equation_number(app: &OpenMdApp, block: &Block) -> Option<usize> {
+    if app.config.math_auto_number != "auto" {
+        return None;
+    }
+    let BlockKind::Math { tex } = &block.kind else {
+        return None;
+    };
+    if tex_has_own_number(tex) {
+        return None;
+    }
+    fn count_before(blocks: &[Block], start: usize) -> usize {
+        let mut n = 0;
+        for b in blocks {
+            if b.source_start >= start {
+                continue;
+            }
+            if let BlockKind::Math { tex } = &b.kind {
+                if !tex_has_own_number(tex) {
+                    n += 1;
+                }
+            }
+            n += count_before(&b.children, start);
+            for item in &b.items {
+                n += count_before(&item.children, start);
+            }
+        }
+        n
+    }
+    Some(count_before(&app.parsed.blocks, block.source_start) + 1)
+}
+
+/// `top_level` distinguishes a document block from a
+/// quote/list/callout child (which renders with its
+/// parent's `idx`): only the former can be the document-
+/// opening paragraph for D-116 top space.
+fn render_block(
+    app: &mut OpenMdApp,
+    ui: &mut Ui,
+    block: &Block,
+    idx: usize,
+    interactive: bool,
+    top_level: bool,
+) {
     let theme = app.theme.clone();
     match &block.kind {
         BlockKind::Heading(level) => {
-            let size = match level {
-                1 => app.font_size() + 13.0,
-                2 => app.font_size() + 9.0,
-                3 => app.font_size() + 5.0,
-                4 => app.font_size() + 2.0,
-                5 => app.font_size(),
-                _ => app.font_size() - 1.0,
-            } * app.zoom;
-            render_aligned_spans(app, ui, block, size, true);
-            if *level <= 2 {
-                ui.separator();
+            let level = *level;
+            let li = level.clamp(1, 6) as usize - 1;
+            let typo = theme.typo.clone();
+            let size = app.theme.heading_size(level, app.font_size()) * app.zoom;
+            // Per-theme heading top margin (px at 16px body).
+            // First block: no extra, the column top padding
+            // already sets it off from the menu bar.
+            if idx > 0 {
+                // Github/Night token tops are lane E's measured
+                // 4/0/0/5/5/5; other themes carry their own.
+                ui.add_space(typo.heading_margins[li].0 * app.font_size() / 16.0 * app.zoom);
+            } else {
+                // A heading opening the document keeps the
+                // theme's first-block top space (R4 D-110:
+                // Github 11px, the display themes 65-120px;
+                // after YAML the margins collapse instead).
+                ui.add_space(
+                    typo.first_heading_top * app.font_size() / 16.0 * app.zoom,
+                );
+            }
+            // Headings always take the heading colour (regular
+            // Night H1/H4/H6 rendered in body grey before,
+            // R4 D-61), with per-level overrides; H6 grey is
+            // a per-theme property (Github).
+            let color = if level >= 6 && theme.h6_muted {
+                Some(theme.muted)
+            } else {
+                Some(
+                    typo.heading_color_overrides[li]
+                        .unwrap_or(theme.heading),
+                )
+            };
+            // Clone the block to apply theme typography that
+            // lives on spans/alignment: centred display
+            // headings (Whitey H1-H3) and italic H3.
+            let mut hblock = block.clone();
+            if typo.heading_center[li] {
+                hblock.align = Some(openmd_markdown::Align::Center);
+            }
+            if typo.heading_italic[li] {
+                for span in &mut hblock.spans {
+                    span.italic = true;
+                }
+            }
+            // Heading font class may differ from the body
+            // (Pixyll: sans headings, serif body). Swap the
+            // theme family for this block only; span rendering
+            // reads it through `body_font_family`.
+            let saved_family = app.theme.font_family;
+            if let Some(serif) = typo.heading_serif {
+                app.theme.font_family = Some(if serif { "serif" } else { "sansSerif" });
+            }
+            let bold = typo.heading_bold[li];
+            render_aligned_spans_styled(app, ui, &hblock, size, bold, 1.25, color);
+            app.theme.font_family = saved_family;
+            match typo.heading_rule[li] {
+                crate::theme::HeadingRule::Full => {
+                    // Lane E's measured rule geometry (4px above
+                    // the line, 1px below) and Github colour
+                    // #EEEEEE; dark themes use the quote bar,
+                    // other light themes their border token.
+                    ui.add_space(4.0);
+                    let rect = ui.available_rect_before_wrap();
+                    let y = rect.top();
+                    let rule_color = if theme.dark {
+                        theme.quote_bar
+                    } else if theme.name == "Github" {
+                        Color32::from_rgb(0xee, 0xee, 0xee)
+                    } else {
+                        theme.border
+                    };
+                    ui.painter().line_segment(
+                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                        egui::Stroke::new(1.0_f32, rule_color),
+                    );
+                    ui.add_space(1.0);
+                }
+                crate::theme::HeadingRule::Text => {
+                    // Whitey H2: a short centred rule (100px at
+                    // a 16px body, heading colour) under the
+                    // heading, not a full text-width hairline
+                    // (R3: x644-743, #2F2F2F).
+                    let avail = ui.available_width();
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(avail, 14.0),
+                        egui::Sense::hover(),
+                    );
+                    let cx = rect.center().x;
+                    let half = 50.0 * app.font_size() / 16.0 * app.zoom;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(cx - half, rect.top() + 10.0),
+                            egui::pos2(cx + half, rect.top() + 10.0),
+                        ],
+                        egui::Stroke::new(1.0_f32, theme.heading),
+                    );
+                }
+                crate::theme::HeadingRule::None => {}
             }
         }
         BlockKind::Paragraph => {
+            // R5 D-116: a paragraph opening the document keeps
+            // its top margin (Github ink 65 vs Typora 78); the
+            // H1 case is first_heading_top (D-110). Only a
+            // top-level block qualifies: a quote child of the
+            // first block carries the parent idx and a
+            // source_start of 2, which the old guard let
+            // through (R6 review).
+            if first_paragraph_top_applies(idx, block.source_start, top_level) {
+                ui.add_space(
+                    theme.typo.first_paragraph_top * app.font_size() / 16.0
+                        * app.zoom,
+                );
+            }
             let size = app.font_size() * app.zoom;
             // A paragraph holding a single image (plus whitespace)
             // centres it, Typora-style; inline images among text
@@ -2080,7 +3072,7 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                     let img = img.clone();
                     let start = sp.source_start;
                     ui.vertical_centered(|ui| {
-                        render_image(app, ui, &img, start);
+                        render_image(app, ui, &img, start, top_level);
                     });
                     return;
                 }
@@ -2103,18 +3095,46 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
             // their tinted background below, so the two stay
             // visually distinct.)
             let saved_text = app.theme.text;
-            app.theme.text = theme.muted;
+            if theme.typo.quote_muted {
+                app.theme.text = theme.muted;
+            }
+            // Pixyll/Newsprint quotes are italic throughout.
+            let mut qblock;
+            let block = if theme.typo.quote_italic {
+                qblock = block.clone();
+                force_italic_block(&mut qblock);
+                &qblock
+            } else {
+                block
+            };
             let resp = egui::Frame::new()
                 .inner_margin(egui::Margin {
-                    left: 16,
+                    // Per-theme indent/bar (R3): Night and
+                    // Newsprint sit well inside the column,
+                    // Github's bar is at the edge. No top
+                    // margin: the quote ink sat 5px low (R3).
+                    left: theme.typo.quote_geom.0,
                     right: 0,
-                    top: 2,
+                    top: 0,
                     bottom: 2,
                 })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    for child in &block.children {
-                        render_block(app, ui, child, idx, false);
+                    for (ci, child) in block.children.iter().enumerate() {
+                        if ci > 0 {
+                            // Typora quote line pitch 38/34: the
+                            // gap after a nested quote is tighter
+                            // than after a paragraph (D-20).
+                            let prev = &block.children[ci - 1].kind;
+                            // Continuation after a nested quote
+                            // sits 5px lower in Typora (R4).
+                            ui.add_space(if matches!(prev, BlockKind::BlockQuote) {
+                                theme.typo.quote_child_gaps.1
+                            } else {
+                                theme.typo.quote_child_gaps.0
+                            });
+                        }
+                        render_block(app, ui, child, idx, false, false);
                     }
                     if block.children.is_empty() {
                         render_spans(app, ui, &block.spans, app.font_size() * app.zoom, false);
@@ -2122,8 +3142,15 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                 });
             app.theme.text = saved_text;
             let rect = resp.response.rect;
+            let (bar_x, bar_w) = (
+                rect.left() + theme.typo.quote_geom.1,
+                theme.typo.quote_geom.2,
+            );
             ui.painter().rect_filled(
-                egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                egui::Rect::from_min_size(
+                    egui::pos2(bar_x, rect.top()),
+                    egui::vec2(bar_w, rect.height()),
+                ),
                 0.0,
                 theme.quote_bar,
             );
@@ -2167,7 +3194,7 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                     ui.indent(
                         egui::Id::new(("deflist", idx, child.source_start)),
                         |ui| {
-                            render_block(app, ui, child, idx, false);
+                            render_block(app, ui, child, idx, false, false);
                         },
                     );
                 }
@@ -2182,25 +3209,95 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
         BlockKind::Hr => {
             ui.separator();
         }
-        BlockKind::FootnoteDef { .. } => {
-            // Definitions render once, in the footnotes section at
-            // the end of the document (see render_footnotes), not
-            // duplicated at their source position.
+        BlockKind::FootnoteDef { label } => {
+            // Typora shows the definition in place, small and
+            // grey: `[^ label ]: text` with the label bold
+            // (R3 D-49), not collected at the document end.
+            let size = app.font_size() * app.zoom * 0.875;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let grey = theme.muted;
+                ui.label(RichText::new("[^ ").size(size).color(grey));
+                ui.label(
+                    RichText::new(label.clone())
+                        .size(size)
+                        .strong()
+                        .family(crate::cjk_fonts::bold_family_of(
+                            &app.body_font_family(),
+                        ))
+                        .color(theme.text),
+                );
+                ui.label(RichText::new(" ]: ").size(size).color(grey));
+                render_span_widgets_styled(
+                    app,
+                    ui,
+                    &block.spans,
+                    size,
+                    false,
+                    app.line_height_mult(),
+                    Some(grey),
+                );
+            });
         }
         BlockKind::Yaml => {
-            egui::Frame::new()
-                .fill(theme.panel_alt)
-                .inner_margin(egui::Margin::symmetric(10, 8))
+            let night = app.config.theme == "Night";
+            // Fill is a per-theme token (lane D: Newsprint/Night
+            // plain on the page); Github's exact #F7F7F7 and the
+            // Night transparent/dashed treatment are lane E's
+            // measured values.
+            let yaml_fill = if night {
+                Color32::TRANSPARENT
+            } else if !theme.typo.yaml_fill {
+                theme.bg
+            } else if let Some(bg) = theme.typo.yaml_bg {
+                bg
+            } else if app.config.theme == "Github" {
+                Color32::from_rgb(0xf7, 0xf7, 0xf7)
+            } else {
+                theme.panel_alt
+            };
+            // Per-theme YAML geometry (R3): Github two lines
+            // 71px at pitch ~20, Whitey 87 at pitch 27, etc.
+            let (pad_x, pad_top, pad_bottom, pitch) = theme.typo.yaml_geom;
+            let scale = app.font_size() / 16.0 * app.zoom;
+            let yaml_resp = egui::Frame::new()
+                .fill(yaml_fill)
+                .corner_radius(3.0)
+                .inner_margin(egui::Margin {
+                    left: (pad_x * scale) as i8,
+                    right: (pad_x * scale) as i8,
+                    top: (pad_top * scale) as i8,
+                    bottom: (pad_bottom * scale) as i8,
+                })
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
+                        // Typora hides the --- fences. Track how
+                        // much was trimmed from the front so the
+                        // recorded selection offsets still map to
+                        // the real source positions.
+                        let mut shown = block.source.as_str();
+                        let mut shown_offset = 0usize;
+                        while let Some(rest) = shown.strip_prefix("---") {
+                            shown_offset += 3;
+                            shown = rest;
+                        }
+                        let lead = shown.len() - shown.trim_start_matches('\n').len();
+                        shown_offset += lead;
+                        shown = shown[lead..]
+                            .trim_end()
+                            .trim_end_matches("---")
+                            .trim_matches('\n');
                         for (range, is_match) in
-                            raw_search_segments(&block.source, block, &app.search)
+                            raw_search_segments(shown, block, &app.search)
                         {
-                            let mut rt = RichText::new(&block.source[range.clone()])
+                            let mut rt = RichText::new(&shown[range.clone()])
                                 .monospace()
-                                .size(app.font_size() - 1.0)
-                                .color(theme.muted);
+                                .size(app.font_size() * 0.875)
+                                .line_height(Some(pitch * scale))
+                                .color(theme.typo.yaml_text.unwrap_or(theme.muted));
                             if let Some(is_current) = is_match {
                                 let (bg, fg) = match_colors(is_current);
                                 rt = rt.background_color(bg).color(fg);
@@ -2208,37 +3305,88 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                             let resp = ui.label(rt);
                             record_raw_segment(
                                 app,
+                                ui.clip_rect(),
                                 resp.rect,
-                                &block.source[range.clone()],
-                                (block.source_start + range.start)
-                                    ..(block.source_start + range.end),
-                                FontId::monospace(app.font_size() - 1.0),
-                                (app.font_size() - 1.0) * 1.45,
+                                &shown[range.clone()],
+                                (block.source_start + shown_offset + range.start)
+                                    ..(block.source_start + shown_offset + range.end),
+                                FontId::monospace(app.font_size() * 0.875),
+                                app.font_size() * 0.875 * 1.45,
                             );
                         }
                     });
                 });
+            if theme.name == "Pixyll" {
+                // #F8F8F8 frame bands around the #FAFAFA YAML
+                // fill, 30px each side (R3).
+                let rect = yaml_resp.response.rect;
+                for x in [rect.left(), rect.right() - 30.0] {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(x, rect.top()),
+                            egui::vec2(30.0, rect.height()),
+                        ),
+                        0.0,
+                        theme.panel_alt,
+                    );
+                }
+            }
+            if night {
+                let rect = yaml_resp.response.rect;
+                // Dashed rule at y114 in Typora, 3px above
+                // where bottom+2 put it (R4 D-61).
+                let y = rect.bottom() - 1.0;
+                let mut x = rect.left();
+                while x < rect.right() {
+                    let x2 = (x + 6.0).min(rect.right());
+                    ui.painter().line_segment(
+                        [egui::pos2(x, y), egui::pos2(x2, y)],
+                        egui::Stroke::new(
+                            1.0_f32,
+                            theme.typo.yaml_text.unwrap_or(theme.muted),
+                        ),
+                    );
+                    x += 10.0;
+                }
+                ui.add_space(4.0);
+            }
         }
         BlockKind::Toc => {
-            ui.label(
-                RichText::new(app.t("render.contents"))
-                    .strong()
-                    .family(crate::cjk_fonts::bold_family_of(&app.body_font_family()))
-                    .color(theme.heading),
-            );
+            // Typora [toc]: bare link list, no "Contents" heading,
+            // ~30px indent per level, top level bold. Geometry is
+            // per-theme (R4 D-112 Github 8/23; R5 D-115 Night,
+            // Newsprint, Pixyll and Whitey rows/gaps differed by
+            // up to 50px under the global constants).
+            let scale = app.font_size() / 16.0 * app.zoom;
+            ui.add_space(theme.typo.toc_geom.0 * scale);
+            let pitch = theme.typo.toc_geom.1 * scale;
+            let saved_spacing = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
             for h in app.parsed.headings.clone() {
-                let indent = (h.level.saturating_sub(1)) as f32 * 16.0;
-                ui.horizontal(|ui| {
+                let indent = (h.level.saturating_sub(1)) as f32 * 30.0;
+                ui.with_layout(
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                    ui.set_min_height(pitch);
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add_space(indent);
-                    if ui.link(RichText::new(&h.text).color(theme.link)).clicked() {
+                    let mut rt = RichText::new(&h.text).color(theme.link);
+                    if h.level <= 1 {
+                        rt = rt
+                            .strong()
+                            .family(crate::cjk_fonts::bold_family_of(&app.body_font_family()));
+                    }
+                    if ui.link(rt).clicked() {
                         app.inner_click = true;
                         let map = app.parsed.source_map();
                         if let Some(bi) = map.block_index_at_offset(h.source_start) {
                             app.scroll_to = Some(bi);
                         }
                     }
-                });
+                    },
+                );
             }
+            ui.spacing_mut().item_spacing.y = saved_spacing;
         }
         BlockKind::Html => {
             // Safe-subset HTML parsed into child blocks at parse
@@ -2275,6 +3423,7 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                             let resp = ui.label(rt);
                             record_raw_segment(
                                 app,
+                                ui.clip_rect(),
                                 resp.rect,
                                 &block.source[range.clone()],
                                 (block.source_start + range.start)
@@ -2287,13 +3436,19 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                 });
             } else {
                 for child in &block.children {
-                    render_block(app, ui, child, idx, false);
+                    render_block(app, ui, child, idx, false, false);
                 }
             }
         }
         BlockKind::Math { tex } => {
+            // R6 D-45: formula ink 261x47 vs Typora 260x47,
+            // top 182 vs 185; +2 here, -2 in the gap after
+            // (block_gap_after, +3 net for the shorter formula
+            // box) so following blocks stay put.
+            ui.add_space(12.0);
             let size = app.font_size() * app.zoom;
-            if !crate::tex_draw::draw_math_block(ui, tex, size, theme.text) {
+            let number = equation_number(app, block).map(|n| format!("({n})"));
+            if !crate::tex_draw::draw_math_block(ui, tex, size, theme.text, number.as_deref()) {
                 // Unparseable TeX: show the literal source.
                 let resp = ui.label(
                     RichText::new(&block.source)
@@ -2303,6 +3458,7 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                 );
                 record_raw_segment(
                     app,
+                    ui.clip_rect(),
                     resp.rect,
                     &block.source.clone(),
                     block.source_start..block.source_end,
@@ -2317,9 +3473,15 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
         BlockKind::Callout { kind, title, fold } => {
             let accent = callout_accent(*kind, theme.dark);
             let shown_title = title.as_deref().unwrap_or_else(|| kind.label());
+            // Typora Github alerts: no background fill, just the
+            // accent bar and icon+title (like a quote).
             let resp = egui::Frame::new()
-                .fill(theme.panel_alt)
-                .inner_margin(egui::Margin::symmetric(12, 8))
+                .inner_margin(egui::Margin {
+                    left: 20,
+                    right: 0,
+                    top: 2,
+                    bottom: 2,
+                })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     // Custom titles are inline Markdown: the fold
@@ -2331,7 +3493,7 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                     );
                     let plain_title: String =
                         title_spans.iter().map(|s| s.text.as_str()).collect();
-                    let header = RichText::new(plain_title)
+                    let header = RichText::new(format!("{} {}", callout_icon(*kind), plain_title))
                         .strong()
                         .family(crate::cjk_fonts::bold_family_of(
                             &app.body_font_family(),
@@ -2347,7 +3509,7 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                                 .default_open(!collapsed)
                                 .show(ui, |ui| {
                                     for child in &block.children {
-                                        render_block(app, ui, child, idx, false);
+                                        render_block(app, ui, child, idx, false, false);
                                     }
                                     if block.children.is_empty() {
                                         render_spans(
@@ -2373,7 +3535,7 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                                 ui.label(header);
                             }
                             for child in &block.children {
-                                render_block(app, ui, child, idx, false);
+                                render_block(app, ui, child, idx, false, false);
                             }
                             if block.children.is_empty() {
                                 render_spans(
@@ -2402,6 +3564,22 @@ fn render_block(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
 }
 
 /// Accent color for a callout kind (GitHub-alert inspired palette).
+/// Octicon-style glyph per callout kind (Typora/Github alerts
+/// show an icon before the title).
+fn callout_icon(kind: CalloutKind) -> &'static str {
+    match kind {
+        CalloutKind::Note | CalloutKind::Info | CalloutKind::Abstract => "\u{24d8}",
+        CalloutKind::Tip | CalloutKind::Success => "\u{2713}",
+        CalloutKind::Important => "\u{2757}",
+        CalloutKind::Warning | CalloutKind::Caution | CalloutKind::Danger => "\u{26a0}",
+        CalloutKind::Todo => "\u{2610}",
+        CalloutKind::Question => "?",
+        CalloutKind::Failure | CalloutKind::Bug => "\u{2717}",
+        CalloutKind::Example => "\u{2630}",
+        CalloutKind::Quote => "\u{275d}",
+    }
+}
+
 fn callout_accent(kind: CalloutKind, dark: bool) -> Color32 {
     let hex = kind.accent().trim_start_matches('#');
     let parse = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0);
@@ -2436,9 +3614,10 @@ fn render_diagram(
     let (match_bg, match_fg) = if search.open
         && search.has_match_in(block.source_start, block.source_end)
     {
-        let current = search.current_match().is_some_and(|(s, e)| {
-            s < block.source_end && block.source_start < e
-        });
+        let current = !search.show_replace
+            && search.current_match().is_some_and(|(s, e)| {
+                s < block.source_end && block.source_start < e
+            });
         match_colors(current)
     } else {
         (Color32::TRANSPARENT, Color32::TRANSPARENT)
@@ -2447,8 +3626,20 @@ fn render_diagram(
     let mut links = Vec::new();
     egui::Frame::new()
         .stroke(egui::Stroke::new(2.0_f32, match_bg))
-        .inner_margin(4.0)
+        // No vertical frame margin: the layout margin is
+        // Typora's whole diagram gap (R4 D-46).
+        .inner_margin(egui::Margin {
+            left: 4,
+            right: 4,
+            top: 0,
+            bottom: 0,
+        })
         .show(ui, |ui| {
+            let dark = match app.config.diagram_theme.as_str() {
+                "light" => false,
+                "dark" => true,
+                _ => dark,
+            };
             let (d, l) = crate::diagram_draw::draw_diagram(ui, lang, &src, dark);
             drawn = d;
             links = l;
@@ -2484,7 +3675,10 @@ fn render_list(
         // list: ~1.2 GiB of clones, 1.33 GiB PSS). Everything used
         // below is Copy or a shared reference.
         ui.horizontal(|ui| {
-            ui.add_space(depth as f32 * 18.0);
+            // Nested items measured a 29px pitch vs Typora's
+            // 33-34; pin the row to the full line height.
+            ui.set_min_height(app.font_size() * app.zoom * 1.625);
+            ui.add_space(depth as f32 * 30.0);
             match item.checked {
                 Some(checked) => {
                     // Custom-drawn checkbox: the stock egui checkbox
@@ -2493,18 +3687,22 @@ fn render_list(
                     // interact. Draw a clearly outlined box, record
                     // its rect, and let the row click route toggles
                     // by coordinate (see render_block_row).
-                    let size = (app.font_size() * app.zoom).clamp(14.0, 22.0);
+                    // Typora: ~14px box, text starts 31px from the
+                    // content edge (alloc 23 + item spacing 8).
+                    let size = (app.font_size() * app.zoom * 0.8125).clamp(12.0, 20.0);
                     let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(size + 4.0, size + 4.0),
+                        egui::vec2(23.0, size + 4.0),
                         egui::Sense::hover(),
                     );
+                    // R4 D-21: Typora box x221-233, ours sat
+                    // 4px left of the text column.
                     let box_rect = egui::Rect::from_center_size(
-                        rect.center(),
+                        rect.center() + egui::vec2(3.5, 0.0),
                         egui::vec2(size, size),
                     );
                     let painter = ui.painter();
                     if checked {
-                        painter.rect_filled(box_rect, 3.0, app.theme.accent);
+                        painter.rect_filled(box_rect, 2.0, crate::theme::CHECK_BLUE);
                         let c = box_rect.center();
                         let r = size * 0.28;
                         painter.line_segment(
@@ -2516,11 +3714,11 @@ fn render_list(
                             egui::Stroke::new(2.0_f32, Color32::WHITE),
                         );
                     } else {
-                        painter.rect_filled(box_rect, 3.0, app.theme.panel_alt);
+                        painter.rect_filled(box_rect, 2.0, app.theme.bg);
                         painter.rect_stroke(
                             box_rect,
-                            3.0,
-                            egui::Stroke::new(1.8_f32, app.theme.text),
+                            2.0,
+                            egui::Stroke::new(1.2_f32, app.theme.muted),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -2534,8 +3732,20 @@ fn render_list(
                 }
                 None => {
                     if ordered {
+                        // Typora ordered markers are body-coloured
+                        // and the text column starts at +31px.
                         let marker = format!("{}.", start + i as u64);
-                        ui.label(RichText::new(marker).color(app.theme.muted));
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(23.0, app.font_size() * app.zoom),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 12.0, rect.top()),
+                            Align2::LEFT_TOP,
+                            marker,
+                            FontId::new(app.font_size() * app.zoom, app.body_font_family()),
+                            app.theme.text,
+                        );
                     } else {
                         // Typora marker cycle by depth: filled
                         // circle, hollow circle, filled square.
@@ -2543,19 +3753,19 @@ fn render_list(
                         // missing from some bundled subsets).
                         let size = app.font_size() * app.zoom;
                         let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(14.0, size),
+                            egui::vec2(23.0, size),
                             egui::Sense::hover(),
                         );
-                        let c = egui::pos2(rect.center().x, rect.top() + size * 0.62);
+                        let c = egui::pos2(rect.left() + 15.0, rect.top() + size * 0.62);
                         let painter = ui.painter();
                         match depth % 3 {
                             0 => {
-                                painter.circle_filled(c, 3.2, app.theme.text);
+                                painter.circle_filled(c, 2.8, app.theme.text);
                             }
                             1 => {
                                 painter.circle_stroke(
                                     c,
-                                    3.2,
+                                    2.8,
                                     egui::Stroke::new(1.3_f32, app.theme.text),
                                 );
                             }
@@ -2577,13 +3787,19 @@ fn render_list(
                 render_list(app, ui, child, *o, *s, depth + 1, interactive, block_idx);
             } else {
                 ui.indent(egui::Id::new(("list-child", block_idx, item_idx)), |ui| {
-                    render_block(app, ui, child, block_idx, interactive);
+                    render_block(app, ui, child, block_idx, interactive, false);
                 });
             }
         }
-        // Item gap towards Typora's airier list rhythm (the
-        // default 3px row spacing plus this).
-        ui.add_space(2.0);
+        // Item gap: Typora pitch 34/34/33/34/33 down the
+        // fixture list (R4 D-21); depth-1 rows were 2px
+        // tight and the return from depth 2 to a task item
+        // 6px loose.
+        ui.add_space(match depth {
+            0 => 1.0,
+            1 => 7.0,
+            _ => 0.0,
+        });
     }
 }
 
@@ -2596,13 +3812,30 @@ fn render_spans_inline(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], s
 
 /// Inline spans as a wrapped paragraph.
 pub fn render_spans(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], size: f32, strong: bool) {
+    render_spans_styled(app, ui, spans, size, strong, None, None);
+}
+
+/// `render_spans` with an explicit line-height multiplier and
+/// base colour (headings: tighter leading than body text, H6
+/// muted — Typora Github).
+fn render_spans_styled(
+    app: &mut OpenMdApp,
+    ui: &mut Ui,
+    spans: &[InlineSpan],
+    size: f32,
+    strong: bool,
+    lh: Option<f32>,
+    color: Option<Color32>,
+) {
+    let lh = lh.unwrap_or_else(|| app.line_height_mult());
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        // Wrapped-row gap so the effective line pitch matches the
-        // line-height setting (labels already carry line_height).
-        ui.spacing_mut().item_spacing.y =
-            (size * (app.line_height_mult() - 1.0)).max(0.0) * 0.5;
-        render_span_widgets(app, ui, spans, size, strong);
+        // No extra wrapped-row gap: labels already carry the
+        // line_height, and the old half-leading spacing
+        // accumulated into block heights (table rows 51px vs
+        // Typora's 39px, body text drifting ~38px low).
+        ui.spacing_mut().item_spacing.y = 0.0;
+        render_span_widgets_styled(app, ui, spans, size, strong, lh, color);
     });
 }
 
@@ -2639,7 +3872,7 @@ fn search_segments(
             let start = ms.saturating_sub(span.source_start).min(span.text.len());
             let end = me.saturating_sub(span.source_start).min(span.text.len());
             if start < end {
-                hits.push((start..end, i == search.current));
+                hits.push((start..end, i == search.current && !search.show_replace));
             }
         }
     } else {
@@ -2649,11 +3882,7 @@ fn search_segments(
         if !search.has_match_in(span.source_start, span.source_end) {
             return whole;
         }
-        let occurrences = crate::util::find_matches_case(
-            &span.text,
-            &search.query,
-            search.case_sensitive,
-        );
+        let occurrences = search.occurrences_in(&span.text);
         if occurrences.is_empty() {
             return whole;
         }
@@ -2673,7 +3902,7 @@ fn search_segments(
                 .map(|(i, _)| i)
         });
         for (i, (os, oe)) in occurrences.into_iter().enumerate() {
-            hits.push((os..oe, Some(i) == current_occ));
+            hits.push((os..oe, Some(i) == current_occ && !search.show_replace));
         }
     }
     if hits.is_empty() {
@@ -2708,28 +3937,109 @@ fn search_segments(
 /// yellow, the current match saturated orange with dark text, so
 /// the current position stands out in a long document on either
 /// theme.
-fn match_colors(is_current: bool) -> (Color32, Color32) {
+pub(crate) fn match_colors(is_current: bool) -> (Color32, Color32) {
+    // Typora's find highlight: other matches pale peach
+    // (#FDECD5), the current match black with white text
+    // (its selection look, D-36).
     if is_current {
-        (
-            Color32::from_rgb(0xff, 0x8c, 0x1a),
-            Color32::from_rgb(0x1a, 0x1a, 0x1a),
-        )
+        (Color32::BLACK, Color32::WHITE)
     } else {
         (
-            Color32::from_rgb(0xff, 0xe5, 0x8a),
-            Color32::from_rgb(0x33, 0x2b, 0x00),
+            Color32::from_rgb(0xfd, 0xec, 0xd5),
+            Color32::from_rgb(0x33, 0x33, 0x33),
         )
     }
 }
 
+
+/// Paint find-match backgrounds into an editor LayoutJob
+/// (pure-find highlight inside the block/source editor,
+/// F-15: matches must show without opening Replace).
+/// `highlights` are byte ranges in the job text with an
+/// is-current flag; sections are split at match boundaries.
+pub(crate) fn apply_search_highlight(
+    job: &mut egui::text::LayoutJob,
+    highlights: &[(usize, usize, bool)],
+) {
+    if highlights.is_empty() {
+        return;
+    }
+    let mut sections = Vec::with_capacity(job.sections.len() + highlights.len() * 2);
+    for section in job.sections.drain(..) {
+        let mut cursor = section.byte_range.start;
+        for &(ms, me, is_current) in highlights {
+            let start = ms.max(section.byte_range.start);
+            let end = me.min(section.byte_range.end);
+            if start >= end || end <= cursor {
+                continue;
+            }
+            if start > cursor {
+                let mut plain = section.clone();
+                plain.byte_range = cursor..start;
+                sections.push(plain);
+            }
+            let mut hit = section.clone();
+            hit.byte_range = start.max(cursor)..end;
+            let (bg, fg) = match_colors(is_current);
+            hit.format.background = bg;
+            hit.format.color = fg;
+            sections.push(hit);
+            cursor = end;
+        }
+        if cursor < section.byte_range.end {
+            let mut plain = section.clone();
+            plain.byte_range = cursor..section.byte_range.end;
+            sections.push(plain);
+        } else if cursor == section.byte_range.start {
+            sections.push(section);
+        }
+    }
+    job.sections = sections;
+}
+
+/// Find highlights for the block editor buffer: occurrences
+/// in the buffer, current when it overlaps the document
+/// current match (mapped through the editing range).
+fn editor_search_highlights(app: &OpenMdApp) -> Vec<(usize, usize, bool)> {
+    if !app.search.open || app.search.query.is_empty() {
+        return Vec::new();
+    }
+    let current = app.search.current_match();
+    app.search
+        .occurrences_in(&app.edit_buf)
+        .into_iter()
+        .map(|(s, e)| {
+            let doc_s = app.editing_range.start + s;
+            let doc_e = app.editing_range.start + e;
+            let is_current = !app.search.show_replace
+                && current.is_some_and(|(cs, ce)| doc_s < ce && cs < doc_e);
+            (s, e, is_current)
+        })
+        .collect()
+}
+
 fn render_span_widgets(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], size: f32, strong: bool) {
+    let lh = app.line_height_mult();
+    render_span_widgets_styled(app, ui, spans, size, strong, lh, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_span_widgets_styled(
+    app: &mut OpenMdApp,
+    ui: &mut Ui,
+    spans: &[InlineSpan],
+    size: f32,
+    strong: bool,
+    lh: f32,
+    base_color: Option<Color32>,
+) {
     let theme = app.theme.clone();
     let mut span_i = 0usize;
     while span_i < spans.len() {
         let span = &spans[span_i];
         span_i += 1;
         if let Some(img) = &span.image {
-            render_image(app, ui, img, span.source_start);
+            render_image(app, ui, img, span.source_start, false);
             continue;
         }
         if span.math {
@@ -2784,7 +4094,7 @@ fn render_span_widgets(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], s
                         .unwrap_or(0);
                     let (head, word) = span.text.split_at(split);
                     if !head.is_empty() {
-                        ui.label(span_richtext(app, span, head, size, strong, &theme));
+                        ui.label(span_richtext_styled(app, span, head, size, strong, &theme, lh, base_color));
                     }
                     let mut job = egui::text::LayoutJob::default();
                     let word_format = egui::text::TextFormat {
@@ -2814,7 +4124,7 @@ fn render_span_widgets(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], s
                         0.0,
                         word_format,
                     );
-                    let small = (size * 0.72).max(8.0);
+                    let small = (size * 0.75).max(8.0);
                     let script_format = egui::text::TextFormat {
                         font_id: FontId::new(
                             small,
@@ -2864,9 +4174,14 @@ fn render_span_widgets(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], s
                 .source_map()
                 .block_index_at_offset(span.source_start);
             for (range, is_match) in &segments {
-                let mut text = span_richtext(app, span, &span.text[range.clone()], size, strong, &theme)
-                    .color(theme.link)
-                    .underline();
+                let mut text = span_richtext_styled(app, span, &span.text[range.clone()], size, strong, &theme, lh, base_color)
+                    .color(theme.link);
+                // Per-theme token: Github/Whitey underline on
+                // hover only; Pixyll/Newsprint/Night always
+                // (Night per lane E's D-61 measurement).
+                if theme.typo.link_underline {
+                    text = text.underline();
+                }
                 if let Some(is_current) = is_match {
                     let (bg, fg) = match_colors(*is_current);
                     text = text.background_color(bg).color(fg);
@@ -2874,8 +4189,8 @@ fn render_span_widgets(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], s
                         text = text.strong();
                     }
                 }
-                let resp = ui.link(text);
-                record_span_segment(app, resp.rect, span, range.clone(), size, strong);
+                let resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                record_span_segment(app, ui.clip_rect(), resp.rect, span, range.clone(), size, strong);
                 if let Some(bi) = block_idx {
                     app.link_rects.push((bi, resp.rect, url.clone()));
                 }
@@ -2934,23 +4249,28 @@ fn render_span_widgets(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], s
             // to the wrapping label path.
             if span.code && is_match.is_none() {
                 let content = &span.text[range.clone()];
-                let font = FontId::monospace(size * 0.92);
+                let font = FontId::monospace(size * 0.875);
                 let text_w = ui
                     .fonts(|f| f.layout_no_wrap(content.to_string(), font.clone(), theme.code_text))
                     .size()
                     .x;
-                let chip_w = text_w + 10.0;
+                let chip_w = text_w + 8.0;
                 // The wrapped row layout moves an over-wide
                 // widget to the next line, so the chip only has
                 // to fit the full row width.
                 if chip_w <= ui.max_rect().width() - 8.0 {
                     let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(chip_w, size * 1.28),
+                        egui::vec2(chip_w, size * 1.18),
                         egui::Sense::hover(),
                     );
-                    ui.painter().rect_filled(rect, 4.0, theme.code_bg);
+                    let chip_bg = if app.config.theme == "Github" {
+                        Color32::from_rgb(0xf3, 0xf4, 0xf4)
+                    } else {
+                        theme.code_bg
+                    };
+                    ui.painter().rect_filled(rect, 3.0, chip_bg);
                     ui.painter().text(
-                        egui::pos2(rect.left() + 5.0, rect.center().y),
+                        egui::pos2(rect.left() + 4.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         content,
                         font.clone(),
@@ -2958,8 +4278,9 @@ fn render_span_widgets(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], s
                     );
                     record_span_segment(
                         app,
+                        ui.clip_rect(),
                         egui::Rect::from_min_size(
-                            egui::pos2(rect.left() + 5.0, rect.top()),
+                            egui::pos2(rect.left() + 4.0, rect.top()),
                             egui::vec2(text_w, rect.height()),
                         ),
                         span,
@@ -2967,13 +4288,98 @@ fn render_span_widgets(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], s
                         // The chip paints at 0.92x monospace;
                         // record that size or the selection
                         // galley wraps wider than the chip.
-                        size * 0.92,
+                        size * 0.875,
                         strong,
                     );
                     continue;
                 }
             }
-            let mut text = span_richtext(app, span, &span.text[range.clone()], size, strong, &theme);
+            // Colour emoji: draw pictographs as images from
+            // the system colour emoji font (egui text shaping
+            // can only do monochrome outlines). Falls back to
+            // the text glyph when no colour font has the char.
+            if is_match.is_none() && !span.code && !app.config.monocolor_emoji {
+                let seg = &span.text[range.clone()];
+                let has_colour = seg.chars().any(|c| {
+                    crate::emoji::is_emoji_char(c)
+                        && crate::emoji::emoji_texture(ui.ctx(), c).is_some()
+                });
+                if has_colour {
+                    let mut part_start = 0usize;
+                    let mut chars = seg.char_indices().peekable();
+                    while let Some((i, c)) = chars.next() {
+                        if crate::emoji::is_emoji_char(c) {
+                            if let Some(tex) =
+                                crate::emoji::emoji_texture(ui.ctx(), c)
+                            {
+                                if i > part_start {
+                                    let part = &seg[part_start..i];
+                                    let resp = ui.label(span_richtext_styled(
+                                        app, span, part, size, strong, &theme, lh,
+                                        base_color,
+                                    ));
+                                    record_span_segment(
+                                        app,
+                                        ui.clip_rect(),
+                                        resp.rect,
+                                        span,
+                                        (range.start + part_start)
+                                            ..(range.start + i),
+                                        size,
+                                        strong,
+                                    );
+                                }
+                                let side = size * 1.15;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(side, size * lh),
+                                    egui::Sense::hover(),
+                                );
+                                let img_rect = egui::Rect::from_center_size(
+                                    rect.center(),
+                                    egui::vec2(side, side),
+                                );
+                                ui.painter().image(
+                                    tex.id(),
+                                    img_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::WHITE,
+                                );
+                                record_span_segment(
+                                    app,
+                                    ui.clip_rect(),
+                                    rect,
+                                    span,
+                                    (range.start + i)
+                                        ..(range.start + i + c.len_utf8()),
+                                    size,
+                                    strong,
+                                );
+                                part_start = i + c.len_utf8();
+                            }
+                        }
+                    }
+                    if part_start < seg.len() {
+                        let part = &seg[part_start..];
+                        let resp = ui.label(span_richtext_styled(
+                            app, span, part, size, strong, &theme, lh, base_color,
+                        ));
+                        record_span_segment(
+                            app,
+                            ui.clip_rect(),
+                            resp.rect,
+                            span,
+                            (range.start + part_start)..range.end,
+                            size,
+                            strong,
+                        );
+                    }
+                    continue;
+                }
+            }
+            let mut text = span_richtext_styled(app, span, &span.text[range.clone()], size, strong, &theme, lh, base_color);
             if let Some(is_current) = is_match {
                 let (bg, fg) = match_colors(*is_current);
                 text = text.background_color(bg).color(fg);
@@ -2982,7 +4388,7 @@ fn render_span_widgets(app: &mut OpenMdApp, ui: &mut Ui, spans: &[InlineSpan], s
                 }
             }
             let resp = ui.label(text);
-            record_span_segment(app, resp.rect, span, range.clone(), size, strong);
+            record_span_segment(app, ui.clip_rect(), resp.rect, span, range.clone(), size, strong);
         }
     }
 }
@@ -2997,12 +4403,33 @@ fn span_richtext(
     strong: bool,
     theme: &crate::theme::ThemeTokens,
 ) -> RichText {
+    span_richtext_styled(app, span, content, size, strong, theme, app.line_height_mult(), None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn span_richtext_styled(
+    app: &OpenMdApp,
+    span: &InlineSpan,
+    content: &str,
+    size: f32,
+    strong: bool,
+    theme: &crate::theme::ThemeTokens,
+    lh: f32,
+    base_color: Option<Color32>,
+) -> RichText {
     let size = match span.size_pct {
         Some(pct) => size * pct as f32 / 100.0,
         None => size,
     };
     let content: std::borrow::Cow<'_, str> = if span.code {
         std::borrow::Cow::Borrowed(content)
+    } else if app.config.monocolor_emoji {
+        // Monochrome Emoji (conf.user.json): force text
+        // presentation (U+FE0E) so emoji render as outline
+        // glyphs in the text colour instead of colour emoji.
+        std::borrow::Cow::Owned(crate::shaping::shape_for_display(
+            &monocolor_emoji_text(content),
+        ).into_owned())
     } else {
         match strip_emoji_modifiers(content) {
             std::borrow::Cow::Borrowed(s) => crate::shaping::shape_for_display(s),
@@ -3028,11 +4455,16 @@ fn span_richtext(
     let mut text = RichText::new(content)
         .size(size)
         .family(family)
-        .line_height(Some(size * app.line_height_mult()))
-        .color(theme.text);
+        .line_height(Some(size * lh))
+        .color(base_color.unwrap_or(theme.text));
     if bold {
         text = text.strong();
     }
+    // `strong` marks headings/table headers: they take the
+    // theme's heading colour (brighter than body in Night),
+    // set after `strong()` so egui's strong recolour cannot
+    // override it.
+    text = text.color(base_color.unwrap_or(if strong { theme.heading } else { theme.text }));
     if let Some(color) = span.color.as_deref().and_then(parse_css_color) {
         text = text.color(color);
     }
@@ -3055,6 +4487,37 @@ fn span_richtext(
         text = text.background_color(theme.code_bg);
     }
     text
+}
+
+/// Force text presentation on emoji: U+FE0F -> U+FE0E, and
+/// append U+FE0E after emoji codepoints that lack a variation
+/// selector (monochrome emoji setting).
+fn monocolor_emoji_text(text: &str) -> String {
+    fn is_emoji(c: char) -> bool {
+        matches!(c,
+            '\u{1f000}'..='\u{1faff}'
+            | '\u{2600}'..='\u{27bf}'
+            | '\u{2300}'..='\u{23ff}'
+            | '\u{2b00}'..='\u{2bff}'
+            | '\u{203c}' | '\u{2049}' | '\u{3030}' | '\u{303d}'
+            | '\u{3297}' | '\u{3299}')
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in chars.iter().enumerate() {
+        if *c == '\u{fe0f}' {
+            out.push('\u{fe0e}');
+            continue;
+        }
+        out.push(*c);
+        if is_emoji(*c) {
+            let next = chars.get(i + 1);
+            if !matches!(next, Some('\u{fe0e}') | Some('\u{fe0f}') | Some('\u{200d}')) {
+                out.push('\u{fe0e}');
+            }
+        }
+    }
+    out
 }
 
 /// Remove emoji sequence modifiers egui cannot shape: variation
@@ -3176,6 +4639,19 @@ fn render_aligned_spans(
     size: f32,
     strong: bool,
 ) {
+    render_aligned_spans_styled(app, ui, block, size, strong, app.line_height_mult(), None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_aligned_spans_styled(
+    app: &mut OpenMdApp,
+    ui: &mut Ui,
+    block: &Block,
+    size: f32,
+    strong: bool,
+    lh: f32,
+    color: Option<Color32>,
+) {
     match block.align {
         Some(align @ (openmd_markdown::Align::Center | openmd_markdown::Align::Right)) => {
             // Measure the plain text to place a leading spacer
@@ -3201,10 +4677,10 @@ fn render_aligned_spans(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(spacer);
-                render_span_widgets(app, ui, &block.spans, size, strong);
+                render_span_widgets_styled(app, ui, &block.spans, size, strong, lh, color);
             });
         }
-        _ => render_spans(app, ui, &block.spans, size, strong),
+        _ => render_spans_styled(app, ui, &block.spans, size, strong, Some(lh), color),
     }
 }
 
@@ -3218,11 +4694,13 @@ fn render_footnote_ref(
     label: &str,
     size: f32,
 ) {
-    let small = (size * 0.72).max(8.0);
+    // Typora shows the label itself as a small grey chip in
+    // superscript position (R3 D-49), not a blue number.
+    let small = (size * 0.75).max(8.0);
     let family = app.body_font_family();
     let w = ui.fonts(|f| {
         f.layout_no_wrap(
-            span.text.clone(),
+            label.to_string(),
             FontId::new(small, family.clone()),
             Color32::WHITE,
         )
@@ -3230,13 +4708,18 @@ fn render_footnote_ref(
         .x
     });
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(w.max(1.0) + 2.0, size), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(w.max(1.0) + 6.0, size), egui::Sense::hover());
+    let chip = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 1.0, rect.top() + 1.0),
+        egui::vec2(w + 4.0, small + 3.0),
+    );
+    ui.painter().rect_filled(chip, 2.0, app.theme.panel_alt);
     ui.painter().text(
-        Pos2::new(rect.left() + 1.0, rect.top()),
+        Pos2::new(chip.left() + 2.0, chip.top() + 1.0),
         Align2::LEFT_TOP,
-        &span.text,
+        label,
         FontId::new(small, family.clone()),
-        app.theme.link,
+        app.theme.muted,
     );
     if app.sel_record {
         app.sel_segments.push(crate::docsel::TextSegment {
@@ -3247,6 +4730,7 @@ fn render_footnote_ref(
             italics: false,
             line_height: size,
             src: span.source_start..span.source_end,
+            clip: ui.clip_rect(),
         });
     }
     if let Some(fnote) = app.parsed.footnotes.iter().find(|f| f.label == label) {
@@ -3286,6 +4770,217 @@ fn draw_wavy_underline(painter: &egui::Painter, y: f32, x0: f32, x1: f32, color:
     painter.add(egui::Shape::line(points, egui::Stroke::new(1.0_f32, color)));
 }
 
+/// Misspelled-word byte ranges in the focused block's edit
+/// buffer (F-39). Only checkable segments count: markers,
+/// inline code and math are skipped, and a link's URL is a
+/// marker segment, so it is never flagged; link text is.
+fn editor_misspelling_ranges(
+    src: &str,
+    kind: &BlockKind,
+    ext: &openmd_markdown::Extensions,
+    checker: &mut crate::spell::SpellChecker,
+) -> Vec<std::ops::Range<usize>> {
+    if src.len() > crate::inline_edit::MAX_STYLED_BYTES {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for seg in crate::inline_edit::segments(src, kind, ext) {
+        if seg.style.marker || seg.style.code || seg.style.math {
+            continue;
+        }
+        let text = &src[seg.range.clone()];
+        for (ws, we, word) in crate::spell::word_tokens(text) {
+            if !checker.check_word(word) {
+                out.push(seg.range.start + ws..seg.range.start + we);
+            }
+        }
+    }
+    out
+}
+
+/// Paint the rendered-form prefix glyphs (bullet / ordered
+/// number / task checkbox / quote bar) over the hidden
+/// marker slot in the active block (F-36), mirroring
+/// `render_list`'s geometry: marker slot 30px wide, bullet
+/// or checkbox centre at +11, number at +7. A quote
+/// block's outermost bar is already painted full-height
+/// by the editor frame, so only nested bars paint here.
+fn draw_editor_prefix_overlays(
+    app: &OpenMdApp,
+    ui: &Ui,
+    out: &egui::widgets::text_edit::TextEditOutput,
+    kind: &BlockKind,
+) {
+    use crate::inline_edit::PrefixOverlayKind;
+    let cursor = app.edit_cursor.clone().unwrap_or(0..0);
+    let overlays = crate::inline_edit::prefix_overlays(&app.edit_buf, kind, &cursor);
+    if overlays.is_empty() {
+        return;
+    }
+    let size = app.font_size() * app.zoom;
+    let painter = ui.painter();
+    for overlay in overlays {
+        if matches!(kind, BlockKind::BlockQuote)
+            && matches!(overlay.kind, PrefixOverlayKind::QuoteBar { first: true })
+        {
+            continue;
+        }
+        let char_idx = app.edit_buf[..overlay.byte].chars().count();
+        let rect = out
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(char_idx))
+            .translate(out.galley_pos.to_vec2());
+        // Cursor rect spans the row's line height; the
+        // glyphs sit centred in it, so the text middle is
+        // the rect middle. List item rows are taller than
+        // the glyphs (rendered pitch, F-36 R7) and the
+        // glyphs top-align, so the marker centre sits at a
+        // fixed offset from the row top there instead.
+        let mid_y = if rect.height() > size * 1.625 {
+            rect.top() + size * 0.675
+        } else {
+            rect.center().y
+        };
+        match overlay.kind {
+            PrefixOverlayKind::QuoteBar { .. } => {
+                let (bar_x, bar_w) = if matches!(kind, BlockKind::BlockQuote) {
+                    (rect.left(), app.theme.typo.quote_geom.2)
+                } else {
+                    (
+                        rect.left() + app.theme.typo.quote_geom.1,
+                        app.theme.typo.quote_geom.2,
+                    )
+                };
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(bar_x, rect.top()),
+                        egui::vec2(bar_w, rect.height()),
+                    ),
+                    0.0,
+                    app.theme.quote_bar,
+                );
+            }
+            PrefixOverlayKind::Bullet { depth } => {
+                let c = egui::pos2(rect.left() + 11.0, mid_y);
+                match depth % 3 {
+                    0 => {
+                        painter.circle_filled(c, 2.8, app.theme.text);
+                    }
+                    1 => {
+                        painter.circle_stroke(
+                            c,
+                            2.8,
+                            egui::Stroke::new(1.3_f32, app.theme.text),
+                        );
+                    }
+                    _ => {
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(c, egui::vec2(5.6, 5.6)),
+                            0.0,
+                            app.theme.text,
+                        );
+                    }
+                }
+            }
+            PrefixOverlayKind::Ordered { number, .. } => {
+                painter.text(
+                    egui::pos2(rect.left() + 7.0, mid_y),
+                    Align2::LEFT_CENTER,
+                    format!("{number}."),
+                    FontId::new(size, app.body_font_family()),
+                    app.theme.text,
+                );
+            }
+            PrefixOverlayKind::Task { checked, .. } => {
+                let box_size = (size * 0.8125).clamp(12.0, 20.0);
+                let box_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 11.0, mid_y),
+                    egui::vec2(box_size, box_size),
+                );
+                if checked {
+                    painter.rect_filled(box_rect, 2.0, crate::theme::CHECK_BLUE);
+                    let c = box_rect.center();
+                    let r = box_size * 0.28;
+                    painter.line_segment(
+                        [egui::pos2(c.x - r, c.y), egui::pos2(c.x - r * 0.3, c.y + r * 0.8)],
+                        egui::Stroke::new(2.0_f32, Color32::WHITE),
+                    );
+                    painter.line_segment(
+                        [egui::pos2(c.x - r * 0.3, c.y + r * 0.8), egui::pos2(c.x + r, c.y - r * 0.8)],
+                        egui::Stroke::new(2.0_f32, Color32::WHITE),
+                    );
+                } else {
+                    painter.rect_filled(box_rect, 2.0, app.theme.bg);
+                    painter.rect_stroke(
+                        box_rect,
+                        2.0,
+                        egui::Stroke::new(1.2_f32, app.theme.muted),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Draw wavy red underlines under misspelled words in the
+/// block editor, positioned from the editor galley's glyphs
+/// (baseline + 2px), so wrapped lines and heading sizes
+/// line up with the text actually shown. Cost is bounded:
+/// one active block, per-word checker cache.
+fn draw_editor_spell_waves(
+    app: &mut OpenMdApp,
+    ui: &Ui,
+    galley: &egui::Galley,
+    galley_pos: Pos2,
+    kind: &BlockKind,
+) {
+    let src = app.edit_buf.clone();
+    let ext = app.ext;
+    let ranges = editor_misspelling_ranges(&src, kind, &ext, &mut app.spell);
+    if ranges.is_empty() {
+        return;
+    }
+    // Byte offset -> char index for glyph lookup.
+    let mut char_of_byte = vec![0usize; src.len() + 1];
+    let mut ci = 0usize;
+    for (b, ch) in src.char_indices() {
+        for slot in &mut char_of_byte[b..b + ch.len_utf8()] {
+            *slot = ci;
+        }
+        ci += 1;
+    }
+    char_of_byte[src.len()] = ci;
+    let painter = ui.painter();
+    for range in ranges {
+        let (cs, ce) = (char_of_byte[range.start], char_of_byte[range.end]);
+        // Walk glyphs row by row; a word wrapping across
+        // rows gets one wave per row segment.
+        let mut row_start_char = 0usize;
+        for placed in &galley.rows {
+            let row = &placed.row;
+            let row_chars = row.glyphs.len() + usize::from(row.ends_with_newline);
+            let (rs, re) = (row_start_char, row_start_char + row.glyphs.len());
+            if ce > rs && cs < re {
+                let lo = cs.max(rs) - rs;
+                let hi = ce.min(re) - rs;
+                if lo < hi && hi <= row.glyphs.len() {
+                    let first = &row.glyphs[lo];
+                    let last = &row.glyphs[hi - 1];
+                    let x0 = galley_pos.x + placed.pos.x + first.pos.x;
+                    let x1 = galley_pos.x + placed.pos.x + last.max_x();
+                    let y = galley_pos.y + placed.pos.y + first.pos.y + 2.0;
+                    draw_wavy_underline(painter, y, x0, x1, SPELL_UNDERLINE);
+                }
+            }
+            row_start_char += row_chars;
+            if row_start_char >= ce {
+                break;
+            }
+        }
+    }
+}
+
 /// Render a plain-text span word by word so misspelled words can be
 /// underlined (wavy red) and right-clicked for suggestions. Only used
 /// when spellcheck is on; the normal path is untouched.
@@ -3300,7 +4995,7 @@ fn render_spellchecked_span(
     let tokens = crate::spell::word_tokens(&span.text);
     if tokens.is_empty() {
         let resp = ui.label(span_richtext(app, span, &span.text, size, strong, theme));
-        record_span_segment(app, resp.rect, span, 0..span.text.len(), size, strong);
+        record_span_segment(app, ui.clip_rect(), resp.rect, span, 0..span.text.len(), size, strong);
         return;
     }
     let mut cursor = 0;
@@ -3314,11 +5009,11 @@ fn render_spellchecked_span(
                 strong,
                 theme,
             ));
-            record_span_segment(app, resp.rect, span, cursor..ws, size, strong);
+            record_span_segment(app, ui.clip_rect(), resp.rect, span, cursor..ws, size, strong);
         }
         let correct = app.spell_is_correct(word);
         let resp = ui.label(span_richtext(app, span, word, size, strong, theme));
-        record_span_segment(app, resp.rect, span, ws..we, size, strong);
+        record_span_segment(app, ui.clip_rect(), resp.rect, span, ws..we, size, strong);
         if !correct {
             // Wavy underline under the word itself (not its trailing
             // space): measure the word's width in the label's font.
@@ -3364,7 +5059,7 @@ fn render_spellchecked_span(
             strong,
             theme,
         ));
-        record_span_segment(app, resp.rect, span, cursor..span.text.len(), size, strong);
+        record_span_segment(app, ui.clip_rect(), resp.rect, span, cursor..span.text.len(), size, strong);
     }
 }
 
@@ -3372,7 +5067,7 @@ fn render_spellchecked_span(
 /// (sup) inside a full line-height allocation, so it sits on the
 /// surrounding text baseline.
 fn render_subsup(app: &mut OpenMdApp, ui: &mut Ui, span: &InlineSpan, size: f32) {
-    let small = (size * 0.72).max(8.0);
+    let small = (size * 0.75).max(8.0);
     let family = if span.bold {
         crate::cjk_fonts::bold_family_of(&app.body_font_family())
     } else {
@@ -3420,15 +5115,38 @@ fn render_subsup(app: &mut OpenMdApp, ui: &mut Ui, span: &InlineSpan, size: f32)
             italics: span.italic,
             line_height: size,
             src: span.source_start..span.source_end,
+            clip: ui.clip_rect(),
         });
     }
+}
+
+/// Full-width image cap (D-115): the theme inset is a px
+/// value at a 16px body, so it scales with font/zoom like
+/// the paragraph-gap tokens — a fixed inset over-narrowed
+/// zoomed images and under-narrowed small-font ones. At
+/// the measured 16px/100% the cap is unchanged. Only a
+/// top-level single-image paragraph pays the inset;
+/// container/inline images use their full available width.
+fn image_max_width(
+    available: f32,
+    inset: f32,
+    font_size: f32,
+    zoom: f32,
+    top_level_single: bool,
+) -> f32 {
+    let inset = if top_level_single {
+        inset * font_size / 16.0 * zoom
+    } else {
+        0.0
+    };
+    (available - inset).max(80.0)
 }
 
 /// Image block: local, remote (`http(s)` / `data:`) or failed.
 ///
 /// Click once to select (corner resize handles appear); click the
 /// selected image again to edit its source. Dragging a corner handle
-/// resizes live and writes `{width=N}` back to the source on release;
+/// resizes live and writes `<img width="N">` back to the source on release;
 /// a slider and `+`/`-` keys do the same while selected.
 ///
 /// NOTE on clicks: the image widget's own click never fires — the block
@@ -3436,7 +5154,17 @@ fn render_subsup(app: &mut OpenMdApp, ui: &mut Ui, span: &InlineSpan, size: f32)
 /// clicks in egui's hit-testing, so the row gets every click on the
 /// image. Clicks are therefore routed in `render_block_row`, which reads
 /// the rects recorded here (`ImageCache::record_image_rect` and friends).
-fn render_image(app: &mut OpenMdApp, ui: &mut Ui, img: &openmd_markdown::ImageRef, source_start: usize) {
+/// `top_level_single` is a document-level paragraph holding
+/// only this image — the one case the D-115 width inset was
+/// measured on. Quote/list children and inline images among
+/// text keep their container's full width (R7 review).
+fn render_image(
+    app: &mut OpenMdApp,
+    ui: &mut Ui,
+    img: &openmd_markdown::ImageRef,
+    source_start: usize,
+    top_level_single: bool,
+) {
     use crate::images::ImageState;
     let doc_dir = app.doc_dir();
     let root_url = app.parsed.front_matter.root_url.clone();
@@ -3455,6 +5183,66 @@ fn render_image(app: &mut OpenMdApp, ui: &mut Ui, img: &openmd_markdown::ImageRe
         && block_idx
             .map(|bi| app.images.is_selected(bi, &img.url, source_start))
             .unwrap_or(false);
+    if selected {
+        // Typora expands the image source line above the
+        // selected image (F-23): path/alt visible and
+        // editable in place. Enter/blur commits, Esc cancels.
+        let stale = app
+            .image_src_edit
+            .as_ref()
+            .is_none_or(|(start, _, _)| *start != source_start);
+        if stale {
+            app.image_src_edit = None;
+            if let Some(range) = app.image_source_range(source_start) {
+                let buf = app.text[range.clone()].to_string();
+                app.image_src_edit = Some((source_start, range, buf));
+                // No auto-focus: +/- resize keys and Esc keep
+                // working on the selection; click the line to
+                // edit the path.
+                app.image_src_focus_requested = false;
+            }
+        }
+        if let Some((_, _, buf)) = &mut app.image_src_edit {
+            let resp = egui::TextEdit::singleline(buf)
+                .id(egui::Id::new(("openmd-image-src", source_start)))
+                .font(FontId::monospace(13.0))
+                .desired_width((ui.available_width() - 16.0).clamp(160.0, 720.0))
+                .show(ui)
+                .response;
+            app.image_src_rect = Some(resp.rect);
+            app.register_other_text_field(
+                resp.id,
+                crate::app::TextFieldOwner::ImageSrc,
+            );
+            if app.image_src_focus_requested {
+                resp.request_focus();
+                app.image_src_focus_requested = false;
+            }
+            if resp.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                app.image_src_edit = None;
+                app.clear_image_selection();
+            } else if resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            {
+                app.commit_image_src_edit();
+            } else if resp.lost_focus()
+                && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                app.commit_image_src_edit();
+            }
+            ui.end_row();
+        }
+    } else if app
+        .image_src_edit
+        .as_ref()
+        .is_some_and(|(start, _, _)| *start == source_start)
+    {
+        app.image_src_edit = None;
+        app.image_src_rect = None;
+        app.image_px_rect = None;
+    }
 
     match app
         .images
@@ -3463,7 +5251,18 @@ fn render_image(app: &mut OpenMdApp, ui: &mut Ui, img: &openmd_markdown::ImageRe
         ImageState::Ready { tex, natural } => {
             // Layout by natural size; texture may be 2x (SVG HiDPI).
             let mut size = natural;
-            let max_w = (ui.available_width() - 16.0).max(80.0);
+            // Full content-column width, like Typora's
+            // max-width: 100% — of the theme's image
+            // content box, which is narrower than the
+            // text/table column (R7 D-115, see
+            // `image_width_inset`).
+            let max_w = image_max_width(
+                ui.available_width(),
+                app.theme.typo.image_width_inset,
+                app.font_size(),
+                app.zoom,
+                top_level_single,
+            );
             let natural = size;
             let parsed_w = img
                 .width
@@ -3481,16 +5280,15 @@ fn render_image(app: &mut OpenMdApp, ui: &mut Ui, img: &openmd_markdown::ImageRe
             size.y *= target_w / size.x;
             size.x = target_w;
             if let Some(h) = img.height {
-                size.y = (h as f32).clamp(16.0, 480.0);
+                size.y = (h as f32).max(16.0);
             } else if let Some(p) = img.height_pct {
-                size.y = (natural.y * p as f32 / 100.0).clamp(16.0, 480.0);
+                size.y = (natural.y * p as f32 / 100.0).max(16.0);
             }
-            if size.y > 480.0 {
-                if img.height.is_none() && img.height_pct.is_none() {
-                    size.x *= 480.0 / size.y;
-                }
-                size.y = 480.0;
-            }
+            // No height cap: Typora scales to column width and
+            // lets the height follow the aspect ratio. The old
+            // 480px cap shrank wide images well inside the
+            // column (1200x675 shown at 854px instead of full
+            // width).
             let cur_w = size.x as u32;
             let resp = ui.add(egui::Image::new((tex.id(), size)).sense(egui::Sense::click()));
             let rect = resp.rect;
@@ -3503,8 +5301,9 @@ fn render_image(app: &mut OpenMdApp, ui: &mut Ui, img: &openmd_markdown::ImageRe
             {
                 if let Some(bi) = block_idx {
                     if app.images.is_selected(bi, &img.url, source_start) {
-                        app.images.clear_selection();
+                        app.clear_image_selection();
                     } else {
+                        app.clear_pending_image_controls();
                         app.images.select(bi, &img.url, source_start);
                     }
                 }
@@ -3601,12 +5400,307 @@ fn render_image(app: &mut OpenMdApp, ui: &mut Ui, img: &openmd_markdown::ImageRe
     }
 }
 
+/// Does a block-row click land on the selected image's px
+/// width box? Only the recording block's own row, and only
+/// while the rect is fresh (R6 review; same freshness rule
+/// as the table toolbar rects).
+fn image_px_hit(
+    recorded: Option<(usize, egui::Rect, u64)>,
+    idx: usize,
+    pos: egui::Pos2,
+    now_frame: u64,
+) -> bool {
+    recorded.is_some_and(|(bidx, rect, frame)| {
+        bidx == idx
+            && crate::app::table_toolbar_rect_fresh(frame, now_frame)
+            && rect.contains(pos)
+    })
+}
+
+/// Width for a click at `x` on the image-width slider
+/// track (D-122): linear over the slider rect between the
+/// width bounds. The knob centre travel is inset by the
+/// handle radius, so this is approximate by a few px —
+/// the caller ignores near-current results (knob clicks).
+fn slider_click_width(rect: egui::Rect, x: f32) -> u32 {
+    // Knob centre travel is inset by the handle radius
+    // (~9px measured: knob at x340 for width 964 on a
+    // 266-366 slider rect; un-inset mapping read it as
+    // 901 and a knob click nudged the width).
+    const INSET: f32 = 9.0;
+    let travel = rect.width() - 2.0 * INSET;
+    let frac = if travel > 0.0 {
+        ((x - rect.left() - INSET) / travel).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let span = (crate::images::MAX_IMAGE_WIDTH - crate::images::MIN_IMAGE_WIDTH) as f32;
+    crate::images::clamp_image_width(
+        (crate::images::MIN_IMAGE_WIDTH as f32 + frac * span).round() as u32,
+    )
+}
+
+/// Clamp a code-block click cursor into the code content
+/// (F-44): never before the opening fence or after the
+/// closing fence, where typing would corrupt the fence.
+/// Fenced source (``` / ~~~, optionally container-prefixed
+/// with `> ` / indent) clamps between the fence lines;
+/// indented code has no fences and clamps to the source.
+fn code_click_byte_clamp(source: &str, byte: usize) -> usize {
+    let fence = |line: &str| {
+        let t = line.trim_start_matches(['>', ' ', '\t']);
+        t.starts_with("```") || t.starts_with("~~~")
+    };
+    let mut lines = source.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return 0;
+    };
+    if !fence(first) {
+        return byte.min(source.len());
+    }
+    let content_start = first.len().min(source.len());
+    // Closing fence = last non-empty line when it is a fence.
+    let trimmed = source.trim_end_matches(['\n', '\r']);
+    let last_line_start = trimmed.rfind('\n').map_or(0, |i| i + 1);
+    let content_end = if last_line_start >= content_start
+        && fence(&trimmed[last_line_start..])
+    {
+        last_line_start
+    } else {
+        source.len()
+    };
+    byte.clamp(content_start, content_end.max(content_start))
+}
+
+/// Typing at the closing fence's line start (F-44): an
+/// empty or folded code block lands the click cursor
+/// exactly there (`code_click_byte_clamp`), and a plain
+/// insertion merged into the fence line — `X``` ` left
+/// the block unclosed. Rewrite a pure insertion at that
+/// spot into its own content line(s): container prefix
+/// (`> ` / indent) on each inserted line plus a newline
+/// before the untouched closing fence, cursor after the
+/// inserted text. Returns (new buffer, cursor char).
+/// Anything else (other positions, deletions, unclosed
+/// fence, indented code) is left to the normal path.
+/// Works inside a container block's buffer too (list /
+/// quote child), where the fences are indented/prefixed.
+fn code_fence_end_insert_fix(
+    prev: &str,
+    new: &str,
+    cursor_byte: Option<usize>,
+) -> Option<(String, usize)> {
+    if new.len() <= prev.len() {
+        return None;
+    }
+    let ins_len = new.len() - prev.len();
+    // Insertion point: from the cursor when known (exact
+    // even when the typed char matches the fence), else
+    // from the common suffix, which anchors on the fence.
+    let at = match cursor_byte {
+        Some(cursor) if cursor >= ins_len && cursor <= new.len() => {
+            cursor - ins_len
+        }
+        _ => {
+            let (pb, nb) = (prev.as_bytes(), new.as_bytes());
+            let mut suffix = 0;
+            while suffix < pb.len()
+                && suffix < nb.len()
+                && pb[pb.len() - 1 - suffix] == nb[nb.len() - 1 - suffix]
+            {
+                suffix += 1;
+            }
+            prev.len().checked_sub(suffix)?
+        }
+    };
+    if at > prev.len()
+        || !prev.is_char_boundary(at)
+        || !new.is_char_boundary(at)
+        || !new.is_char_boundary(at + ins_len)
+        || new[..at] != prev[..at]
+        || new[at + ins_len..] != prev[at..]
+    {
+        return None;
+    }
+    // The insertion must sit at a fence line's start,
+    // with a matching opening fence above it in the same
+    // buffer — the buffer may be a whole list/quote block
+    // holding the code child, not just the code block.
+    if at > 0 && !prev[..at].ends_with('\n') {
+        return None;
+    }
+    let closing_line = prev[at..].split('\n').next().unwrap_or("");
+    let prefix_len = closing_line
+        .char_indices()
+        .find(|(_, c)| !matches!(c, '>' | ' ' | '\t'))
+        .map_or(closing_line.len(), |(i, _)| i);
+    // Container prefix of the closing line (`> `, indent,
+    // nested mixes); the inserted lines carry it too so
+    // they stay inside the quote/list.
+    let prefix = &closing_line[..prefix_len];
+    let fence_run = &closing_line[prefix_len..];
+    let fence_char = if fence_run.starts_with("```") {
+        '`'
+    } else if fence_run.starts_with("~~~") {
+        '~'
+    } else {
+        return None;
+    };
+    // A closing fence carries no info string.
+    if !fence_run.trim_end().chars().all(|c| c == fence_char) {
+        return None;
+    }
+    let has_opening = prev[..at].lines().rev().any(|line| {
+        let Some(rest) = line.strip_prefix(prefix) else {
+            return false;
+        };
+        let run_len = rest.chars().take_while(|c| *c == fence_char).count();
+        run_len >= 3
+    });
+    if !has_opening {
+        return None;
+    }
+    let inserted = &new[at..at + ins_len];
+    let eol = if prev.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut segment = String::new();
+    let mut cursor_in_segment = 0usize;
+    for part in inserted.split_inclusive('\n') {
+        let (body, had_eol) = match part.strip_suffix('\n') {
+            Some(b) => (b.strip_suffix('\r').unwrap_or(b), true),
+            None => (part, false),
+        };
+        if !prefix.is_empty() && !body.starts_with(prefix) {
+            segment.push_str(prefix);
+        }
+        segment.push_str(body);
+        cursor_in_segment = segment.len();
+        if had_eol {
+            segment.push_str(eol);
+        }
+    }
+    if !inserted.ends_with('\n') {
+        segment.push_str(eol);
+    }
+    // Already a clean content line (e.g. pasted `x\n` at
+    // the fence): leave text and cursor alone. A lone
+    // Enter still returns, to park the cursor on the new
+    // empty content line instead of the fence line.
+    if segment == inserted && inserted != "\n" && inserted != "\r\n" {
+        return None;
+    }
+    let mut fixed = String::with_capacity(prev.len() + segment.len());
+    fixed.push_str(&prev[..at]);
+    fixed.push_str(&segment);
+    fixed.push_str(&prev[at..]);
+    let cursor_char = fixed[..at + cursor_in_segment].chars().count();
+    Some((fixed, cursor_char))
+}
+
+/// Px-box commit write-back is needed only when the value
+/// actually changed (R6 review): Enter / focus loss with
+/// the shown width untouched used to rewrite `![](url)`
+/// into `<img width="N">` for no reason.
+fn px_commit_needed(next: u32, current: u32) -> bool {
+    next != current
+}
+
+/// Corner-resize drag end condition (R6 review): release,
+/// press lost (`primary_down` gone without a release
+/// event), pointer leaving the window, or window focus
+/// loss all end the drag — otherwise `resizing` stuck on
+/// and the next pointer move resized without a press.
+fn resize_drag_should_end(
+    primary_down: bool,
+    primary_released: bool,
+    pointer_present: bool,
+    window_focused: bool,
+) -> bool {
+    primary_released || !primary_down || !pointer_present || !window_focused
+}
+
+/// D-10: wrap width for the block editor's layout job.
+/// egui's TextEdit passes `min(desired, available)` as the
+/// wrap width, so inside the horizontal scroll area a
+/// code block with wrap off still wrapped at the viewport
+/// width despite the editor being sized to the longest
+/// line. No-wrap code ignores the passed width entirely;
+/// the galley then takes the longest line's width and the
+/// scroll area scrolls it, like the rendered block.
+fn editor_wrap_max_width(no_wrap_code: bool, wrap_width: f32) -> f32 {
+    if no_wrap_code {
+        f32::INFINITY
+    } else {
+        wrap_width
+    }
+}
+
+/// D-116 first-paragraph top space applies only to a
+/// top-level paragraph opening the document. Quote / list /
+/// callout children render with their parent's idx, and a
+/// child paragraph's source_start can be <= 3 (`> text`
+/// child starts at 2), so idx + source_start alone let
+/// children inherit the 13px (R6 review).
+fn first_paragraph_top_applies(idx: usize, source_start: usize, top_level: bool) -> bool {
+    top_level && idx == 0 && source_start <= 3
+}
+
+/// Widest line's actual layout width (R5 D-10 / R6 review):
+/// `chars * width('M')` under-measured CJK (full-width in
+/// the monospace fallback) and Tab lines, so they still
+/// wrapped with code_wrap off. Tabs are measured expanded
+/// to the configured tab width as well as raw, taking the
+/// wider, so the editor never wraps whichever way egui
+/// lays a tab out. Lines that cannot beat the current
+/// best (chars * font size is a hard upper bound) are
+/// skipped without layout.
+fn longest_line_layout_width(
+    ui: &Ui,
+    text: &str,
+    font: FontId,
+    tab_width: usize,
+    color: Color32,
+) -> f32 {
+    let measure = |line: &str| -> f32 {
+        let raw = ui
+            .fonts(|f| f.layout_no_wrap(line.to_string(), font.clone(), color))
+            .size()
+            .x;
+        if line.contains('\t') {
+            let expanded = line.replace('\t', &" ".repeat(tab_width.max(1)));
+            let w = ui
+                .fonts(|f| f.layout_no_wrap(expanded, font.clone(), color))
+                .size()
+                .x;
+            raw.max(w)
+        } else {
+            raw
+        }
+    };
+    let mut best = 0.0f32;
+    // Measure the most-chars line first so the bound below
+    // prunes most of the rest.
+    if let Some(longest) = text.lines().max_by_key(|l| l.chars().count()) {
+        best = measure(longest);
+    }
+    for line in text.lines() {
+        // Upper bound on layout width: every char at most
+        // 1em, a tab at most tab_width chars once expanded.
+        let tabs = line.matches('\t').count();
+        let cells = line.chars().count() + tabs * tab_width.max(1).saturating_sub(1);
+        if cells as f32 * font.size <= best {
+            continue;
+        }
+        best = best.max(measure(line));
+    }
+    best
+}
+
 /// Selection outline, four corner resize handles, live width readout,
 /// slider and keyboard resizing for the selected image.
 ///
 /// Handles are 10 px squares tucked inside the corners (so they stay
 /// inside the scroll clip rect). A drag anchors on the pointer x and
-/// the width at grab time, resizes live, and commits `{width=N}` to the
+/// the width at grab time, resizes live, and commits `<img width="N">` to the
 /// source only on release — no reparse storm while dragging.
 fn draw_image_selection(
     app: &mut OpenMdApp,
@@ -3618,6 +5712,32 @@ fn draw_image_selection(
     source_start: usize,
 ) {
     use crate::images::clamp_image_width;
+    // D-122 delayed track-click jump (see
+    // `image_slider_jump`): commit once the double-click
+    // window has passed, only for this still-selected
+    // image.
+    if let Some(jump) = app.image_slider_jump.clone() {
+        let now = ui.input(|i| i.time);
+        let mine = block_idx
+            .is_some_and(|bi| jump.matches(app.doc_identity, bi, url, source_start));
+        if mine && jump.due(now) {
+            app.image_slider_jump = None;
+            app.images.set_live_width(jump.width);
+            if !app.set_image_width(jump.block_idx, url, source_start, jump.width) {
+                app.images.clear_live_width();
+            }
+        } else if mine && !jump.expired(now) {
+            ui.ctx().request_repaint_after(
+                std::time::Duration::from_secs_f64(jump.deadline - now),
+            );
+        } else {
+            // Another image/document, or stale (scrolled
+            // away / deselected / view switched and this
+            // image re-selected after the TTL): drop it,
+            // never fire the old width (R7).
+            app.image_slider_jump = None;
+        }
+    }
     let accent = app.theme.accent;
     let painter = ui.painter();
     painter.rect_stroke(rect, 0.0_f32, egui::Stroke::new(1.5_f32, accent), egui::StrokeKind::Middle);
@@ -3629,31 +5749,72 @@ fn draw_image_selection(
         (rect.left(), rect.bottom() - HS, true),
         (rect.right() - HS, rect.bottom() - HS, false),
     ];
+    // Corner drag is driven from raw pointer state, not
+    // `ui.interact` (F-42): in Preview the block-row interact
+    // is topmost and the handle's own drag response never
+    // started, so dragging a corner did nothing. The hit
+    // rect is the 10px handle expanded by 4px each side.
+    let (pointer_pos, primary_pressed, primary_down, primary_released) = ui.input(|i| {
+        (
+            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+        )
+    });
     for (i, (x, y, left)) in corners.iter().enumerate() {
         let hrect = egui::Rect::from_min_size(egui::pos2(*x, *y), egui::vec2(HS, HS));
         painter.rect_filled(hrect, 1.0, accent);
         painter.rect_stroke(hrect, 1.0_f32, egui::Stroke::new(1.0_f32, egui::Color32::WHITE), egui::StrokeKind::Middle);
+        let hit_rect = hrect.expand(4.0);
         if let Some(bi) = block_idx {
-            app.images.record_handle_rect(bi, hrect);
+            app.images.record_handle_rect(bi, hit_rect);
         }
-        let id = egui::Id::new(("img-resize", block_idx.unwrap_or(usize::MAX), i));
-        let hresp = ui.interact(hrect, id, egui::Sense::drag());
-        if hresp.drag_started() {
-            if let Some(pos) = hresp.interact_pointer_pos() {
-                app.images.begin_resize(pos.x, cur_w, *left);
+        if let Some(pos) = pointer_pos {
+            if hit_rect.contains(pos) {
+                ui.ctx().set_cursor_icon(if i == 0 || i == 3 {
+                    egui::CursorIcon::ResizeNwSe
+                } else {
+                    egui::CursorIcon::ResizeNeSw
+                });
+                if primary_pressed && !app.images.resizing() {
+                    app.images.begin_resize(pos.x, cur_w, *left);
+                    app.inner_click = true;
+                }
             }
         }
-        if hresp.dragged() {
-            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+    }
+    if app.images.resizing() {
+        let window_focused = ui.input(|i| i.focused);
+        if primary_down && pointer_pos.is_some() && window_focused {
+            if let Some(pos) = pointer_pos {
                 app.images.resize_to_pointer(pos.x);
             }
+            ui.ctx().request_repaint();
         }
-        if hresp.drag_stopped() {
+        if resize_drag_should_end(
+            primary_down,
+            primary_released,
+            pointer_pos.is_some(),
+            window_focused,
+        ) {
+            // Release — or press lost / pointer left the
+            // window / focus lost mid-drag (R6 review):
+            // commit at the last live width instead of
+            // leaving `resizing` stuck on. Suppress the
+            // block-row click this release would otherwise
+            // fire (it may land outside the image).
+            app.inner_click = true;
             if let Some(w) = app.images.end_resize() {
                 if let Some(bi) = block_idx {
                     if !app.set_image_width(bi, url, source_start, w) { app.images.clear_live_width(); }
                 }
             }
+            // F-43: same as the slider — keyboard focus
+            // goes to the px width box after a handle drag.
+            // After the commit, which re-selects at a moved
+            // offset, so the request binds the new identity.
+            app.request_image_px_focus(ui.input(|i| i.time));
         }
     }
     // Live width readout while dragging.
@@ -3683,11 +5844,30 @@ fn draw_image_selection(
     let row_resp = ui.horizontal(|ui| {
         ui.label(RichText::new(app.t("render.width")).small().color(app.theme.muted));
         let mut w = app.images.live_width().unwrap_or(cur_w);
+        // F-43: no slider value box. It sat beside the real
+        // px text field looking identical to it but was not
+        // editable — double-click + Ctrl+A + typing there
+        // selected and replaced the whole document. The px
+        // field below is the only width box now.
         let slider = ui.add(
-            egui::Slider::new(&mut w, crate::images::MIN_IMAGE_WIDTH..=crate::images::MAX_IMAGE_WIDTH)
-                .text("px"),
+            egui::Slider::new(
+                &mut w,
+                crate::images::MIN_IMAGE_WIDTH..=crate::images::MAX_IMAGE_WIDTH,
+            )
+            .show_value(false),
         );
+        app.image_slider_rect = block_idx.map(|bi| {
+            (
+                bi,
+                slider.rect,
+                ui.ctx().cumulative_frame_nr(),
+                w,
+                url.to_string(),
+                source_start,
+            )
+        });
         if slider.changed() {
+            app.image_slider_jump = None;
             app.images.set_live_width(w);
         }
         if slider.drag_stopped() {
@@ -3696,7 +5876,186 @@ fn draw_image_selection(
                     if !app.set_image_width(bi, url, source_start, fw) { app.images.clear_live_width(); }
                 }
             }
+            // F-43: after a slider drag the keyboard belongs
+            // to the width controls, not the document —
+            // Ctrl+A + typing must not replace the document.
+            // After the commit (moved offset, see above).
+            app.request_image_px_focus(ui.input(|i| i.time));
         }
+        // Editable px width box (F-42). The slider's own
+        // value text could not be clicked into (the block
+        // row steals the click), so this is a real text
+        // field: the row forwards clicks via `image_px_rect`,
+        // Enter / focus loss commits through the same
+        // `set_image_width` write-back as slider and drag,
+        // Esc or invalid input reverts.
+        let editing_px = app
+            .image_px_edit
+            .as_ref()
+            .is_some_and(|(start, _)| *start == source_start);
+        if !editing_px {
+            app.image_px_edit = Some((source_start, w.to_string()));
+        }
+        let mut px_buf = app
+            .image_px_edit
+            .as_ref()
+            .map(|(_, buf)| buf.clone())
+            .unwrap_or_else(|| w.to_string());
+        // Stable id (not keyed on source_start): a width
+        // commit re-selects the image at a moved offset,
+        // and the box must keep keyboard focus across it
+        // or Ctrl+A falls back to the document (F-43).
+        // Only one selected image's controls draw at a
+        // time, so a constant id cannot collide.
+        let px_id = egui::Id::new("openmd-image-px");
+        // +/- while the px box holds focus still resizes
+        // (R7): F-43 keeps focus in the box after any
+        // controls click, so the wants_keyboard_input
+        // gate below made +/- dead keys that only typed
+        // into the buffer. Intercept before the field
+        // sees them; they never land in the text.
+        let px_step: i32 =
+            if ui.ctx().memory(|m| m.focused()) == Some(px_id) {
+                ui.input(|i| {
+                    if i.modifiers.command || i.modifiers.alt {
+                        0
+                    } else if i.key_pressed(egui::Key::Plus)
+                        || i.key_pressed(egui::Key::Equals)
+                    {
+                        10
+                    } else if i.key_pressed(egui::Key::Minus) {
+                        -10
+                    } else {
+                        0
+                    }
+                })
+            } else {
+                0
+            };
+        if px_step != 0 {
+            ui.ctx().input_mut(|i| {
+                i.events.retain(|e| {
+                    !matches!(e, egui::Event::Text(t)
+                        if !t.is_empty()
+                            && t.chars().all(|c| "+-=".contains(c)))
+                        && !matches!(e, egui::Event::Key {
+                            key: egui::Key::Plus
+                                | egui::Key::Equals
+                                | egui::Key::Minus,
+                            ..
+                        })
+                })
+            });
+        }
+        let px_resp = egui::TextEdit::singleline(&mut px_buf)
+            .id(px_id)
+            .desired_width(56.0)
+            .font(egui::FontId::proportional(12.0))
+            .show(ui)
+            .response;
+        app.image_px_rect = block_idx.map(|bi| {
+            (bi, px_resp.rect, ui.ctx().cumulative_frame_nr())
+        });
+        app.register_other_text_field(px_resp.id, crate::app::TextFieldOwner::ImagePx);
+        if let Some(req) = app.image_px_focus_requested.clone() {
+            // Consumed or stale either way: only this exact
+            // image in this document inside the TTL may
+            // take focus (R7). Judged against the live
+            // selection, whose offset a width commit may
+            // have just moved past this draw's parameters.
+            app.image_px_focus_requested = None;
+            let now = ui.input(|i| i.time);
+            let mine = app.images.selected_image().is_some_and(
+                |(bi, ref sel_url, sel_start)| {
+                    Some(bi) == block_idx
+                        && sel_url == url
+                        && req.applies(now, app.doc_identity, bi, sel_url, sel_start)
+                },
+            );
+            if mine {
+                px_resp.request_focus();
+                // Select the current width so typing replaces it
+                // (the row steals the click, so the field never
+                // sees a cursor-placement click of its own).
+                let mut state =
+                    egui::text_edit::TextEditState::load(ui.ctx(), px_resp.id)
+                        .unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(px_buf.chars().count()),
+                )));
+                state.store(ui.ctx(), px_resp.id);
+            }
+        }
+        if px_step != 0 && px_resp.has_focus() {
+            let next = clamp_image_width((w as i32 + px_step).max(0) as u32);
+            if next != w {
+                app.images.set_live_width(next);
+                if let Some(bi) = block_idx {
+                    if !app.set_image_width(bi, url, source_start, next) {
+                        app.images.clear_live_width();
+                    }
+                }
+            }
+            px_buf = next.to_string();
+            let sel_start = app
+                .images
+                .selected_image()
+                .map(|(_, _, start)| start)
+                .unwrap_or(source_start);
+            app.image_px_edit = Some((sel_start, px_buf.clone()));
+            px_resp.request_focus();
+            let mut state =
+                egui::text_edit::TextEditState::load(ui.ctx(), px_resp.id)
+                    .unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(px_buf.chars().count()),
+            )));
+            state.store(ui.ctx(), px_resp.id);
+        }
+        if px_resp.has_focus() {
+            if let Some((_, buf)) = &mut app.image_px_edit {
+                *buf = px_buf.clone();
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                px_buf = w.to_string();
+                app.image_px_edit = Some((source_start, w.to_string()));
+                px_resp.surrender_focus();
+            }
+        }
+        if px_resp.lost_focus() {
+            let committed = if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                None
+            } else {
+                crate::images::parse_image_px_input(&px_buf)
+            };
+            match committed {
+                Some(next) if px_commit_needed(next, w) => {
+                    app.images.set_live_width(next);
+                    if let Some(bi) = block_idx {
+                        if !app.set_image_width(bi, url, source_start, next) {
+                            app.images.clear_live_width();
+                        }
+                    }
+                    app.image_px_edit = Some((source_start, next.to_string()));
+                }
+                Some(next) => {
+                    // Unchanged value: Enter / focus loss must
+                    // not rewrite `![](url)` as `<img width>`
+                    // (R6 review).
+                    app.image_px_edit = Some((source_start, next.to_string()));
+                }
+                None => {
+                    app.image_px_edit = Some((source_start, w.to_string()));
+                }
+            }
+        } else if !px_resp.has_focus() {
+            // Follow slider / drag / reparse while not editing.
+            let shown = app.images.live_width().unwrap_or(cur_w);
+            app.image_px_edit = Some((source_start, shown.to_string()));
+        }
+        ui.label(RichText::new("px").small().color(app.theme.muted));
     });
     if let Some(bi) = block_idx {
         app.images.record_controls_rect(bi, row_resp.response.rect);
@@ -3719,7 +6078,7 @@ fn draw_image_selection(
             }
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            app.images.clear_selection();
+            app.clear_image_selection();
         }
     }
 }
@@ -3743,8 +6102,7 @@ fn raw_search_segments(
     {
         return whole;
     }
-    let occurrences =
-        crate::util::find_matches_case(text, &search.query, search.case_sensitive);
+    let occurrences = search.occurrences_in(text);
     if occurrences.is_empty() {
         return whole;
     }
@@ -3769,7 +6127,7 @@ fn raw_search_segments(
         if os > cursor {
             out.push((cursor..os, None));
         }
-        out.push((os..oe, Some(Some(i) == current_occ)));
+        out.push((os..oe, Some(Some(i) == current_occ && !search.show_replace)));
         cursor = oe;
     }
     if cursor < text.len() {
@@ -3869,13 +6227,14 @@ fn render_code(
     let fold_key = OpenMdApp::table_key(&block.source);
     let folded = app.code_folded.contains(&fold_key);
 
-    // Typora shows no permanent code-block header: the language
-    // label floats below the block's bottom-right corner only
-    // while the block is active (cursor inside it there; here
-    // the rendered block has no cursor, so hover / focus-block /
-    // label-editing count as active) and vanishes when it is not.
-    // Fold + copy live in the same floating bar — one entrance,
-    // no layout space reserved, so blocks never jump.
+    // Typora shows no permanent code-block header for a known
+    // language: the label floats below the block's
+    // bottom-right corner only while the block is active
+    // (cursor inside it). An unrecognised language keeps its
+    // label box up at rest (R6 D-43 baseline/hover screenshots
+    // show the box; R5's contrary reading was wrong). Hover
+    // alone does NOT show the known-language label. Fold +
+    // copy live in the same floating bar.
     let ctx = ui.ctx().clone();
     let rect_id = egui::Id::new(("code-block-rect", idx));
     let edit_id = egui::Id::new("code-lang-edit");
@@ -3890,23 +6249,8 @@ fn render_code(
         ctx.data_mut(|d| d.insert_temp(edit_id, None::<CodeLangEdit>));
     }
     let editing_this = lang_edit.as_ref().is_some_and(|e| e.idx == idx);
-    let hovered = interactive
-        && ctx
-            .data_mut(|d| d.get_temp::<(usize, egui::Rect)>(rect_id))
-            .is_some_and(|(start, rect)| {
-                start == block.source_start
-                    && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| {
-                        // Include the floating bar below the block so
-                        // moving onto the label keeps it visible.
-                        egui::Rect::from_min_max(
-                            rect.min,
-                            egui::pos2(rect.max.x, rect.max.y + 36.0),
-                        )
-                        .contains(pos)
-                    })
-            });
     let active = interactive
-        && (hovered || editing_this || app.focus_block == Some(idx));
+        && (editing_this || app.focus_block == Some(idx));
     // Short fade-in like Typora's label appearing; hiding is
     // immediate (measured: gone within a frame or two of blur),
     // which also avoids ghost clicks on a fading-out bar.
@@ -3916,10 +6260,30 @@ fn render_code(
         0.12,
     );
 
-    let frame_resp = egui::Frame::new()
-        .fill(theme.code_bg)
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
+    let cg = theme.typo.code_geom;
+    let code_pitch = cg.5 * app.font_size() / 16.0 * app.zoom;
+    let frame_resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            ui.add_space(cg.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let w = (ui.available_width() - cg.1).max(50.0);
+                ui.set_width(w);
+                egui::Frame::new()
+                    .fill(theme.code_bg)
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        cg.6.unwrap_or(Color32::TRANSPARENT),
+                    ))
+                    .corner_radius(cg.7)
+                    .inner_margin(egui::Margin {
+                        left: cg.2,
+                        right: cg.2,
+                        top: cg.3,
+                        bottom: cg.4,
+                    })
+                    .show(ui, |ui| {
             // Span the content column like Typora (the old header
             // row used to stretch the block; without it the frame
             // would shrink to the longest line).
@@ -3943,7 +6307,7 @@ fn render_code(
                 std::borrow::Cow::Borrowed(&inner)
             };
             let lines = highlight(app, lang_name, &display_inner);
-            let font = FontId::monospace((app.font_size() - 1.0) * app.zoom);
+            let font = FontId::monospace(app.font_size() * 0.875 * app.zoom);
             // Source offset of the first code line, for selection
             // geometry (exact for fenced blocks; approximate for
             // indented/quoted code whose content was dedented).
@@ -3953,8 +6317,14 @@ fn render_code(
                 crate::docsel::code_content_offset(&block.source, &inner)
             };
             let mut line_src = block.source_start + content_offset;
-            // Code lines use their own pitch (~1.45, Typora),
-            // not the body line-height setting (default 1.6).
+            // D-10: with code wrap off, long lines scroll
+            // horizontally inside the block instead of
+            // overflowing the window with no way to reach
+            // their end.
+            let code_wrap = app.config.code_wrap;
+            let render_lines = |ui: &mut Ui| {
+            // Code lines use their own pitch (23px at a 16px
+            // body, R3 D-43), not the body line-height.
             ui.spacing_mut().item_spacing.y = 0.0;
             for (n, runs) in lines.iter().enumerate() {
                 let line_len: usize = runs
@@ -3973,15 +6343,30 @@ fn render_code(
                     .max(1);
                 let font = font.clone();
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     if app.config.code_line_numbers {
-                        ui.label(
-                            RichText::new(format!("{:>3} ", n + 1))
-                                .font(font.clone())
-                                .line_height(Some(font.size * 1.45))
-                                .color(theme.muted),
+                        // Painted into a code_pitch-tall slot:
+                        // a label here stretched the row to
+                        // 26px against the 23px code pitch
+                        // (R5 D-10).
+                        let label = format!("{:>3} ", n + 1);
+                        let galley = ui.fonts(|f| {
+                            f.layout_no_wrap(label, font.clone(), theme.muted)
+                        });
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(galley.size().x, code_pitch),
+                            egui::Sense::hover(),
                         );
+                        ui.painter().galley(rect.min, galley, theme.muted);
                     }
-                    ui.horizontal_wrapped(|ui| {
+                    // Code wrap setting: off = lines extend
+                    // (clipped at the frame) instead of wrapping.
+                    let wrap = app.config.code_wrap;
+                    let mut draw_runs = |ui: &mut Ui| {
+                        if !wrap {
+                            ui.style_mut().wrap_mode =
+                                Some(egui::TextWrapMode::Extend);
+                        }
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let mut run_offset = 0usize;
@@ -3996,7 +6381,7 @@ fn render_code(
                             {
                                 let mut rt = RichText::new(&text[range.clone()])
                                     .font(font.clone())
-                                    .line_height(Some(font.size * 1.45))
+                                    .line_height(Some(code_pitch))
                                     .color(*color);
                                 if let Some(is_current) = is_match {
                                     let (bg, fg) = match_colors(is_current);
@@ -4008,42 +6393,112 @@ fn render_code(
                                 let resp = ui.label(rt);
                                 record_raw_segment(
                                     app,
+                                    ui.clip_rect(),
                                     resp.rect,
                                     &text[range.clone()],
                                     (this_line_src + run_offset + range.start)
                                         ..(this_line_src + run_offset + range.end),
                                     font.clone(),
-                                    font.size * 1.45,
+                                    code_pitch,
                                 );
                             }
                             run_offset += text.len();
                         }
-                    });
+                    };
+                    if wrap {
+                        ui.horizontal_wrapped(|ui| draw_runs(ui));
+                    } else {
+                        ui.horizontal(|ui| draw_runs(ui));
+                    }
                 });
             }
             if lines.is_empty() {
                 ui.label(RichText::new("").font(font));
             }
-        });
+            };
+            if code_wrap {
+                render_lines(ui);
+            } else {
+                egui::ScrollArea::horizontal()
+                    .id_salt(("code-hscroll", idx, block.source_start))
+                    .show(ui, |ui| render_lines(ui));
+            }
+                    })
+            })
+            .inner
+        })
+        .inner;
     let block_rect = frame_resp.response.rect;
-    // Reserve the floating bar's height below the block at all
-    // times: the bar (fold/copy/language) then sits in this
-    // margin instead of covering the next paragraph's text, and
-    // showing/hiding it never shifts the document.
-    ui.add_space(24.0);
+    app.code_block_rects
+        .retain(|(bidx, start, _, _, _)| !(*bidx == idx && *start == block.source_start));
+    app.code_block_rects.push((
+        idx,
+        block.source_start,
+        block.source_end,
+        block_rect,
+        ui.ctx().cumulative_frame_nr(),
+    ));
+    // No reserved space below the block (Typora reserves
+    // none): the floating bar overlays the block gap when it
+    // is shown, and showing/hiding never shifts the document.
     if interactive {
         ctx.data_mut(|d| {
             d.insert_temp(rect_id, (block.source_start, block_rect));
         });
     }
     if !active || opacity <= 0.01 {
+        // R6 D-43: unknown-language blocks keep the label box
+        // visible at rest, same geometry as the active box.
+        let unknown = lang.is_some_and(|l| {
+            !l.trim().is_empty()
+                && syntax_for_lang(l).name == "Plain Text"
+                && canonical_syntax_token(
+                    &l.trim()
+                        .trim_start_matches('.')
+                        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                ) != "txt"
+        });
+        if interactive && unknown {
+            let clip = ui.clip_rect();
+            // R8 D-43: Typora's box top sits below the block's
+            // bottom border (679 vs border 676); ours sat on
+            // the border (676). +2 lands the border rows on
+            // 679/704 (frame rect bottom is 677).
+            if block_rect.max.y + 2.0 <= clip.max.y && block_rect.max.y >= clip.min.y {
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(block_rect.right() - 182.0, block_rect.bottom() + 2.0),
+                    egui::vec2(182.0, 26.0),
+                );
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Middle,
+                    egui::Id::new(("code-lang-box-rest", idx)),
+                ));
+                painter.rect(
+                    bar,
+                    2.0,
+                    theme.bg,
+                    egui::Stroke::new(1.0_f32, theme.border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    bar.center() - egui::vec2(0.0, 1.0),
+                    Align2::CENTER_CENTER,
+                    lang_name,
+                    FontId::monospace(12.0),
+                    theme.text,
+                );
+            }
+        }
         return;
     }
     // Do not float the bar over whatever is outside the document
     // viewport (status bar / toolbar) when the block's bottom is
     // scrolled out of view.
     let clip = ui.clip_rect();
-    if block_rect.max.y + 2.0 > clip.max.y || block_rect.max.y < clip.min.y {
+    if block_rect.max.y + 6.0 > clip.max.y || block_rect.max.y < clip.min.y {
         return;
     }
 
@@ -4101,22 +6556,32 @@ fn render_code(
         // windows (settings) opened above the document.
         .order(egui::Order::Middle)
         .pivot(Align2::RIGHT_TOP)
-        .fixed_pos(egui::pos2(block_rect.max.x, block_rect.max.y + 2.0))
+        // R8 D-43: Typora's box top is 471 against a block
+        // bottom border at 466/467; the editor-path box
+        // (below) sat at 467, this focus-path bar at +2.
+        .fixed_pos(egui::pos2(block_rect.max.x, block_rect.max.y + 4.0))
         .show(&ctx, |ui| {
             ui.set_opacity(opacity);
             bar_rect = egui::Frame::new()
-                .fill(theme.panel)
-                .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(4, 3))
+                // No strip fill (R5 D-43): only the boxed
+                // language input (and the small tools) paint.
+                .fill(Color32::TRANSPARENT)
+                .corner_radius(2.0)
+                .inner_margin(egui::Margin::symmetric(0, 0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
+                        // Typora's floating bar is just the
+                        // language box (R3 D-43); fold/copy only
+                        // join it while the block is focused.
+                        let show_tools =
+                            app.focus_block == Some(idx) || editing_this;
                         // ASCII arrows: the triangle glyphs are
                         // missing from some bundled font subsets
                         // and rendered as tofu boxes.
                         let arrow = if folded { ">" } else { "v" };
-                        if ui
+                        if show_tools
+                            && ui
                             .small_button(arrow)
                             .on_hover_text(app.t(if folded {
                                 "render.code_unfold"
@@ -4132,7 +6597,9 @@ fn render_code(
                                 app.code_folded.insert(fold_key);
                             }
                         }
-                        if ui.small_button(app.t("render.copy")).clicked() {
+                        if show_tools
+                            && ui.small_button(app.t("render.copy")).clicked()
+                        {
                             app.inner_click = true;
                             app.copy_text_to_clipboard(&inner);
                         }
@@ -4144,7 +6611,8 @@ fn render_code(
                             };
                             let resp = egui::TextEdit::singleline(&mut buf)
                                 .id(egui::Id::new(("code-lang-input", idx)))
-                                .desired_width(140.0)
+                                .desired_width(182.0)
+                                .margin(egui::vec2(6.0, 5.0))
                                 .horizontal_align(egui::Align::Center)
                                 .font(FontId::monospace(12.0))
                                 .hint_text(
@@ -4286,7 +6754,7 @@ fn render_code(
                                                 {
                                                     let lang = *lang;
                                                     let btn = ui.add_sized(
-                                                        [140.0, 20.0],
+                                                        [182.0, 20.0],
                                                         egui::Button::new(
                                                             RichText::new(lang)
                                                                 .small()
@@ -4475,9 +6943,15 @@ fn table_column_widths(app: &mut OpenMdApp, ui: &mut Ui, block: &Block) -> Vec<f
     if ncols == 0 {
         return Vec::new();
     }
-    let grip_w = 14.0f32;
+    let grip_w = 0.0f32;
     let sep_w = 6.0f32;
-    let avail = (ui.available_width() - grip_w - sep_w * (ncols - 1) as f32).max(80.0);
+    let inset = app.theme.typo.table_inset;
+    let avail = (ui.available_width()
+        - grip_w
+        - sep_w * (ncols - 1) as f32
+        - inset.0
+        - inset.1)
+        .max(80.0);
     // Overflow: keep every column at least TABLE_COL_SCROLL_MIN
     // and let the horizontal scroll area reveal the rest.
     let target = avail.max(ncols as f32 * TABLE_COL_SCROLL_MIN);
@@ -4499,20 +6973,31 @@ fn table_column_widths(app: &mut OpenMdApp, ui: &mut Ui, block: &Block) -> Vec<f
             return widths;
         }
     }
-    let size = (app.font_size() - 1.0) * app.zoom;
-    let font = egui::FontId::proportional(size);
-    // Natural width: widest cell text + cell padding (10px a side).
+    // R4 D-41: measure with the actual cell font (body size,
+    // bold header, monospace code spans) + 13px cell padding
+    // a side; the old 15px/1.08x estimate put the column
+    // separators 5-8px right of Typora's.
+    let size = app.font_size() * app.zoom;
     let mut natural = vec![64.0f32; ncols];
-    for row in &block.rows {
+    for (ri, row) in block.rows.iter().enumerate() {
         for (ci, cell) in row.iter().enumerate() {
             debug_assert!(ci < ncols);
             let text: String = cell.iter().map(|s| s.text.as_str()).collect();
+            let font = if cell.iter().any(|sp| sp.code) {
+                egui::FontId::monospace(size * 0.9)
+            } else if ri == 0 || cell.iter().any(|sp| sp.bold) {
+                egui::FontId::new(
+                    size,
+                    crate::cjk_fonts::bold_family_of(&app.body_font_family()),
+                )
+            } else {
+                egui::FontId::new(size, app.body_font_family())
+            };
             let w = ui
-                .fonts(|f| f.layout_no_wrap(text, font.clone(), app.theme.text))
+                .fonts(|f| f.layout_no_wrap(text, font, app.theme.text))
                 .size()
                 .x
-                * 1.08
-                + 24.0;
+                + 26.0;
             natural[ci] = natural[ci].max(w.min(420.0));
         }
     }
@@ -4644,6 +7129,20 @@ fn table_cell_row_col(app: &OpenMdApp, block: &Block, pos: egui::Pos2) -> Option
 /// Plain styled text only: links/images/math/code/sub/sup and
 /// find-highlighted cells keep the widget path. Returns false
 /// when the cell is not eligible.
+/// Table cell line-height multiplier (row height target
+/// ~39px at 16px body: 6+6 padding + ~24px line + borders).
+const TABLE_LINE_HEIGHT: f32 = 1.5;
+
+/// Paint origin x for an aligned cell galley: egui lays
+/// centre rows out around x=0 and right rows ending at x=0,
+/// so the origin is the cell centre / right edge (D-95).
+fn aligned_galley_x(align: openmd_markdown::Align, left: f32, inner_w: f32) -> f32 {
+    match align {
+        openmd_markdown::Align::Center => left + inner_w / 2.0,
+        _ => left + inner_w,
+    }
+}
+
 fn render_aligned_cell(
     app: &mut OpenMdApp,
     ui: &mut Ui,
@@ -4674,6 +7173,9 @@ fn render_aligned_cell(
         _ => egui::Align::Max,
     };
     job.wrap.max_width = inner_w;
+    // egui only honours halign inside the galley's own width;
+    // a shrink-wrapped label left-aligns every column (the
+    // centre/right columns rendered flush left).
     for span in cell {
         let span_size = match span.size_pct {
             Some(pct) => size * pct as f32 / 100.0,
@@ -4693,7 +7195,9 @@ fn render_aligned_cell(
                 .and_then(parse_css_color)
                 .unwrap_or(theme.text),
             italics: span.italic,
-            line_height: Some(span_size * app.line_height_mult()),
+            // Table cells use a tighter leading than body text
+            // (Typora row ~39px at 16px body).
+            line_height: Some(span_size * TABLE_LINE_HEIGHT),
             ..Default::default()
         };
         if span.strike {
@@ -4712,8 +7216,160 @@ fn render_aligned_cell(
         let text = crate::shaping::shape_for_display(&stripped);
         job.append(&text, 0.0, format);
     }
-    ui.label(job);
+    // Paint the galley ourselves at the column alignment:
+    // egui's halign centres/right-aligns rows around x=0, and
+    // a Label allocates only the text width, which cancels
+    // the offset and flush-lefts every column (D-95).
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let h = galley.size().y.max(size * TABLE_LINE_HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, h), egui::Sense::hover());
+    let x = aligned_galley_x(align, rect.left(), inner_w);
+    ui.painter()
+        .galley(egui::pos2(x, rect.top()), galley, theme.text);
     true
+}
+
+
+/// The active table cell as an in-place single-line editor
+/// (F-22). `edit_buf` still holds the whole table source;
+/// the field edits only this cell's slice and splices back.
+fn render_table_cell_editor(
+    app: &mut OpenMdApp,
+    ui: &mut Ui,
+    idx: usize,
+    ri: usize,
+    ci: usize,
+    inner_w: f32,
+    size: f32,
+    strong: bool,
+) {
+    let rows = OpenMdApp::table_cell_ranges(&app.edit_buf);
+    let Some(range) = rows.get(ri).and_then(|r| r.get(ci)).cloned() else {
+        return;
+    };
+    let mut text = app.edit_buf[range.clone()].to_string();
+    let font = if strong {
+        FontId::new(
+            size,
+            crate::cjk_fonts::bold_family_of(&app.body_font_family()),
+        )
+    } else {
+        FontId::new(size, app.body_font_family())
+    };
+    let out = egui::TextEdit::singleline(&mut text)
+        .id(egui::Id::new(("openmd-table-cell", idx, ri, ci)))
+        .frame(false)
+        .font(font)
+        .desired_width(inner_w)
+        .show(ui);
+    app.inner_click = true;
+    if out.response.changed() {
+        app.note_typing();
+        // A raw pipe/newline would break the table source;
+        // escape pipes, drop newlines (Enter navigates).
+        let mut clean = String::with_capacity(text.len());
+        let mut prev = '\0';
+        for ch in text.chars() {
+            if ch == '\n' || ch == '\r' {
+                continue;
+            }
+            if ch == '|' && prev != '\\' {
+                clean.push('\\');
+            }
+            clean.push(ch);
+            prev = ch;
+        }
+        let local_char = out
+            .cursor_range
+            .map(|r| r.primary.index)
+            .unwrap_or_else(|| clean.chars().count());
+        app.edit_buf.replace_range(range.clone(), &clean);
+        app.prev_edit_buf = app.edit_buf.clone();
+        let local_byte = clean
+            .char_indices()
+            .nth(local_char)
+            .map(|(b, _)| b)
+            .unwrap_or(clean.len());
+        let at = range.start + local_byte.min(clean.len());
+        app.edit_cursor = Some(at..at);
+    } else if app.pending_edit_cursor.is_none() && out.response.has_focus() {
+        if let Some(r) = out.cursor_range {
+            let sorted = r.as_sorted_char_range();
+            let (ls, le) =
+                char_range_to_byte_range(&text, sorted.start, sorted.end);
+            app.edit_cursor = Some(range.start + ls..range.start + le);
+        }
+    }
+    app.edit_focused = out.response.has_focus();
+    app.edit_widget_id = Some(out.response.id);
+    ui.ctx().memory_mut(|m| {
+        m.set_focus_lock_filter(
+            out.response.id,
+            egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        );
+    });
+    if !app.doc_editor_ids.contains(&out.response.id) {
+        app.doc_editor_ids.push(out.response.id);
+    }
+    if app.edit_focused {
+        app.edit_surface = crate::app::EditSurface::Preview;
+    }
+    // Pending cursor is in whole-buffer char coordinates
+    // (Tab navigation / click placement); convert to
+    // cell-local and apply.
+    let was_just_started = app.edit_just_started;
+    if app.edit_just_started || app.pending_edit_cursor.is_some() {
+        out.response.request_focus();
+        if let Some(pending) = app.pending_edit_cursor.take() {
+            let sorted = pending.as_sorted_char_range();
+            let (bs, be) = char_range_to_byte_range(
+                &app.edit_buf,
+                sorted.start,
+                sorted.end,
+            );
+            let local = |byte: usize| {
+                let clamped = byte.clamp(range.start, range.end);
+                app.edit_buf[range.start..clamped].chars().count()
+            };
+            let mut state = out.state.clone();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(local(bs)),
+                egui::text::CCursor::new(local(be)),
+            )));
+            state.store(ui.ctx(), out.response.id);
+            app.edit_cursor = Some(bs..be);
+        }
+        app.edit_just_started = false;
+    }
+    if out.response.lost_focus() {
+        // F-28/F-33: a cell session started this frame reports
+        // the click's focus surrender as lost_focus; committing
+        // here would close it before typing (see render_editor).
+        if was_just_started {
+            out.response.request_focus();
+            return;
+        }
+        // Clicking another cell switches cells (handled by
+        // the cell click interacts after the grid); clicking
+        // outside the table commits. Escape is handled by
+        // the shortcut layer (cancel), never commit here.
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let in_table = pointer.is_some_and(|pos| {
+            app.table_layouts
+                .values()
+                .any(|l| l.table_rect.expand(4.0).contains(pos))
+        });
+        if !in_table && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            app.completion = None;
+            app.commit_edit();
+        }
+    }
 }
 
 fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, interactive: bool) {
@@ -4756,12 +7412,18 @@ fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                             && rect.contains(pos)
                     })
             });
-        let hovered = table_hovered;
+        // Typora shows the toolbar only once the cursor is in
+        // the table (click), never on hover, and it sits in
+        // the gap directly above the table (R3 D-42) instead
+        // of over the heading above.
+        let table_active = app.focus_block == Some(idx)
+            || app.editing == Some(idx)
+            || app.table_drag.is_some();
         // Refresh this table's recorded button rects below (only
         // re-recorded while the toolbar is actually shown, so a
         // hidden toolbar can never receive a routed click).
         app.table_toolbar_rects.retain(|(bidx, _, _, _)| *bidx != idx);
-        if hovered {
+        if table_active {
             // Floating toolbar (v19): painted in the foreground
             // layer above the table instead of a permanently
             // reserved 22px strip, so tables take no extra
@@ -4771,89 +7433,239 @@ fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
             // block's row (the overlay sits over the previous
             // block). Position from last frame's layout; the
             // first frame requests a repaint to get one.
-            match app.table_layouts.get(&key).map(|l| l.table_rect) {
-                Some(table_rect) if table_rect.is_finite() => {
-                    let labels: Vec<(String, TableToolbarAction)> = [
-                        ("render.add_row", TableToolbarAction::AddRow),
-                        ("render.del_row", TableToolbarAction::DelRow),
-                        ("render.add_col", TableToolbarAction::AddCol),
-                        ("render.del_col", TableToolbarAction::DelCol),
-                    ]
-                    .iter()
-                    .map(|(k, a)| (app.t(k), *a))
-                    .collect();
-                    let title = app.t("render.table");
-                    let font = FontId::proportional(12.0);
+            // Typora's icon toolbar (D-42, R4-measured): grid +
+            // align-left/center/right icons at the table's left
+            // edge, ⋮ + trash at its right edge, in the ~20px
+            // gap directly above the header row (icons y120-131
+            // over a header at y138) — never over the heading
+            // above. The header row's own top anchors it: the
+            // recorded table_rect starts at the block cursor,
+            // above the grid, which put the old text toolbar
+            // over the H1.
+            let layout = app.table_layouts.get(&key).cloned();
+            match layout {
+                Some(layout) if layout.table_rect.is_finite() => {
+                    let table_rect = layout.table_rect;
+                    let data_top = layout
+                        .row_rects
+                        .first()
+                        .filter(|r| r.is_finite() && !r.is_negative())
+                        .map(|r| r.min.y)
+                        .unwrap_or(table_rect.min.y);
+                    let clip = ui.clip_rect();
+                    let bar_h = 18.0;
+                    let y = (data_top - bar_h - 2.0).max(clip.top() + 2.0);
                     let painter = ui.ctx().layer_painter(egui::LayerId::new(
-                        egui::Order::Foreground,
+                        egui::Order::Middle,
                         egui::Id::new(("openmd-table-toolbar", idx)),
                     ));
-                    let text_w = |t: &str| {
-                        painter
-                            .layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE)
-                            .size()
-                            .x
-                    };
-                    let btn_ws: Vec<f32> =
-                        labels.iter().map(|(t, _)| text_w(t) + 14.0).collect();
-                    let total_w = 8.0
-                        + text_w(&title)
-                        + 8.0
-                        + btn_ws.iter().sum::<f32>()
-                        + 4.0 * (labels.len() - 1) as f32
-                        + 6.0;
-                    let clip = ui.clip_rect();
-                    let x = table_rect.min.x.min((clip.right() - total_w).max(clip.left()));
-                    let y = (table_rect.min.y - 27.0).max(clip.top() + 2.0);
-                    let bar = egui::Rect::from_min_size(
-                        egui::pos2(x, y),
-                        egui::vec2(total_w, 24.0),
-                    );
-                    painter.rect_filled(bar, 5.0, app.theme.panel_alt);
-                    painter.rect_stroke(
-                        bar,
-                        5.0,
-                        egui::Stroke::new(1.0_f32, app.theme.border),
-                        egui::StrokeKind::Inside,
-                    );
-                    let mut cx = bar.min.x + 8.0;
-                    painter.text(
-                        egui::pos2(cx, bar.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &title,
-                        font.clone(),
-                        app.theme.muted,
-                    );
-                    cx += text_w(&title) + 8.0;
+                    let fg = app.theme.text;
+                    let muted = app.theme.muted;
                     let hover_pos = ui.input(|i| i.pointer.latest_pos());
-                    for ((label, action), bw) in labels.iter().zip(btn_ws.iter()) {
+                    let frame_nr = ui.ctx().cumulative_frame_nr();
+                    let col = app.table_current_col(idx);
+                    let cur_align = block
+                        .aligns
+                        .get(col)
+                        .copied()
+                        .unwrap_or(openmd_markdown::Align::Left);
+                    // (action, x, is_current_align)
+                    let left_x = table_rect.min.x;
+                    let right_x = table_rect.max.x;
+                    let buttons: [(TableToolbarAction, f32, bool); 6] = [
+                        (TableToolbarAction::Menu, left_x, false),
+                        (
+                            TableToolbarAction::AlignLeft,
+                            left_x + 23.0,
+                            cur_align == openmd_markdown::Align::Left,
+                        ),
+                        (
+                            TableToolbarAction::AlignCenter,
+                            left_x + 44.0,
+                            cur_align == openmd_markdown::Align::Center,
+                        ),
+                        (
+                            TableToolbarAction::AlignRight,
+                            left_x + 65.0,
+                            cur_align == openmd_markdown::Align::Right,
+                        ),
+                        (TableToolbarAction::Menu, right_x - 31.0, false),
+                        (TableToolbarAction::DeleteTable, right_x - 14.0, false),
+                    ];
+                    for (bi, (action, bx, current)) in buttons.iter().enumerate() {
                         let rect = egui::Rect::from_min_size(
-                            egui::pos2(cx, bar.min.y + 2.0),
-                            egui::vec2(*bw, 20.0),
+                            egui::pos2(*bx, y),
+                            egui::vec2(18.0, bar_h),
                         );
-                        if hover_pos.is_some_and(|pos| rect.contains(pos)) {
-                            let accent = app.theme.accent;
+                        let hovered = hover_pos.is_some_and(|pos| rect.contains(pos));
+                        if *current {
+                            painter.rect_stroke(
+                                rect.shrink(0.5),
+                                2.0,
+                                egui::Stroke::new(1.0_f32, muted),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else if hovered {
                             painter.rect_filled(
                                 rect,
-                                3.0,
-                                Color32::from_rgba_unmultiplied(
-                                    accent.r(),
-                                    accent.g(),
-                                    accent.b(),
-                                    64,
-                                ),
+                                2.0,
+                                crate::theme::blend(app.theme.bg, app.theme.text, 0.08),
                             );
+                        }
+                        if hovered {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        painter.text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            label,
-                            font.clone(),
-                            app.theme.text,
+                        let c = rect.center();
+                        let stroke = egui::Stroke::new(1.3_f32, fg);
+                        match bi {
+                            // Grid icon.
+                            0 => {
+                                let r = egui::Rect::from_center_size(c, egui::vec2(12.0, 12.0));
+                                painter.rect_stroke(r, 0.0, stroke, egui::StrokeKind::Inside);
+                                painter.line_segment(
+                                    [egui::pos2(r.center().x, r.top()), egui::pos2(r.center().x, r.bottom())],
+                                    stroke,
+                                );
+                                painter.line_segment(
+                                    [egui::pos2(r.left(), r.center().y), egui::pos2(r.right(), r.center().y)],
+                                    stroke,
+                                );
+                            }
+                            // Alignment icons: three lines, the
+                            // middle one shorter on the aligned side.
+                            1..=3 => {
+                                for (row, dy) in [-4.5, 0.0, 4.5].iter().enumerate() {
+                                    let (mut x0, mut x1) = (c.x - 6.0, c.x + 6.0);
+                                    if row == 1 {
+                                        match bi {
+                                            1 => x1 = c.x + 1.0,
+                                            2 => {
+                                                x0 = c.x - 3.5;
+                                                x1 = c.x + 3.5;
+                                            }
+                                            _ => x0 = c.x - 1.0,
+                                        }
+                                    }
+                                    painter.line_segment(
+                                        [egui::pos2(x0, c.y + dy), egui::pos2(x1, c.y + dy)],
+                                        stroke,
+                                    );
+                                }
+                            }
+                            // ⋮
+                            4 => {
+                                for dy in [-4.5, 0.0, 4.5] {
+                                    painter.circle_filled(c + egui::vec2(0.0, dy), 1.4, fg);
+                                }
+                            }
+                            // Trash.
+                            _ => {
+                                painter.line_segment(
+                                    [c + egui::vec2(-5.0, -4.0), c + egui::vec2(5.0, -4.0)],
+                                    stroke,
+                                );
+                                painter.line_segment(
+                                    [c + egui::vec2(-2.0, -6.5), c + egui::vec2(2.0, -6.5)],
+                                    stroke,
+                                );
+                                painter.line_segment(
+                                    [c + egui::vec2(-3.8, -4.0), c + egui::vec2(-3.0, 6.0)],
+                                    stroke,
+                                );
+                                painter.line_segment(
+                                    [c + egui::vec2(3.8, -4.0), c + egui::vec2(3.0, 6.0)],
+                                    stroke,
+                                );
+                                painter.line_segment(
+                                    [c + egui::vec2(-3.0, 6.0), c + egui::vec2(3.0, 6.0)],
+                                    stroke,
+                                );
+                                painter.line_segment(
+                                    [c + egui::vec2(0.0, -1.5), c + egui::vec2(0.0, 3.5)],
+                                    stroke,
+                                );
+                            }
+                        }
+                        app.table_toolbar_rects
+                            .push((idx, *action, rect, frame_nr));
+                        // The bar sits in the gap above the
+                        // table, owned by no block row, so the
+                        // row click route never sees these
+                        // clicks (D-42): dispatch here too,
+                        // deduped by frame against the row
+                        // route when the bar overlaps a row.
+                        if app.table_toolbar_click_frame != frame_nr
+                            && ui.input(|i| i.pointer.any_click())
+                            && ui
+                                .input(|i| i.pointer.interact_pos())
+                                .is_some_and(|pos| rect.contains(pos))
+                        {
+                            app.table_toolbar_click_frame = frame_nr;
+                            app.inner_click = true;
+                            match action {
+                                TableToolbarAction::AlignLeft => {
+                                    app.table_toolbar_align(idx, ":---")
+                                }
+                                TableToolbarAction::AlignCenter => {
+                                    app.table_toolbar_align(idx, ":---:")
+                                }
+                                TableToolbarAction::AlignRight => {
+                                    app.table_toolbar_align(idx, "---:")
+                                }
+                                TableToolbarAction::Menu => {
+                                    if app.table_toolbar_menu == Some(idx) {
+                                        app.table_toolbar_menu = None;
+                                    } else {
+                                        app.open_table_toolbar_menu(idx);
+                                    }
+                                }
+                                TableToolbarAction::DeleteTable => {
+                                    app.delete_table_block(idx)
+                                }
+                            }
+                        }
+                    }
+                    // ⋮ menu popup (D-42).
+                    if app.table_toolbar_menu == Some(idx) {
+                        let menu_pos = egui::pos2(
+                            (right_x - 258.0).max(clip.left()),
+                            y + bar_h + 2.0,
                         );
-                        app.table_toolbar_rects.push((idx, *action, rect, ui.ctx().cumulative_frame_nr()));
-                        cx += bw + 4.0;
+                        let area = egui::Area::new(egui::Id::new(("openmd-table-toolbar-menu", idx)))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(menu_pos)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::new()
+                                    .fill(app.theme.bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, app.theme.border))
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::symmetric(0, 4))
+                                    .shadow(egui::Shadow {
+                                        offset: [0, 4],
+                                        blur: 14,
+                                        spread: 0,
+                                        color: Color32::from_black_alpha(44),
+                                    })
+                                    .show(ui, |ui| {
+                                        crate::menus::table_toolbar_menu(app, ui, idx);
+                                    });
+                            });
+                        let clicked_outside = ui.input(|i| i.pointer.any_click())
+                            && ui
+                                .input(|i| i.pointer.interact_pos())
+                                .is_some_and(|pos| {
+                                    !area.response.rect.contains(pos)
+                                        && !app
+                                            .table_toolbar_rects
+                                            .iter()
+                                            .any(|(_, _, r, _)| r.contains(pos))
+                                });
+                        if area.response.should_close()
+                            || clicked_outside
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            app.table_toolbar_menu = None;
+                        }
                     }
                 }
                 _ => ui.ctx().request_repaint(),
@@ -4864,30 +7676,42 @@ fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
     if ncols == 0 {
         return;
     }
-    let grip_w = 14.0f32;
+    let grip_w = 0.0f32;
     let sep_w = 6.0f32;
     // Widths first: the stripe guard below compares the previous
     // frame's layout against this frame's geometry.
     let widths = table_column_widths(app, ui, block);
     let total_w = grip_w + widths.iter().sum::<f32>() + sep_w * (ncols - 1) as f32;
-    if total_w > ui.available_width() + 0.5 {
-        // Over-wide table: columns keep a readable minimum and
-        // the table scrolls horizontally instead of crushing
-        // every header to an ellipsis.
-        egui::ScrollArea::horizontal()
-            .id_salt(("table-hscroll", key))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
+    // Typora's table sits 6px right of the text column edge
+    // and spans the full column width (x218-1181 at a 964px
+    // column, R3 D-41); the cursor is already 4px in.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        ui.add_space(2.0 + app.theme.typo.table_inset.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            if total_w > ui.available_width() + 2.5 {
+                // Over-wide table: columns keep a readable
+                // minimum and the table scrolls horizontally
+                // instead of crushing every header to an
+                // ellipsis.
+                egui::ScrollArea::horizontal()
+                    .id_salt(("table-hscroll", key))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        render_table_body(
+                            app, ui, block, idx, interactive, table_hovered, key,
+                            width_key, &widths,
+                        );
+                    });
+            } else {
                 render_table_body(
                     app, ui, block, idx, interactive, table_hovered, key, width_key,
                     &widths,
                 );
-            });
-    } else {
-        render_table_body(
-            app, ui, block, idx, interactive, table_hovered, key, width_key, &widths,
-        );
-    }
+            }
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4903,7 +7727,7 @@ fn render_table_body(
     widths: &[f32],
 ) {
     let ncols = table_ncols(block);
-    let grip_w = 14.0f32;
+    let grip_w = 0.0f32;
     let sep_w = 6.0f32;
     let widths = widths.to_vec();
     let table_x0_now = ui.cursor().min.x;
@@ -4932,8 +7756,16 @@ fn render_table_body(
             if stale || !r.is_finite() || r.is_negative() {
                 continue;
             }
-            let color = if ri == 0 {
-                Some(app.theme.panel_alt)
+            let color = if app.theme.typo.table_plain
+                || app.theme.typo.table_style
+                    == crate::theme::TableStyle::Horizontal
+            {
+                // Night / Whitey / Pixyll: no header/zebra
+                // fill (R3/R4 D-111).
+                None
+            } else if ri == 0 {
+                // Newsprint header #DADADA (R3 D-73).
+                Some(app.theme.typo.table_header_bg.unwrap_or(app.theme.panel_alt))
             } else if ri % 2 == 0 {
                 // Zebra: every second body row, whole row.
                 Some(ui.visuals().faint_bg_color)
@@ -4953,93 +7785,77 @@ fn render_table_body(
         // stripes. Ask for another frame so they appear at once.
         ui.ctx().request_repaint();
     }
-    let size = (app.font_size() - 1.0) * app.zoom;
+    let size = app.font_size() * app.zoom;
     let table_x0 = ui.cursor().min.x;
     let table_y0 = ui.cursor().min.y;
     let mut layout = TableLayout::default();
     layout.row_rects = vec![egui::Rect::NOTHING; block.rows.len()];
     layout.col_rects = vec![egui::Rect::NOTHING; ncols];
-    // Grid columns: [grip][c0][sep][c1][sep]...[cN]. The
-    // separators are narrow spacer columns so the column border
-    // can be dragged. Cell padding (10px sides, 8px top/bottom)
-    // lives inside each cell frame, giving ~38px rows.
+    // Active cell while this table is being edited (F-22):
+    // the cell containing the edit cursor, else nearest
+    // preceding (same rule as Tab navigation).
+    let active_cell: Option<(usize, usize)> =
+        if interactive && app.editing == Some(idx) {
+            let cursor = app
+                .edit_cursor
+                .clone()
+                .map(|r| r.start)
+                .unwrap_or(0)
+                .min(app.edit_buf.len());
+            let rows = OpenMdApp::table_cell_ranges(&app.edit_buf);
+            let mut cur = (0usize, 0usize);
+            for (ri, row) in rows.iter().enumerate() {
+                for (ci, cell) in row.iter().enumerate() {
+                    if cursor >= cell.start.saturating_sub(2) {
+                        cur = (ri, ci);
+                    }
+                }
+            }
+            Some(cur)
+        } else {
+            None
+        };
+    // Grid columns: [c0][sep][c1][sep]...[cN], spanning the
+    // full column width (R3 D-41: the old 14px grip column
+    // pushed the table 12px right and narrowed it 14px; grips
+    // are overlays outside the data area now). The separators
+    // are narrow spacer columns so the column border can be
+    // dragged.
     egui::Grid::new(egui::Id::new(("table", idx)))
         .striped(false)
         .min_col_width(0.0)
         .min_row_height(0.0)
         .spacing([0.0, 0.0])
         .show(ui, |ui| {
-            if interactive {
-                // Grip row: one column drag handle per column,
-                // drawn only while the table is hovered/focused
-                // (height always reserved, so no layout jump).
-                ui.allocate_response(egui::vec2(grip_w, 8.0), egui::Sense::hover());
-                for ci in 0..ncols {
-                    // Invisible handles must not be draggable:
-                    // only sense drags while the table is
-                    // hovered/focused (an active column drag
-                    // keeps table_hovered true via table_drag).
-                    let sense = if table_hovered {
-                        egui::Sense::drag()
-                    } else {
-                        egui::Sense::hover()
-                    };
-                    let resp = ui.allocate_response(egui::vec2(widths[ci], 8.0), sense);
-                    if table_hovered {
-                        let bar = egui::Rect::from_center_size(
-                            resp.rect.center(),
-                            egui::vec2(16.0_f32.min((widths[ci] - 4.0).max(4.0)), 3.0),
-                        );
-                        ui.painter().rect_filled(
-                            bar,
-                            1.5,
-                            if resp.hovered() {
-                                app.theme.accent
-                            } else {
-                                app.theme.muted
-                            },
-                        );
-                    }
-                    let hovered = resp.hovered();
-                    let drag_started = resp.drag_started();
-                    let drag_stopped = resp.drag_stopped();
-                    if hovered && table_hovered {
-                        resp.on_hover_text(app.t("table.drag_col"));
-                    }
-                    if drag_started {
-                        app.table_drag = Some(TableDrag::Col { key, from: ci });
-                        app.inner_click = true;
-                    }
-                    if drag_stopped {
-                        if let Some(TableDrag::Col { key: k, from }) = app.table_drag.take() {
-                            if k == key {
-                                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                                    if let Some(layout) = app.table_layouts.get(&key) {
-                                        let rects = layout.col_rects.clone();
-                                        if let Some((to, _)) =
-                                            drop_target(&rects, pos.x, from, true)
-                                        {
-                                            app.table_pending_move =
-                                                Some((idx, TableDrag::Col { key, from }, to));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if ci + 1 < ncols {
-                        ui.allocate_response(egui::vec2(sep_w, 8.0), egui::Sense::hover());
-                    }
-                }
-                ui.end_row();
-            }
             // Header + body rows (ragged rows padded with empty
             // cells so borders and row height stay complete).
             for (ri, row) in block.rows.iter().enumerate() {
                 let strong = ri == 0;
-                ui.allocate_response(egui::vec2(grip_w, 1.0), egui::Sense::hover());
                 for ci in 0..ncols {
-                    let cell: &[InlineSpan] = row.get(ci).map(|c| c.as_slice()).unwrap_or(&[]);
+                    // Newsprint table headers are uppercase
+                    // (display only; ASCII guard keeps source
+                    // offsets byte-identical for selection).
+                    let upper_cell: Vec<InlineSpan>;
+                    let cell: &[InlineSpan] =
+                        if strong && app.theme.typo.table_header_uppercase {
+                            upper_cell = row
+                                .get(ci)
+                                .map(|c| {
+                                    c.iter()
+                                        .map(|sp| {
+                                            let mut sp = sp.clone();
+                                            if sp.text.is_ascii() {
+                                                sp.text = sp.text.to_ascii_uppercase();
+                                            }
+                                            sp
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            &upper_cell
+                        } else {
+                            row.get(ci).map(|c| c.as_slice()).unwrap_or(&[])
+                        };
                     let align = block
                         .aligns
                         .get(ci)
@@ -5050,18 +7866,26 @@ fn render_table_body(
                     // width remains; normal columns keep the
                     // Typora-like 10px.
                     let pad_x: i8 = if widths[ci] >= 56.0 {
-                        10
+                        13
                     } else if widths[ci] >= 40.0 {
-                        6
+                        8
                     } else {
                         4
                     };
                     let inner_w = (widths[ci] - 2.0 * pad_x as f32).max(4.0);
                     let inner = ui.allocate_ui(egui::vec2(widths[ci], 0.0), |ui| {
                         ui.set_max_width(widths[ci]);
+                        // No layout spacing inside the cell: the
+                        // default item_spacing.y accumulated into
+                        // every row (51px rows vs Typora's 39px).
+                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                         egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(pad_x, 8))
+                            .inner_margin(egui::Margin::symmetric(
+                                    pad_x,
+                                    app.theme.typo.table_row_pad_y,
+                                ))
                             .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                                 ui.set_min_width(inner_w);
                                 ui.set_max_width(inner_w);
                                 if widths[ci] < 56.0 {
@@ -5076,7 +7900,7 @@ fn render_table_body(
                                     ui.style_mut().wrap_mode =
                                         Some(egui::TextWrapMode::Truncate);
                                 }
-                                ui.set_min_height(size * 1.43);
+                                ui.set_min_height(size * TABLE_LINE_HEIGHT);
                                 // Column alignment (---: / :---:):
                                 // leading spacer from the measured
                                 // text width, exact for one line.
@@ -5109,7 +7933,11 @@ fn render_table_body(
                                         }
                                     }
                                 };
-                                if align != openmd_markdown::Align::Left
+                                if active_cell == Some((ri, ci)) {
+                                    render_table_cell_editor(
+                                        app, ui, idx, ri, ci, inner_w, size, strong,
+                                    );
+                                } else if align != openmd_markdown::Align::Left
                                     && render_aligned_cell(
                                         app, ui, cell, size, strong, align, inner_w,
                                     )
@@ -5117,12 +7945,28 @@ fn render_table_body(
                                     // Every wrapped line aligned.
                                 } else if spacer > 0.5 {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                                         ui.add_space(spacer);
-                                        render_span_widgets(app, ui, cell, size, strong);
+                                        render_span_widgets_styled(
+                                            app,
+                                            ui,
+                                            cell,
+                                            size,
+                                            strong,
+                                            TABLE_LINE_HEIGHT,
+                                            None,
+                                        );
                                     });
                                 } else {
-                                    render_spans(app, ui, cell, size, strong);
+                                    render_spans_styled(
+                                        app,
+                                        ui,
+                                        cell,
+                                        size,
+                                        strong,
+                                        Some(TABLE_LINE_HEIGHT),
+                                        None,
+                                    );
                                 }
                             })
                             .response
@@ -5166,31 +8010,124 @@ fn render_table_body(
         egui::pos2(table_x0 + total_w, table_y1),
     );
     {
+        // Border style per theme (R4 D-111): Github/Night
+        // full grid; Whitey/Pixyll horizontal rules only
+        // (no outer frame, Pixyll's header rule is 2px #333);
+        // Newsprint colour bands with no rules at all.
         let painter = ui.painter();
-        let stroke = egui::Stroke::new(1.0_f32, app.theme.border);
-        painter.rect_stroke(data_rect, 0.0, stroke, egui::StrokeKind::Inside);
-        for r in layout.row_rects.iter().take(layout.row_rects.len().saturating_sub(1)) {
-            if r.is_finite() && !r.is_negative() {
-                painter.line_segment(
-                    [egui::pos2(data_rect.min.x, r.max.y), egui::pos2(data_rect.max.x, r.max.y)],
-                    stroke,
-                );
+        let style = app.theme.typo.table_style;
+        if style == crate::theme::TableStyle::Grid {
+            let stroke = egui::Stroke::new(1.0_f32, app.theme.border);
+            painter.rect_stroke(data_rect, 0.0, stroke, egui::StrokeKind::Inside);
+            for r in layout.row_rects.iter().take(layout.row_rects.len().saturating_sub(1)) {
+                if r.is_finite() && !r.is_negative() {
+                    painter.line_segment(
+                        [egui::pos2(data_rect.min.x, r.max.y), egui::pos2(data_rect.max.x, r.max.y)],
+                        stroke,
+                    );
+                }
             }
-        }
-        for ci in 0..ncols.saturating_sub(1) {
-            let col_r = layout.col_rects[ci];
-            if col_r.is_finite() && !col_r.is_negative() {
-                let x = col_r.max.x + sep_w / 2.0;
-                painter.line_segment(
-                    [egui::pos2(x, data_rect.min.y), egui::pos2(x, data_rect.max.y)],
-                    stroke,
-                );
+            for ci in 0..ncols.saturating_sub(1) {
+                let col_r = layout.col_rects[ci];
+                if col_r.is_finite() && !col_r.is_negative() {
+                    let x = col_r.max.x + sep_w / 2.0;
+                    painter.line_segment(
+                        [egui::pos2(x, data_rect.min.y), egui::pos2(x, data_rect.max.y)],
+                        stroke,
+                    );
+                }
+            }
+        } else if style == crate::theme::TableStyle::Horizontal {
+            let color = if app.theme.name == "Pixyll" {
+                app.theme.text
+            } else {
+                app.theme.border
+            };
+            for (ri, r) in layout
+                .row_rects
+                .iter()
+                .take(layout.row_rects.len().saturating_sub(1))
+                .enumerate()
+            {
+                if r.is_finite() && !r.is_negative() {
+                    let w = if ri == 0 && app.theme.name == "Pixyll" {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    painter.line_segment(
+                        [
+                            egui::pos2(data_rect.min.x, r.max.y),
+                            egui::pos2(data_rect.max.x, r.max.y),
+                        ],
+                        egui::Stroke::new(w, color),
+                    );
+                }
             }
         }
     }
     app.table_layouts.insert(key, layout.clone());
     if !interactive {
         return;
+    }
+    // While editing, clicking another cell switches to it
+    // (commit + re-enter so the previous cell re-renders
+    // parsed). The active cell keeps its own TextEdit clicks.
+    if let Some(active) = active_cell {
+        if app.editing == Some(idx) {
+            let mut switch: Option<(usize, usize, f32)> = None;
+            for (ri, row_r) in layout.row_rects.iter().enumerate() {
+                for (ci, col_r) in layout.col_rects.iter().enumerate() {
+                    if (ri, ci) == active
+                        || !row_r.is_finite()
+                        || !col_r.is_finite()
+                    {
+                        continue;
+                    }
+                    let cell_rect = egui::Rect::from_min_max(
+                        egui::pos2(col_r.min.x, row_r.min.y),
+                        egui::pos2(col_r.max.x, row_r.max.y),
+                    );
+                    let resp = ui.interact(
+                        cell_rect,
+                        egui::Id::new(("openmd-table-cell-click", idx, ri, ci)),
+                        egui::Sense::click(),
+                    );
+                    if resp.clicked() {
+                        let frac = ui
+                            .input(|i| i.pointer.interact_pos())
+                            .map(|pos| {
+                                ((pos.x - col_r.min.x) / col_r.width().max(1.0))
+                                    .clamp(0.0, 1.0)
+                            })
+                            .unwrap_or(0.5);
+                        switch = Some((ri, ci, frac));
+                    }
+                }
+            }
+            if let Some((ri, ci, frac)) = switch {
+                let offset =
+                    crate::util::table_cell_source_offset(&app.edit_buf, ri, ci, frac);
+                app.commit_edit();
+                app.start_editing(idx);
+                if app.editing.is_some() {
+                    let byte = offset
+                        .unwrap_or(0)
+                        .min(app.edit_buf.len());
+                    let byte = (0..=byte)
+                        .rev()
+                        .find(|b| app.edit_buf.is_char_boundary(*b))
+                        .unwrap_or(0);
+                    app.edit_cursor = Some(byte..byte);
+                    app.pending_edit_cursor = Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(
+                            app.edit_buf[..byte].chars().count(),
+                        ),
+                    ));
+                }
+                app.inner_click = true;
+            }
+        }
     }
     // Column-border resize handles (6px wide, data height). The
     // border itself is always drawn above; the accent highlight
@@ -5200,9 +8137,12 @@ fn render_table_body(
         if !col_r.is_finite() || col_r.is_negative() {
             continue;
         }
+        // Hit area wider than the 2px visual line / 6px
+        // separator column: at least 10px so the border can
+        // actually be grabbed.
         let sep_rect = egui::Rect::from_min_max(
-            egui::pos2(col_r.max.x, data_rect.min.y),
-            egui::pos2(col_r.max.x + sep_w, data_rect.max.y),
+            egui::pos2(col_r.max.x - 2.0, data_rect.min.y),
+            egui::pos2(col_r.max.x + sep_w + 2.0, data_rect.max.y),
         );
         // Invisible separator must not be draggable when the
         // table is not hovered/focused. A drag that started
@@ -5251,16 +8191,62 @@ fn render_table_body(
             app.inner_click = true;
         }
     }
-    // Row grip handles (drag a body row to reorder it), drawn
-    // only while the table is hovered/focused.
+    // Column drag handles: invisible hit strips just above
+    // the table. Typora shows no grips on hover or click
+    // (R5 D-42), so nothing is painted and no tooltip is
+    // offered; the drag-to-reorder hit area stays.
+    if interactive {
+        for ci in 0..ncols {
+            let col_r = layout.col_rects[ci];
+            if !col_r.is_finite() || col_r.is_negative() {
+                continue;
+            }
+            let sense = if table_hovered {
+                egui::Sense::drag()
+            } else {
+                egui::Sense::hover()
+            };
+            let hit_rect = egui::Rect::from_center_size(
+                egui::pos2(col_r.center().x, data_rect.min.y - 5.0),
+                egui::vec2(col_r.width(), 10.0),
+            );
+            let resp = ui.interact(
+                hit_rect,
+                ui.id().with(("table-col-grip", idx, ci)),
+                sense,
+            );
+            if resp.drag_started() {
+                app.table_drag = Some(TableDrag::Col { key, from: ci });
+                app.inner_click = true;
+            }
+            if resp.drag_stopped() {
+                if let Some(TableDrag::Col { key: k, from }) = app.table_drag.take() {
+                    if k == key {
+                        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                            if let Some((to, _)) =
+                                drop_target(&layout.col_rects, pos.x, from, true)
+                            {
+                                app.table_pending_move =
+                                    Some((idx, TableDrag::Col { key, from }, to));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Row drag handles (drag a body row to reorder it),
+    // likewise invisible (R5 D-42).
     for bi in 0..block.rows.len().saturating_sub(1) {
         let row_r = layout.row_rects[bi + 1];
         if !row_r.is_finite() || row_r.is_negative() {
             continue;
         }
+        // Overlay in the margin left of the data area, so the
+        // table itself spans the full column (R3 D-41/D-42).
         let grip_rect = egui::Rect::from_min_max(
-            egui::pos2(layout.table_rect.min.x, row_r.min.y),
-            egui::pos2(layout.table_rect.min.x + grip_w, row_r.max.y),
+            egui::pos2(layout.table_rect.min.x - 14.0, row_r.min.y),
+            egui::pos2(layout.table_rect.min.x, row_r.max.y),
         );
         let sense = if table_hovered {
             egui::Sense::drag()
@@ -5271,25 +8257,7 @@ fn render_table_body(
         let hovered = resp.hovered() || resp.dragged();
         let drag_started = resp.drag_started();
         let drag_stopped = resp.drag_stopped();
-        if table_hovered {
-            // Three drawn dots (the ⋮ glyph is tofu in some
-            // bundled font subsets).
-            let color = if hovered {
-                app.theme.accent
-            } else {
-                app.theme.muted
-            };
-            for dy in [-5.0, 0.0, 5.0] {
-                ui.painter().circle_filled(
-                    grip_rect.center() + egui::vec2(0.0, dy),
-                    1.6,
-                    color,
-                );
-            }
-        }
-        if hovered && table_hovered {
-            resp.on_hover_text(app.t("table.drag_row"));
-        }
+        let _ = hovered;
         if drag_started {
             app.table_drag = Some(TableDrag::Row { key, from: bi });
             app.inner_click = true;
@@ -5372,6 +8340,293 @@ pub type HlCache = Vec<((&'static str, Option<&'static str>, String, u64, usize)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn r6_image_px_and_resize_guards() {
+        // Px box: unchanged value must not write back.
+        assert!(!super::px_commit_needed(300, 300));
+        assert!(super::px_commit_needed(301, 300));
+        // Px rect routing: own block + fresh frame only.
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(56.0, 20.0));
+        let pos = egui::pos2(20.0, 15.0);
+        assert!(super::image_px_hit(Some((2, rect, 10)), 2, pos, 11));
+        assert!(!super::image_px_hit(Some((2, rect, 10)), 3, pos, 10), "other row");
+        assert!(!super::image_px_hit(Some((2, rect, 10)), 2, pos, 12), "stale frame");
+        assert!(!super::image_px_hit(None, 2, pos, 10), "deselected");
+        assert!(!super::image_px_hit(
+            Some((2, rect, 10)),
+            2,
+            egui::pos2(500.0, 15.0),
+            10
+        ));
+        // Corner drag: only a held press inside a focused
+        // window keeps it alive.
+        assert!(!super::resize_drag_should_end(true, false, true, true));
+        assert!(super::resize_drag_should_end(true, true, true, true), "release");
+        assert!(super::resize_drag_should_end(false, false, true, true), "press lost");
+        assert!(super::resize_drag_should_end(true, false, false, true), "left window");
+        assert!(super::resize_drag_should_end(true, false, true, false), "focus lost");
+    }
+
+    #[test]
+    fn r7_code_click_clamp_and_slider_jump() {
+        // F-44: click cursor stays inside the fences.
+        let src = "```rust\nlet x = 1;\nshort();\n```\n";
+        assert_eq!(super::code_click_byte_clamp(src, 0), 8);
+        assert_eq!(super::code_click_byte_clamp(src, 12), 12);
+        assert_eq!(
+            super::code_click_byte_clamp(src, usize::MAX),
+            src.rfind("```").unwrap()
+        );
+        // Empty fenced block: the one safe spot.
+        assert_eq!(super::code_click_byte_clamp("```\n```\n", 0), 4);
+        assert_eq!(super::code_click_byte_clamp("```\n```\n", 99), 4);
+        // Unclosed fence: clamp to content end.
+        assert_eq!(super::code_click_byte_clamp("```rust\nlet x;\n", 99), 15);
+        // Indented code has no fences to protect.
+        assert_eq!(super::code_click_byte_clamp("    let x;\n", 0), 0);
+        assert_eq!(super::code_click_byte_clamp("    let x;\n", 99), 11);
+        // D-122: track click maps linearly over the bounds.
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(200.0, 20.0));
+        assert_eq!(super::slider_click_width(rect, 100.0), 40);
+        assert_eq!(super::slider_click_width(rect, 200.0), 620);
+        assert_eq!(super::slider_click_width(rect, 300.0), 1200);
+        assert_eq!(super::slider_click_width(rect, 999.0), 1200);
+    }
+
+
+    #[test]
+    fn r7fix_code_fence_end_insert() {
+        let fix = super::code_fence_end_insert_fix;
+        // Empty block: typing at the closing fence start
+        // becomes a content line, fence intact, cursor
+        // after the typed text.
+        assert_eq!(
+            fix("```\n```\n", "```\nX```\n", Some(5)),
+            Some(("```\nX\n```\n".to_string(), 5))
+        );
+        // Folded non-empty block: same landing, same fix.
+        assert_eq!(
+            fix("```rust\nlet x;\n```\n", "```rust\nlet x;\nY```\n", Some(16)),
+            Some(("```rust\nlet x;\nY\n```\n".to_string(), 16))
+        );
+        // Typed char matching the fence still anchors by
+        // cursor; suffix anchoring agrees without one.
+        assert_eq!(
+            fix("```\n```\n", "```\n````\n", Some(5)),
+            Some(("```\n`\n```\n".to_string(), 5))
+        );
+        assert_eq!(
+            fix("```\n```\n", "```\nX```\n", None),
+            Some(("```\nX\n```\n".to_string(), 5))
+        );
+        // Indented fence: content line carries the indent.
+        assert_eq!(
+            fix("  ```\n  ```\n", "  ```\nX  ```\n", Some(7)),
+            Some(("  ```\n  X\n  ```\n".to_string(), 9))
+        );
+        // Quote fence: content line carries `> `.
+        assert_eq!(
+            fix("> ```\n> ```\n", "> ```\nX> ```\n", Some(7)),
+            Some(("> ```\n> X\n> ```\n".to_string(), 9))
+        );
+        // Enter at the fence: cursor parks on the new
+        // empty content line.
+        assert_eq!(
+            fix("```\n```\n", "```\n\n```\n", Some(5)),
+            Some(("```\n\n```\n".to_string(), 4))
+        );
+        assert_eq!(
+            fix("> ```\n> ```\n", "> ```\n\n> ```\n", Some(7)),
+            Some(("> ```\n> \n> ```\n".to_string(), 8))
+        );
+        // Multi-line paste gets a final newline + prefixes.
+        assert_eq!(
+            fix("> ```\n> ```\n", "> ```\na\nb> ```\n", Some(9)),
+            Some(("> ```\n> a\n> b\n> ```\n".to_string(), 13))
+        );
+        // Container buffers (list / quote child): the
+        // fences are not the buffer's first/last lines.
+        assert_eq!(
+            fix(
+                "- item\n\n  ```rust\n  ```\n",
+                "- item\n\n  ```rust\nX  ```\n",
+                Some(19),
+            ),
+            Some(("- item\n\n  ```rust\n  X\n  ```\n".to_string(), 21))
+        );
+        assert_eq!(
+            fix("> text\n> ```\n> ```\n", "> text\n> ```\nX> ```\n", Some(14)),
+            Some(("> text\n> ```\n> X\n> ```\n".to_string(), 16))
+        );
+        // Typing at an opening fence (info string) or with
+        // no opening above is left alone.
+        assert_eq!(fix("- item\n\n  ```rust\n", "- item\n\nX  ```rust\n", Some(9)), None);
+        // Not our case: mid-content typing, deletion,
+        // unclosed fence, already-clean pasted line.
+        assert_eq!(fix("```\nlet x;\n```\n", "```\nlet xy;\n```\n", Some(10)), None);
+        assert_eq!(fix("```\nX\n```\n", "```\n\n```\n", Some(4)), None);
+        assert_eq!(fix("```\nlet x;\n", "```\nlet x;\nY", Some(12)), None);
+        assert_eq!(fix("```\n```\n", "```\nX\n```\n", Some(6)), None);
+        assert_eq!(fix("    let x;\n", "    let x;\nY", Some(12)), None);
+    }
+
+    #[test]
+    fn r7fix_image_max_width_inset() {
+        let cap = super::image_max_width;
+        // Measured condition (16px, 100%): unchanged.
+        assert_eq!(cap(964.0, 5.0, 16.0, 1.0, true), 959.0);
+        assert_eq!(cap(1052.0, 18.0, 16.0, 1.0, true), 1034.0);
+        // Inset scales with font/zoom like paragraph gaps.
+        assert_eq!(cap(964.0, 5.0, 16.0, 2.0, true), 954.0);
+        assert_eq!(cap(964.0, 5.0, 32.0, 1.0, true), 954.0);
+        assert_eq!(cap(964.0, 5.0, 8.0, 1.0, true), 961.5);
+        // Quote/list/inline images pay no inset.
+        assert_eq!(cap(600.0, 18.0, 16.0, 2.0, false), 600.0);
+        // Floor still applies.
+        assert_eq!(cap(50.0, 18.0, 16.0, 1.0, true), 80.0);
+    }
+
+    #[test]
+    fn r6_code_wrap_editor() {
+        // D-121 (R7): the empty-document caret is shown
+        // again — Typora blinks one at the body start; the
+        // R6 hide was reverted, so there is no helper left
+        // to assert on here (screenshot-verified).
+        // D-10: no-wrap code ignores egui's viewport-capped
+        // wrap width in the editor; everything else keeps it.
+        assert_eq!(super::editor_wrap_max_width(true, 800.0), f32::INFINITY);
+        assert_eq!(super::editor_wrap_max_width(false, 800.0), 800.0);
+        // A long code line laid out with the no-wrap width
+        // stays on one row wider than the viewport instead
+        // of folding (the R6 editor residual).
+        let ctx = egui::Context::default();
+        let long = format!("let x = {};", "a".repeat(200));
+        let mut rows = 0usize;
+        let mut width = 0.0f32;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut job = egui::text::LayoutJob::simple(
+                    long.clone(),
+                    egui::FontId::monospace(14.0),
+                    egui::Color32::WHITE,
+                    super::editor_wrap_max_width(true, 800.0),
+                );
+                job.wrap.max_width = super::editor_wrap_max_width(true, 800.0);
+                let galley = ui.fonts(|f| f.layout_job(job));
+                rows = galley.rows.len();
+                width = galley.size().x;
+            });
+        });
+        assert_eq!(rows, 1, "no-wrap code line must not fold");
+        assert!(width > 800.0, "galley wider than viewport: {width}");
+    }
+
+    #[test]
+    fn r6_first_paragraph_top_top_level_only() {
+        // Document-opening top-level paragraph: space.
+        assert!(super::first_paragraph_top_applies(0, 0, true));
+        assert!(super::first_paragraph_top_applies(0, 3, true));
+        // Quote child of the first block (parent idx 0,
+        // source_start 2): no space.
+        assert!(!super::first_paragraph_top_applies(0, 2, false));
+        // Later blocks / YAML-offset paragraphs: no space.
+        assert!(!super::first_paragraph_top_applies(1, 0, true));
+        assert!(!super::first_paragraph_top_applies(0, 40, true));
+    }
+
+    #[test]
+    fn r6_longest_line_layout_width_covers_tab_and_cjk() {
+        // D-10: chars * width('M') under-measured Tab/CJK
+        // lines; the layout width must cover the expanded
+        // tab line and beat the old estimate for it.
+        let ctx = egui::Context::default();
+        let font = egui::FontId::monospace(14.0);
+        let mut width = 0.0f32;
+        let mut m_width = 0.0f32;
+        let mut expanded_width = 0.0f32;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                m_width = ui
+                    .fonts(|f| {
+                        f.layout_no_wrap("M".to_string(), font.clone(), egui::Color32::WHITE)
+                    })
+                    .size()
+                    .x;
+                expanded_width = ui
+                    .fonts(|f| {
+                        f.layout_no_wrap(
+                            format!("{}code", " ".repeat(32)),
+                            font.clone(),
+                            egui::Color32::WHITE,
+                        )
+                    })
+                    .size()
+                    .x;
+                width = super::longest_line_layout_width(
+                    ui,
+                    "short\n\t\t\t\t\t\t\t\tcode\n中文中文中文中文中文中文",
+                    font.clone(),
+                    4,
+                    egui::Color32::WHITE,
+                );
+            });
+        });
+        // 8 tabs at tab_width 4 + "code": covered at its
+        // actual layout width (spaces are narrower than M
+        // in the fallback font, so compare layouts, not
+        // cell counts).
+        assert!(
+            width >= expanded_width - 0.5,
+            "tab line covered: {width} vs {expanded_width}"
+        );
+        // Old estimate for that line: 12 chars * M.
+        assert!(width > 12.0 * m_width);
+    }
+
+    #[test]
+    fn editor_spell_ranges_cover_active_block() {
+        // F-39: the block under the cursor must report its
+        // misspellings too (all four), while markers, inline
+        // code and link URLs stay unflagged.
+        let mut checker = crate::spell::SpellChecker::new();
+        let ext = openmd_markdown::Extensions::default();
+        let src = "Thiss is a tset of speling erors here.";
+        let ranges = super::editor_misspelling_ranges(
+            src,
+            &openmd_markdown::BlockKind::Paragraph,
+            &ext,
+            &mut checker,
+        );
+        let words: Vec<&str> = ranges.iter().map(|r| &src[r.clone()]).collect();
+        assert_eq!(words, ["Thiss", "tset", "speling", "erors"]);
+        // Heading prefix / code span / link URL not flagged;
+        // the misspelled link text is.
+        let src = "# Hedding `coed` [lable](https://exampel.com) end";
+        let ranges = super::editor_misspelling_ranges(
+            src,
+            &openmd_markdown::BlockKind::Heading(1),
+            &ext,
+            &mut checker,
+        );
+        let words: Vec<&str> = ranges.iter().map(|r| &src[r.clone()]).collect();
+        assert_eq!(words, ["Hedding", "lable"]);
+        // Correct text: no waves.
+        let ranges = super::editor_misspelling_ranges(
+            "This is correct text here.",
+            &openmd_markdown::BlockKind::Paragraph,
+            &ext,
+            &mut checker,
+        );
+        assert!(ranges.is_empty(), "{ranges:?}");
+    }
+
+    #[test]
+    fn monocolor_emoji_forces_text_presentation() {
+        assert_eq!(super::monocolor_emoji_text("a \u{2764}\u{fe0f} b"), "a \u{2764}\u{fe0e} b");
+        assert_eq!(super::monocolor_emoji_text("\u{1f600}"), "\u{1f600}\u{fe0e}");
+        assert_eq!(super::monocolor_emoji_text("plain"), "plain");
+    }
+
     use super::*;
     use crate::search::SearchState;
 
@@ -5382,6 +8637,58 @@ mod tests {
         search.refresh(doc);
         search.current = current;
         search
+    }
+
+    #[test]
+    fn code_token_colors_match_typora_palette() {
+        // R4 D-44: docstring body / annotation / operator /
+        // interpolation colours.
+        let tokens = crate::theme::github_theme();
+        let theme = code_theme_from_tokens(&tokens);
+        let runs_for = |lang: &str, code: &str| -> Vec<(Color32, String)> {
+            let syntax = syntax_for_lang(lang);
+            let mut hl = syntect::easy::HighlightLines::new(syntax, &theme);
+            let mut out = Vec::new();
+            for line in syntect::util::LinesWithEndings::from(code) {
+                for (style, text) in hl.highlight_line(line, syntax_set()).unwrap() {
+                    out.push((
+                        Color32::from_rgb(
+                            style.foreground.r,
+                            style.foreground.g,
+                            style.foreground.b,
+                        ),
+                        text.to_string(),
+                    ));
+                }
+            }
+            out
+        };
+        let py = runs_for(
+            "python",
+            "def greet(name: str) -> str:\n    \"\"\"Return a greeting.\"\"\"\n    return f\"Hello, {name}!\"\n",
+        );
+        let color_of = |runs: &[(Color32, String)], needle: &str| {
+            runs.iter()
+                .find(|(_, t)| t.contains(needle))
+                .map(|(c, _)| *c)
+        };
+        assert_eq!(color_of(&py, "str"), Some(tokens.code_type), "{py:?}");
+        assert_eq!(
+            color_of(&py, "Return"),
+            Some(tokens.code_operator),
+            "{py:?}"
+        );
+        assert!(
+            py.iter().any(|(c, t)| *c == tokens.code_variable
+                && (t.contains("name") || t.contains('{'))),
+            "{py:?}"
+        );
+        let rs = runs_for("rust", "println!(\"value = {value}\");\n");
+        assert!(
+            rs.iter().any(|(c, t)| *c == tokens.code_builtin
+                || (*c == tokens.code_variable && t.contains("value"))),
+            "{rs:?}"
+        );
     }
 
     #[test]
@@ -5574,5 +8881,19 @@ mod tests {
         assert_eq!(search_segments(doc, &span, &search), vec![(0..11, None)]);
         let search = search_for(doc, "absent", 0);
         assert_eq!(search_segments(doc, &span, &search), vec![(0..11, None)]);
+    }
+
+    #[test]
+    fn aligned_cell_galley_origin() {
+        // D-95 regression: centre/right columns must not
+        // flush-left; the galley origin is centre/right edge.
+        assert_eq!(
+            aligned_galley_x(openmd_markdown::Align::Center, 100.0, 200.0),
+            200.0
+        );
+        assert_eq!(
+            aligned_galley_x(openmd_markdown::Align::Right, 100.0, 200.0),
+            300.0
+        );
     }
 }

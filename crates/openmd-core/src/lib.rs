@@ -47,8 +47,13 @@ pub struct Stats {
 ///   word), but other punctuation does (`7,890`, `i:j`, `mc^2`
 ///   are two each);
 /// - every CJK ideograph / Hangul syllable / kana character counts
-///   as one word, as does fullwidth punctuation (see
-///   [`is_cjk_word_char`]);
+///   as one word (see [`is_cjk_word_char`]);
+/// - fullwidth forms (U+FF00..=U+FFEF) are ordinary word
+///   characters: they join alphanumeric runs instead of counting
+///   per character or splitting (R8 F-41, probed against Typora
+///   1.14.9: `alpha ＃ beta` is 3 words, `alpha＃beta gamma` is
+///   2, `alpha，beta gamma` is 2, while `alpha 。 beta` stays 2
+///   because `。` is U+3002, outside the fullwidth block);
 /// - an astral-plane character (emoji, CJK extension B+) counts
 ///   as two words — Typora counts UTF-16 code units, so a
 ///   surrogate pair is two (sampled: `👋 🎉 𠀀 𠀁` is 8 words).
@@ -59,7 +64,8 @@ pub fn compute_stats(text: &str) -> Stats {
     // Single pass (this runs on the first frame of a 5 MB
     // document); the joiner lookahead decodes one extra char.
     fn is_word_char(c: char) -> bool {
-        c.is_alphanumeric() && !is_cjk_word_char(c)
+        (c.is_alphanumeric() && !is_cjk_word_char(c))
+            || ('\u{FF00}'..='\u{FFEF}').contains(&c)
     }
     let mut words = 0usize;
     let mut chars = 0usize;
@@ -113,16 +119,15 @@ pub fn compute_stats(text: &str) -> Stats {
 }
 
 /// Whether `c` counts as one word on its own: a CJK ideograph, a
-/// Hangul syllable, a kana character, or a fullwidth punctuation
-/// form. Sampled against Typora (v18): `，` and `！` each count
-/// as a word, while `。`/`、` (U+3002/U+3001, CJK symbols block)
-/// do not — so `你好，世界。测试！` is 8 words, not 6 or 9.
-/// Fullwidth letters/digits (`ａｂｃ`, `１２３`) are ordinary word
-/// characters and form runs, so they are excluded here.
+/// Hangul syllable, or a kana character. Fullwidth forms
+/// (FF00-FFEF) are not here: they are word characters that join
+/// runs (see [`compute_stats`]). That still makes
+/// `你好，世界。测试！` 8 words — the `，`/`！` form one-word
+/// runs between ideographs, while `。` (U+3002) counts nothing.
+/// R5 F-41 counted every FF00-FFEF character (probe document 29
+/// vs Typora's 18); R6-R7 counted only sentence punctuation
+/// (16 vs 18); the run-joining rule lands on 18 exactly.
 fn is_cjk_word_char(c: char) -> bool {
-    if ('\u{FF00}'..='\u{FFEF}').contains(&c) {
-        return !c.is_alphanumeric();
-    }
     matches!(c,
         '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
         | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
@@ -577,6 +582,36 @@ mod tests {
     }
 
     #[test]
+    fn stats_fullwidth_forms_join_word_runs() {
+        // R8 F-41, each probed against Typora 1.14.9's status
+        // bar: a standalone fullwidth form is a one-word run,
+        // a glued one joins the surrounding run, and `。`
+        // (U+3002, outside FF00-FFEF) counts nothing.
+        for text in [
+            "alpha ＃ beta",
+            "alpha ＊ beta",
+            "alpha ＞ beta",
+            "alpha － beta",
+            "alpha ］ beta",
+            "alpha ） beta",
+            "alpha ， beta",
+            "alpha ！ beta",
+        ] {
+            assert_eq!(compute_stats(text).words, 3, "{text}");
+        }
+        assert_eq!(compute_stats("alpha 。 beta").words, 2);
+        assert_eq!(compute_stats("alpha＃beta gamma").words, 2);
+        assert_eq!(compute_stats("alpha＊beta gamma").words, 2);
+        assert_eq!(compute_stats("alpha，beta gamma").words, 2);
+        assert_eq!(compute_stats("ａｂｃ ｄｅｆ").words, 2);
+        assert_eq!(compute_stats("你好，世界。测试！").words, 8);
+        // The F-41 probe document itself: 18, not R5's 29 or
+        // R6-R8's 16.
+        let probe = "＃ Fullwidth Heading\n\n＊＊boldfw＊＊ and ＊italfw＊ text\n\n＞ fullwidth quote\n\n－ fullwidth item\n\n［linkfw］（https://example.com）\n\nnormal **bold** here\n";
+        assert_eq!(compute_stats(probe).words, 18);
+    }
+
+    #[test]
     fn stats_line_counts() {
         assert_eq!(compute_stats("").lines, 0);
         assert_eq!(compute_stats("a").lines, 1);
@@ -741,6 +776,20 @@ mod tests {
         assert_eq!(compute_stats("， ， ， ，").words, 4);
         assert_eq!(compute_stats("。 。 。 。").words, 0);
         assert_eq!(compute_stats("！ ！ ！ ！").words, 4);
+        // F-41: fullwidth forms join word runs (R8 probed);
+        // counting each of the probe's 13 marks gave 29 and
+        // counting none of the syntax marks gave 16, against
+        // Typora's 18.
+        assert_eq!(
+            compute_stats(
+                "＃ Fullwidth Heading\n＊＊boldfw＊＊ and ＊italfw＊ text\n\
+                 ＞ fullwidth quote\n－ fullwidth item\n\
+                 ［linkfw］（https://example.com）\nnormal **bold** here\n"
+            )
+            .words,
+            18
+        );
+        assert_eq!(compute_stats("你好：世界；测试？").words, 9);
         assert_eq!(compute_stats("你好 world 世界 test").words, 6);
         assert_eq!(compute_stats("café naïve résumé").words, 3);
         assert_eq!(compute_stats("αλφα βήτα привет мир").words, 4);

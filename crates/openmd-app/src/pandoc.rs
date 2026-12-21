@@ -46,11 +46,14 @@ fn stderr_warning_lines(stderr: &[u8]) -> Vec<String> {
 /// (menu label, pandoc writer name, file extension).
 pub const EXPORT_FORMATS: &[(&str, &str, &str)] = &[
     ("Word (.docx)", "docx", "docx"),
-    ("OpenOffice (.odt)", "odt", "odt"),
-    ("Rich Text (.rtf)", "rtf", "rtf"),
-    ("EPUB (.epub)", "epub", "epub"),
-    ("LaTeX (.tex)", "latex", "tex"),
-    ("MediaWiki (.wiki)", "mediawiki", "wiki"),
+    ("OpenOffice", "odt", "odt"),
+    ("RTF", "rtf", "rtf"),
+    ("Epub", "epub", "epub"),
+    ("LaTeX", "latex", "tex"),
+    ("Media Wiki", "mediawiki", "wiki"),
+    ("reStructuredText", "rst", "rst"),
+    ("Textile", "textile", "textile"),
+    ("OPML", "opml", "opml"),
 ];
 
 /// Import formats in File → Import with Pandoc:
@@ -67,7 +70,22 @@ pub const IMPORT_FORMATS: &[(&str, &[&str], &str)] = &[
 ];
 
 /// Find the pandoc binary: `OPENMD_PANDOC` wins, otherwise PATH.
+fn config_string(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(crate::config::config_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get(key)?.as_str().map(|s| s.to_string())
+}
+
 pub fn find_pandoc() -> Option<PathBuf> {
+    // Settings → Export → Pandoc Path wins over auto-detection.
+    if let Some(p) = config_string("pandoc_path") {
+        if !p.trim().is_empty() {
+            let pb = PathBuf::from(p.trim());
+            if pb.exists() {
+                return Some(pb);
+            }
+        }
+    }
     if let Ok(p) = std::env::var("OPENMD_PANDOC") {
         if !p.trim().is_empty() {
             let pb = PathBuf::from(&p);
@@ -479,6 +497,20 @@ pub fn export_via_pandoc_with_options(
     }
     if want_toc_flag {
         cmd.arg("--toc");
+    }
+    // Per-format extra arguments from Settings → Export.
+    if let Some(args) = config_string("export_extra_args").or_else(|| {
+        let text = std::fs::read_to_string(crate::config::config_path()).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        value
+            .get("export_extra_args")?
+            .get(writer)?
+            .as_str()
+            .map(|s| s.to_string())
+    }) {
+        for arg in args.split_whitespace() {
+            cmd.arg(arg);
+        }
     }
     cmd.arg(format!("--resource-path={}", work_dir.display()))
         .arg("-o")
@@ -1393,7 +1425,7 @@ fn odt_inject_highlight_style(path: &Path) -> Result<bool, String> {
             return None;
         }
         let style = "<style:style style:name=\"OpenMDHighlight\" style:family=\"text\">\
-                     <style:text-properties fo:background-color=\"#fff3b0\"/>\
+                     <style:text-properties fo:background-color=\"#ffff00\"/>\
                      </style:style>";
         if let Some(at) = xml.find("</office:automatic-styles>") {
             let mut out = xml.to_string();
@@ -2641,8 +2673,9 @@ fn img_width_px(attrs: &[(String, String)]) -> Option<u32> {
     attr_value(attrs, "width").and_then(css_length_px)
 }
 
-/// `![alt](src)` plus an optional `{width=N}` the preview/PDF
-/// renderers honour. Destination encoding is delegated to
+/// `![alt](src)`, or Typora's `<img … width="N" />` form when
+/// a display width is known (R3 D-68; the invented `{width=N}`
+/// is only still parsed, never written). Destination encoding is delegated to
 /// [`openmd_markdown::image_markdown`] — the same rule inserted /
 /// pasted images use — so a local path containing `#`, `?`, `%` or
 /// spaces (e.g. assets extracted from `issue #3.docx`) is
@@ -2654,7 +2687,28 @@ fn markdown_image(alt: &str, src: &str, width: Option<u32>) -> String {
     let alt: String = alt.split_whitespace().collect::<Vec<_>>().join(" ");
     let image = openmd_markdown::image_markdown(&alt, src);
     match width {
-        Some(w) => format!("{image}{{width={w}}}"),
+        Some(w) => {
+            let esc = |t: &str| {
+                t.replace('&', "&amp;")
+                    .replace('"', "&quot;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            };
+            // Same destination encoding as Markdown form
+            // (local `#`/`?`/`%` percent-encoded), minus the
+            // angle brackets: a raw `#` in src would be read
+            // back as a fragment and break the image.
+            let dest = image_dest_markdown(src);
+            let dest = dest
+                .strip_prefix('<')
+                .and_then(|d| d.strip_suffix('>'))
+                .unwrap_or(&dest);
+            format!(
+                "<img src=\"{}\" alt=\"{}\" width=\"{w}\" />",
+                esc(dest),
+                esc(&alt)
+            )
+        }
         None => image,
     }
 }
@@ -2893,6 +2947,14 @@ fn drop_duplicate_alt_paragraphs(md: &str) -> String {
 /// The alt text when `line` is exactly one Markdown image pointing
 /// at `assets/…` (optional `{width=N}`), else `None`.
 fn lone_assets_image_alt(line: &str) -> Option<String> {
+    if let Some(tag) = line.strip_prefix("<img ") {
+        let attrs = parse_html_attrs(tag);
+        let src = attr_value(&attrs, "src")?;
+        if !src.starts_with("assets/") {
+            return None;
+        }
+        return Some(attr_value(&attrs, "alt").unwrap_or_default().to_string());
+    }
     let rest = line.strip_prefix("![")?;
     let bytes = rest.as_bytes();
     let mut i = 0;
@@ -3273,7 +3335,7 @@ mod tests {
         let html = std::fs::read_to_string(&html_path).unwrap();
         assert!(html.contains("<mark"), "mark element: {html}");
         assert!(
-            html.contains("background-color: #fff3b0"),
+            html.contains("background-color: #ffff00"),
             "highlight background: {html}"
         );
         assert!(html.contains("高亮文字"), "{html}");
@@ -3526,17 +3588,17 @@ mod tests {
         let target = dir.join("imported");
         std::fs::create_dir_all(&target).unwrap();
         let md = import_via_pandoc(&docx, Some(&target)).unwrap().0;
-        assert!(!md.contains("<img"), "no raw img tag: {md}");
+        assert!(!md.contains("{width="), "no invented width syntax: {md}");
         assert!(!md.contains("media/"), "no dangling media ref: {md}");
         // Exactly one alt occurrence: the duplicate paragraph is gone.
         assert_eq!(md.matches("红色 alt").count(), 1, "{md}");
         // Markdown image with relocated assets/ file and width.
         let image_line = md
             .lines()
-            .find(|l| l.contains("![红色 alt]("))
+            .find(|l| l.contains("红色 alt"))
             .unwrap_or_else(|| panic!("image line in: {md}"));
         assert!(image_line.contains("assets/report-"), "{image_line}");
-        assert!(image_line.contains("{width=192}"), "{image_line}");
+        assert!(image_line.contains("width=\"192\""), "{image_line}");
         // The referenced file exists and is the exported PNG, and
         // our own parser sees an image span (Preview/PDF path).
         let parsed = openmd_markdown::parse(&md, &Extensions::default());
@@ -3604,7 +3666,14 @@ mod tests {
         let target = dir.join("imported");
         std::fs::create_dir_all(&target).unwrap();
         let md = import_via_pandoc(&epub, Some(&target)).unwrap().0;
-        assert!(!md.contains("<img"), "{md}");
+        // Width is preserved as an <img> tag (pandoc 3.1.3
+        // emits it that way; markdown_image keeps width by
+        // design), everything else is plain Markdown.
+        assert!(
+            md.contains("<img src=\"assets/book-file0.png\"")
+                && md.contains("width=\"192\""),
+            "{md}"
+        );
         assert!(!md.contains("<figure"), "{md}");
         assert!(!md.contains("figcaption"), "{md}");
         assert_eq!(md.matches("红色 alt").count(), 1, "{md}");
@@ -3660,14 +3729,14 @@ mod tests {
         let md = "# T\n\n<figure>\n<img src=\"./media/rId20.png\" style=\"width:5cm;height:3cm\" alt=\"图 [x]\" />\n<figcaption aria-hidden=\"true\">图 [x]</figcaption>\n</figure>\n\n图 [x]\n\n<img src=\"https://x.io/a.png\" width=\"120\" alt=\"remote\" />\n\n![keep](other.png)\n\ncaption\n";
         let out = postprocess_imported_markdown(md, &media);
         assert!(
-            out.contains("![图 \\[x\\]](assets/report-rId20.png){width=189}"),
+            out.contains("<img src=\"assets/report-rId20.png\" alt=\"图 [x]\" width=\"189\" />"),
             "{out}"
         );
         assert!(!out.contains("figure"), "{out}");
         // Duplicate alt paragraph after the assets image is gone;
         // the unrelated caption after a non-assets image stays.
-        assert_eq!(out.matches("图 \\[x\\]").count(), 1, "{out}");
-        assert!(out.contains("![remote](https://x.io/a.png){width=120}"), "{out}");
+        assert_eq!(out.matches("图 [x]").count(), 1, "{out}");
+        assert!(out.contains("<img src=\"https://x.io/a.png\" alt=\"remote\" width=\"120\" />"), "{out}");
         assert!(out.contains("![keep](other.png)"), "{out}");
         assert!(out.contains("caption"), "{out}");
         // CSS length conversions (96 dpi).
@@ -3927,7 +3996,7 @@ mod v13f_tests {
             content.contains("style:name=\"OpenMDHighlight\""),
             "{content}"
         );
-        assert!(content.contains("fo:background-color=\"#fff3b0\""), "{content}");
+        assert!(content.contains("fo:background-color=\"#ffff00\""), "{content}");
         // Idempotent.
         assert!(!odt_inject_highlight_style(&path).unwrap());
         let _ = std::fs::remove_dir_all(&dir);

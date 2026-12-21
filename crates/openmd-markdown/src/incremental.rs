@@ -843,6 +843,12 @@ pub fn parse_incremental(
     {
         return None;
     }
+    // Non-strict parsing rewrites the source before parsing
+    // (D-09); slice offsets would not line up with the
+    // rewritten text. Full parse instead.
+    if !ext.strict {
+        return None;
+    }
     if old.blocks.is_empty() {
         return None;
     }

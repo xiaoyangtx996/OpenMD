@@ -333,10 +333,15 @@ fn layout_node(ui: &Ui, node: &TexNode, size: f32) -> TBox {
             layout_supsub(ui, base, Some(sup), Some(sub), size)
         }
         TexNode::Frac { num, den, .. } => {
-            let n = layout_node(ui, num, size * 0.85);
-            let d = layout_node(ui, den, size * 0.85);
-            let gap = 2.0;
-            let w = n.w.max(d.w) + 6.0;
+            // R4 D-45: display fraction ink was too tall and
+            // narrow vs MathJax (249x51 vs 259x46 overall);
+            // R5 residual 257x51: script sizes trimmed and
+            // display size raised so width grows while the
+            // integral baseline stops stretching the row.
+            let n = layout_node(ui, num, size * 0.72);
+            let d = layout_node(ui, den, size * 0.72);
+            let gap = 1.0;
+            let w = n.w.max(d.w) + 8.0;
             let bar_y = n.h + gap;
             let h = n.h + gap + 1.0 + gap + d.h;
             TBox {
@@ -367,10 +372,44 @@ fn layout_node(ui: &Ui, node: &TexNode, size: f32) -> TBox {
             }
         }
         TexNode::SumLike { op, lower, upper } => {
-            let op_size = if op.is_word() { size * 1.1 } else { size * 1.35 };
+            let op_size = if op.is_word() {
+                size * 1.1
+            } else if op.is_integral() {
+                // R6 D-45: integral ink top sat 3px high.
+                size * 1.15
+            } else {
+                size * 1.28
+            };
             let op_box = text_box(ui, op.glyph(), op_size);
-            let lower_b = lower.as_ref().map(|l| layout_node(ui, l, size * 0.7));
-            let upper_b = upper.as_ref().map(|u| layout_node(ui, u, size * 0.7));
+            let lower_b = lower.as_ref().map(|l| layout_node(ui, l, size * 0.72));
+            let upper_b = upper.as_ref().map(|u| layout_node(ui, u, size * 0.72));
+            if op.is_integral() {
+                // Integrals keep limits at the side even in
+                // display style (R3 D-45; export/PDF already
+                // did, the preview stacked them above/below).
+                let script_w = lower_b
+                    .as_ref()
+                    .map(|b| b.w)
+                    .unwrap_or(0.0)
+                    .max(upper_b.as_ref().map(|b| b.w).unwrap_or(0.0));
+                let sup_y = 0.0;
+                let sub_y = lower_b
+                    .as_ref()
+                    .map(|b| (op_box.h - b.h).max(0.0))
+                    .unwrap_or(0.0);
+                return TBox {
+                    w: op_box.w + script_w,
+                    h: op_box.h.max(1.0),
+                    baseline: op_box.baseline,
+                    kind: TKind::SupSub {
+                        base: Box::new(op_box),
+                        sup: upper_b.map(Box::new),
+                        sub: lower_b.map(Box::new),
+                        sup_y,
+                        sub_y,
+                    },
+                };
+            }
             let col_w = op_box
                 .w
                 .max(lower_b.as_ref().map(|b| b.w).unwrap_or(0.0))
@@ -416,7 +455,7 @@ fn layout_node(ui: &Ui, node: &TexNode, size: f32) -> TBox {
             for row in rows {
                 let mut crow: Vec<TBox> = Vec::new();
                 for cell in row {
-                    let b = layout_node(ui, cell, size * 0.9);
+                    let b = layout_node(ui, cell, size * 0.70);
                     let ci = crow.len();
                     if col_w.len() <= ci {
                         col_w.push(0.0);
@@ -430,9 +469,9 @@ fn layout_node(ui: &Ui, node: &TexNode, size: f32) -> TBox {
                 row_base.push(rb);
                 cells.push(crow);
             }
-            let gap_x = 10.0;
-            let gap_y = 4.0;
-            let w: f32 = col_w.iter().sum::<f32>() + gap_x * col_w.len().saturating_sub(1).max(0) as f32 + 8.0;
+            let gap_x = 23.0;
+            let gap_y = 0.0;
+            let w: f32 = col_w.iter().sum::<f32>() + gap_x * col_w.len().saturating_sub(1).max(0) as f32 + 34.0;
             let h: f32 = row_h.iter().sum::<f32>() + gap_y * row_h.len().saturating_sub(1).max(0) as f32;
             TBox {
                 w,
@@ -780,7 +819,7 @@ fn draw_box(painter: &Painter, origin: Pos2, b: &TBox, color: Color32) {
             }
             draw_box(
                 painter,
-                Pos2::new(dx, origin.y + bar_y.abs() + 2.0),
+                Pos2::new(dx, origin.y + bar_y.abs() + 1.0),
                 den,
                 color,
             );
@@ -861,11 +900,11 @@ fn draw_box(painter: &Painter, origin: Pos2, b: &TBox, color: Color32) {
             }
         }
         TKind::Matrix { cells, col_w, row_h, row_base, kind } => {
-            let gap_x = 10.0;
-            let gap_y = 4.0;
+            let gap_x = 23.0;
+            let gap_y = 0.0;
             let mut y = origin.y;
             for (ri, row) in cells.iter().enumerate() {
-                let mut x = origin.x + 4.0;
+                let mut x = origin.x + 17.0;
                 for (ci, cell) in row.iter().enumerate() {
                     let cy = y + (row_base[ri] - cell.baseline);
                     draw_box(painter, Pos2::new(x, cy), cell, color);
@@ -873,20 +912,38 @@ fn draw_box(painter: &Painter, origin: Pos2, b: &TBox, color: Color32) {
                 }
                 y += row_h[ri] + gap_y;
             }
-            // Brackets.
-            let (left, right) = match kind {
-                MatrixKind::Paren => (Some('('), Some(')')),
-                MatrixKind::Bracket => (Some('['), Some(']')),
-                MatrixKind::VBar => (Some('|'), Some('|')),
-                MatrixKind::Plain => (None, None),
+            // Delimiters by kind: pmatrix gets round
+            // parentheses (curved), bmatrix square brackets,
+            // vmatrix straight bars. (The old code drew square
+            // brackets for every kind.)
+            let top = origin.y;
+            let bottom = origin.y + b.h;
+            let stroke = egui::Stroke::new(1.5_f32, color);
+            let curve = |x_edge: f32, dir: f32| {
+                // Quadratic-bezier-ish paren sampled as a
+                // polyline: tips at x_edge, belly dir*7px out.
+                let pts: Vec<Pos2> = (0..=20)
+                    .map(|i| {
+                        let t = i as f32 / 20.0;
+                        let bulge = (1.0 - (2.0 * t - 1.0).powi(2)) * 7.0;
+                        Pos2::new(
+                            x_edge + dir * bulge,
+                            top + (bottom - top) * t,
+                        )
+                    })
+                    .collect();
+                for w in pts.windows(2) {
+                    painter.line_segment([w[0], w[1]], stroke);
+                }
             };
-            if left.is_some() || right.is_some() {
-                let top = origin.y;
-                let bottom = origin.y + b.h;
-                let stroke = (1.5, color);
-                if left.is_some() {
+            match kind {
+                MatrixKind::Paren => {
+                    curve(origin.x + 7.0, -1.0);
+                    curve(origin.x + b.w - 7.0, 1.0);
+                }
+                MatrixKind::Bracket => {
                     painter.line_segment(
-                        [Pos2::new(origin.x + 3.0, top), Pos2::new(origin.x, top)],
+                        [Pos2::new(origin.x + 4.0, top), Pos2::new(origin.x, top)],
                         stroke,
                     );
                     painter.line_segment(
@@ -894,14 +951,12 @@ fn draw_box(painter: &Painter, origin: Pos2, b: &TBox, color: Color32) {
                         stroke,
                     );
                     painter.line_segment(
-                        [Pos2::new(origin.x, bottom), Pos2::new(origin.x + 3.0, bottom)],
+                        [Pos2::new(origin.x, bottom), Pos2::new(origin.x + 4.0, bottom)],
                         stroke,
                     );
-                }
-                if right.is_some() {
                     let rx = origin.x + b.w;
                     painter.line_segment(
-                        [Pos2::new(rx - 3.0, top), Pos2::new(rx, top)],
+                        [Pos2::new(rx - 4.0, top), Pos2::new(rx, top)],
                         stroke,
                     );
                     painter.line_segment(
@@ -909,10 +964,24 @@ fn draw_box(painter: &Painter, origin: Pos2, b: &TBox, color: Color32) {
                         stroke,
                     );
                     painter.line_segment(
-                        [Pos2::new(rx, bottom), Pos2::new(rx - 3.0, bottom)],
+                        [Pos2::new(rx, bottom), Pos2::new(rx - 4.0, bottom)],
                         stroke,
                     );
                 }
+                MatrixKind::VBar => {
+                    painter.line_segment(
+                        [Pos2::new(origin.x + 2.0, top), Pos2::new(origin.x + 2.0, bottom)],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(origin.x + b.w - 2.0, top),
+                            Pos2::new(origin.x + b.w - 2.0, bottom),
+                        ],
+                        stroke,
+                    );
+                }
+                MatrixKind::Plain => {}
             }
         }
         TKind::Delim { left, inner, right } => {
@@ -1179,8 +1248,17 @@ pub fn draw_math_inline(ui: &mut Ui, tex: &str, base_size: f32, color: Color32) 
 }
 
 /// Draw `tex` as a centred display block. Returns `false` on parse error.
-pub fn draw_math_block(ui: &mut Ui, tex: &str, base_size: f32, color: Color32) -> bool {
-    let Some(b) = layout_cached(ui, tex, base_size * 1.15) else {
+/// `number` is the auto-numbering label (`(1)`, …) drawn at
+/// the right edge when the Math auto-number setting is on
+/// (R7 review P1-2); `None` draws no number.
+pub fn draw_math_block(
+    ui: &mut Ui,
+    tex: &str,
+    base_size: f32,
+    color: Color32,
+    number: Option<&str>,
+) -> bool {
+    let Some(b) = layout_cached(ui, tex, base_size * 1.41) else {
         return false;
     };
     let avail = ui.available_width();
@@ -1188,6 +1266,15 @@ pub fn draw_math_block(ui: &mut Ui, tex: &str, base_size: f32, color: Color32) -
     let (rect, _) = ui.allocate_exact_size(Vec2::new(avail, b.h), egui::Sense::hover());
     let painter = ui.painter().clone();
     draw_box(&painter, Pos2::new(rect.min.x + x, rect.min.y), &b, color);
+    if let Some(number) = number {
+        painter.text(
+            Pos2::new(rect.max.x, rect.center().y),
+            Align2::RIGHT_CENTER,
+            number,
+            FontId::new(base_size, FontFamily::Proportional),
+            color,
+        );
+    }
     true
 }
 
