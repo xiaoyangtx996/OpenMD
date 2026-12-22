@@ -54,6 +54,28 @@ fn frames_enabled() -> bool {
 thread_local! {
     static LAST_FRAME_START: std::cell::Cell<Option<Instant>> =
         const { std::cell::Cell::new(None) };
+    static CUR_FRAME_START: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+    static SECTIONS: std::cell::RefCell<Vec<(&'static str, f64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record a section boundary inside `update` (profile only).
+pub fn section(name: &'static str) {
+    if !frames_enabled() {
+        return;
+    }
+    if let Some(t0) = CUR_FRAME_START.with(|c| c.get()) {
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        SECTIONS.with(|s| s.borrow_mut().push((name, ms)));
+    }
+}
+
+/// Elapsed ms since the current frame's `update` began.
+pub fn frame_elapsed_ms() -> Option<f64> {
+    CUR_FRAME_START
+        .with(|c| c.get())
+        .map(|t0| t0.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// UI-thread CPU time in ms (Linux `CLOCK_THREAD_CPUTIME_ID`;
@@ -83,7 +105,10 @@ fn thread_cpu_ms() -> f64 {
 
 /// Begin timing one frame; pass the result to [`frame_end`].
 pub fn frame_begin() -> Option<(Instant, f64)> {
-    frames_enabled().then(|| (Instant::now(), thread_cpu_ms()))
+    let now = Instant::now();
+    CUR_FRAME_START.with(|c| c.set(Some(now)));
+    SECTIONS.with(|s| s.borrow_mut().clear());
+    frames_enabled().then(|| (now, thread_cpu_ms()))
 }
 
 /// Finish timing one frame begun with [`frame_begin`].
@@ -101,7 +126,14 @@ pub fn frame_end(t0: Option<(Instant, f64)>, label: &str) {
         .get()
         .map(|p| t0.duration_since(p.t0).as_secs_f64() * 1000.0)
         .unwrap_or(0.0);
-    eprintln!("FRAME_PROFILE t={t:.1} dur={dur:.3} gap={gap:.3} cpu={cpu:.3} {label}");
+    let sections = SECTIONS.with(|s| {
+        s.borrow()
+            .iter()
+            .map(|(n, ms)| format!("{n}={ms:.2}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    eprintln!("FRAME_PROFILE t={t:.1} dur={dur:.3} gap={gap:.3} cpu={cpu:.3} {label} [{sections}]");
 }
 
 /// Log a timestamped checkpoint (no-op unless profiling is enabled).

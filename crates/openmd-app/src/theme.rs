@@ -332,6 +332,58 @@ impl ThemeTypography {
 }
 
 impl ThemeTokens {
+    /// Copy with every colour scaled by `k` (dyn6 A D-178):
+    /// a modal backdrop of black alpha `a` over colour `C`
+    /// is exactly `(1-a/255)*C`, so while a modal is up the
+    /// sidebar/document paint from dimmed tokens and the
+    /// full-window backdrop blend pass disappears. Images
+    /// and cached code-highlight runs keep their colours
+    /// (small areas under a modal); everything token-driven
+    /// matches the blended result.
+    pub fn dimmed(&self, k: f32) -> Self {
+        fn d(c: Color32, k: f32) -> Color32 {
+            let [r, g, b, a] = c.to_srgba_unmultiplied();
+            let s = |v: u8| (v as f32 * k).round().clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(s(r), s(g), s(b), a)
+        }
+        let mut t = self.clone();
+        for c in [
+            &mut t.bg,
+            &mut t.panel,
+            &mut t.panel_alt,
+            &mut t.text,
+            &mut t.muted,
+            &mut t.accent,
+            &mut t.code_bg,
+            &mut t.code_text,
+            &mut t.border,
+            &mut t.heading,
+            &mut t.link,
+            &mut t.quote_bar,
+            &mut t.quote_bg,
+            &mut t.selection,
+            &mut t.highlight,
+            &mut t.code_comment,
+            &mut t.code_keyword,
+            &mut t.code_string,
+            &mut t.code_number,
+            &mut t.code_function,
+            &mut t.code_builtin,
+            &mut t.code_type,
+            &mut t.code_operator,
+            &mut t.code_variable,
+        ] {
+            *c = d(*c, k);
+        }
+        t.typo.yaml_bg = t.typo.yaml_bg.map(|c| d(c, k));
+        t.typo.table_header_bg = t.typo.table_header_bg.map(|c| d(c, k));
+        t.typo.yaml_text = t.typo.yaml_text.map(|c| d(c, k));
+        for c in t.typo.heading_color_overrides.iter_mut().flatten() {
+            *c = d(*c, k);
+        }
+        t
+    }
+
     /// Heading font size for `level` (1..=6) at body size `base`.
     pub fn heading_size(&self, level: u8, base: f32) -> f32 {
         base * self.heading_scale[(level.clamp(1, 6) - 1) as usize]
@@ -1048,6 +1100,17 @@ pub fn apply_theme(ctx: &Context, tokens: &ThemeTokens, font_size: f32) {
     visuals.widgets.active.weak_bg_fill = blend(tokens.panel, tokens.accent, 0.22);
     visuals.widgets.active.bg_fill = tokens.panel_alt;
     visuals.selection.bg_fill = tokens.selection;
+    // Caret blink (R12 D-173): Typora's exact 500/500 ms.
+    // egui's default is already this; pin it so a future
+    // default change cannot drift the period.
+    visuals.text_cursor.blink = true;
+    visuals.text_cursor.on_duration = 0.5;
+    visuals.text_cursor.off_duration = 0.5;
+    // Wheel distance (R12 D-165): Typora moves 120 px per
+    // notch; winit reports a notch as 2 lines on X11, so
+    // 60 px/line. (The document surfaces additionally run
+    // a fixed ~180 ms tween; see `handle_doc_wheel`.)
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = 60.0);
     // Focus border (D-36/D-78): Typora's pale blue #66AFE9 on
     // light themes, not egui's deep-teal default selection
     // stroke (#00537D). Dark themes keep a lightened accent.
@@ -1091,20 +1154,33 @@ pub fn apply_theme(ctx: &Context, tokens: &ThemeTokens, font_size: f32) {
     // Hover/selection transitions (Typora fades chrome states
     // over ~0.15s instead of snapping).
     style.animation_time = 0.15;
+    // A press held past egui's 0.8s default stops counting as
+    // a click, so buttons silently ignore a slow press-release
+    // (R12 D-151/D-155: floating-toolbar and word-count clicks
+    // held ~0.5s under load did nothing). Typora's web buttons
+    // fire on release however long the press was held.
+    ctx.options_mut(|o| o.input_options.max_click_duration = f64::INFINITY);
     // Dialog/popover padding: egui's 8px default reads cramped
     // next to Typora's roomier dialogs.
     style.spacing.window_margin = egui::Margin::same(14);
     // Scroll bars (Typora-like): a constant ~8px mid-grey handle
-    // that is always visible, deepens on hover without widening
-    // or turning black, over a faint track. egui's floating style
-    // with equal dormant/hover widths gives exactly that; the
-    // handle colour is the text colour at partial opacity, which
-    // reads as mid-grey on both light and dark themes. Typora's
-    // document track is 12px (handle 8px flush right, D-23);
-    // egui paints track at handle width, so the document view
-    // adds the extra 4px of track wash itself
-    // (`paint_scroll_track_wash`).
-    style.spacing.scroll = egui::style::ScrollStyle {
+    // that is always visible and deepens on hover, over a faint
+    // track. The handle colour is the text colour at partial
+    // opacity, which reads as mid-grey on both light and dark
+    // themes. The document surfaces widen the handle to 12px
+    // on hover/drag (R12 D-166) by overriding `bar_width`
+    // locally in `show_central`; sidebar/settings bars stay
+    // at this 8px.
+    style.spacing.scroll = scroll_style();
+    ctx.set_style(style);
+}
+
+/// Scrollbar style shared by the theme and the document
+/// surfaces (which zero the handle/track opacity and paint
+/// their own Typora-measured handle, R13 D-186, restoring
+/// this style for nested scroll areas).
+pub fn scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
         floating: true,
         bar_width: 8.0,
         floating_width: 8.0,
@@ -1131,8 +1207,7 @@ pub fn apply_theme(ctx: &Context, tokens: &ThemeTokens, font_size: f32) {
         dormant_handle_opacity: 0.38,
         active_handle_opacity: 0.38,
         interact_handle_opacity: 0.395,
-    };
-    ctx.set_style(style);
+    }
 }
 
 /// Linear blend of two colours (`t` of `b` into `a`).
@@ -1303,6 +1378,20 @@ mark {{ background: {highlight}; padding: 0.1em 0.2em; border-radius: 3px; }}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dimmed_matches_backdrop_blend() {
+        // dyn6 A D-178: black alpha 26 over white bg is
+        // 229 grey, with or without the backdrop rect.
+        let g = github_theme();
+        let d = g.dimmed(1.0 - 26.0 / 255.0);
+        assert_eq!(d.bg, Color32::from_rgb(229, 229, 229));
+        assert_eq!(d.name, g.name);
+        assert_eq!(d.dark, g.dark);
+        // Alpha is preserved, rgb scaled.
+        let d2 = g.dimmed(0.5);
+        assert_eq!(d2.selection.a(), g.selection.a());
+    }
 
     #[test]
     fn themes_differ() {

@@ -926,6 +926,12 @@ pub fn table_cell_source_offset(
 /// split/join path as the other table edits; other columns keep
 /// their raw tokens. Returns the input unchanged when the column
 /// does not exist.
+///
+/// The written token is Typora's three-character form (dyn21 B,
+/// R32: the toolbar right-align rewrite landed `--:` where
+/// OpenMD wrote `---:`, one byte longer): the colon replaces a
+/// dash instead of extending the token, so `:---` / `:---:` /
+/// `---:` are stored as `:--` / `:-:` / `--:`.
 pub fn table_set_col_align(source: &str, col: usize, token: &str) -> String {
     let (rows, mut aligns, _) = split_source_table(source);
     let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
@@ -933,7 +939,12 @@ pub fn table_set_col_align(source: &str, col: usize, token: &str) -> String {
         return source.to_string();
     }
     aligns.resize(ncols, "---".to_string());
-    aligns[col] = token.to_string();
+    aligns[col] = match token {
+        ":---" => ":--".to_string(),
+        ":---:" => ":-:".to_string(),
+        "---:" => "--:".to_string(),
+        other => other.to_string(),
+    };
     join_table_rows(&rows, &aligns)
 }
 
@@ -1092,6 +1103,21 @@ pub fn table_move_row(source: &str, from: usize, to: usize) -> String {
     }
     let row = rows.remove(from + 1);
     rows.insert(to + 1, row);
+    join_table_rows(&rows, &aligns)
+}
+
+/// Move the body row at `from` to final all-rows index
+/// `to` (dyn25-c row drag: `to == 0` makes it the
+/// header, the old header becoming the first body row,
+/// as Typora's row drag released over the header does).
+pub fn table_move_row_to(source: &str, from: usize, to: usize) -> String {
+    let (mut rows, aligns, _) = split_source_table(source);
+    let n = rows.len();
+    if from + 1 >= n || to >= n || to == from + 1 {
+        return source.to_string();
+    }
+    let row = rows.remove(from + 1);
+    rows.insert(to, row);
     join_table_rows(&rows, &aligns)
 }
 
@@ -1639,7 +1665,17 @@ pub fn enter_continuation_edit(
         }
         None => String::new(),
     };
-    let inserted = format!("\n{prefix}{next_marker}");
+    // Preview Enter inside a pure quote is a paragraph
+    // break within the quote (R15 D-201): Typora writes an
+    // empty `>` line between the two quote paragraphs
+    // (`> QuoteOne\n>\n> X`), where a soft `\n> ` left the
+    // new text in the same paragraph. Quote+list items and
+    // Source mode keep the plain continuation.
+    let inserted = if preview && has_quote && marker.is_none() {
+        format!("\n{}\n{prefix}", prefix.trim_end())
+    } else {
+        format!("\n{prefix}{next_marker}")
+    };
     let cursor = inserted.len();
     Some((0, inserted, cursor))
 }
@@ -2656,6 +2692,273 @@ fn wrap_fence_marker(content: &str) -> Option<char> {
     }
 }
 
+/// Strip redundant same-kind inline markers from `text` before
+/// wrapping it in `open`/`close` markers (dyn20-c, R31
+/// candidate): Typora Ctrl+B over a paragraph that already
+/// contains `**boldword**` drops the inner pair and keeps one
+/// outer layer (`**A paragraph with boldword and…**`, 489B),
+/// where wrapping verbatim stacked two layers (493B). Only
+/// paired markers of the same kind are stripped — other
+/// formats (italic/strike/code/link/underline under Ctrl+B)
+/// stay, a `***both***` run loses only its bold component
+/// under Ctrl+B (and only its italic component under Ctrl+I),
+/// and markers inside code spans, escapes, link destinations,
+/// image alt text, HTML tags, and inline math are literal
+/// text, never stripped. Literal unpaired markers (a
+/// `a ** b` with no pair) stay untouched.
+pub fn strip_inner_same_markers(text: &str, open: &str) -> String {
+    strip_inner_same_markers_ctx(text, open, "", "")
+}
+
+/// `strip_inner_same_markers` with the surrounding source on
+/// the same line: a marker inside the selection whose pair
+/// lies outside it is also redundant — Typora Ctrl+B on
+/// `Alpha bold` (selection ending inside `**boldword**`)
+/// saves `**Alpha bold**word** omega plain`, dropping the
+/// inner opener, and selecting from inside the span to the
+/// line end drops the inner closer likewise. Literal
+/// unpaired markers (no pair in context either) stay.
+pub fn strip_inner_same_markers_ctx(
+    text: &str,
+    open: &str,
+    before: &str,
+    after: &str,
+) -> String {
+    let before = before.rsplit('\n').next().unwrap_or("");
+    let after = after.split('\n').next().unwrap_or("");
+    let combined = format!("{before}{text}{after}");
+    let text_start = before.len();
+    let text_end = text_start + text.len();
+    // (marker char, delimiter width, units in a run of length n)
+    // Bold/strike/highlight runs carry len/2 delimiters
+    // (`***` = bold + italic, `****` = close + open); italic
+    // and subscript runs carry one delimiter when odd.
+    let specs: &[(u8, usize, fn(usize) -> usize)] = match open {
+        "**" => &[(b'*', 2, |n| n / 2), (b'_', 2, |n| n / 2)],
+        "*" => &[(b'*', 1, |n| n % 2), (b'_', 1, |n| n % 2)],
+        "~~" => &[(b'~', 2, |n| n / 2)],
+        "~" => &[(b'~', 1, |n| n % 2)],
+        "==" => &[(b'=', 2, |n| n / 2)],
+        "^" => &[(b'^', 1, |n| n)],
+        "<u>" => return strip_paired_tags_ctx(text, before, after),
+        _ => return text.to_string(),
+    };
+    let bytes = combined.as_bytes();
+    // Marker runs outside protected regions: (start, len, spec).
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            // Escape: the next character is literal.
+            b'\\' if i + 1 < bytes.len() => {
+                i += 1 + utf8_len(bytes[i + 1]);
+            }
+            // Code span: verbatim until a backtick run of the
+            // same length (unmatched runs are literal text).
+            b'`' => {
+                let n = run_len(bytes, i, b'`');
+                i += n;
+                let mut j = i;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let m = run_len(bytes, j, b'`');
+                        if m == n {
+                            i = j + m;
+                            break;
+                        }
+                        j += m;
+                    } else {
+                        j += utf8_len(bytes[j]);
+                    }
+                }
+            }
+            // Image alt text + destination are not prose.
+            b'!' if combined[i..].starts_with("![") => {
+                match combined[i..].find("](") {
+                    Some(off) => {
+                        let dest = i + off + 2;
+                        i = combined[dest..]
+                            .find(')')
+                            .map(|e| dest + e + 1)
+                            .unwrap_or(bytes.len());
+                    }
+                    None => i += 1,
+                }
+            }
+            // Link destination: markers in the URL are literal.
+            b']' if combined[i..].starts_with("](") => {
+                let dest = i + 2;
+                i = combined[dest..]
+                    .find(')')
+                    .map(|e| dest + e + 1)
+                    .unwrap_or(bytes.len());
+            }
+            // HTML tag / autolink: skip the tag itself, the
+            // content between tags is still prose.
+            b'<' => match combined[i..].find('>') {
+                Some(off) if !combined[i..i + off].contains('\n') => {
+                    i += off + 1;
+                }
+                _ => i += 1,
+            },
+            // Inline math content is literal (applying a
+            // different format over `$a ** b$` must not eat
+            // the asterisks).
+            b'$' => match combined[i + 1..].find('$') {
+                Some(off) if !combined[i..i + 1 + off].contains('\n') => {
+                    i += off + 2;
+                }
+                _ => i += 1,
+            },
+            _ => {
+                if let Some(spec) = specs.iter().position(|s| s.0 == b) {
+                    let n = run_len(bytes, i, b);
+                    if specs[spec].2(n) > 0 {
+                        runs.push((i, n, spec));
+                    }
+                    i += n;
+                } else {
+                    i += utf8_len(b);
+                }
+            }
+        }
+    }
+    if runs.is_empty() {
+        return text.to_string();
+    }
+    // Pair delimiters per spec: a run first closes open spans
+    // (when the preceding character is not whitespace), then
+    // any remaining delimiters open new spans (when the
+    // following character is not whitespace). Underscore
+    // delimiters additionally need a word boundary on the
+    // outer side (CommonMark intraword rule: `a_b_c` and
+    // `a__b__c` are literal).
+    let mut strip = vec![0usize; runs.len()];
+    for spec in 0..specs.len() {
+        let (_, width, units) = specs[spec];
+        let underscore = specs[spec].0 == b'_';
+        let mut stack: Vec<usize> = Vec::new();
+        for (ri, &(start, len, s)) in runs.iter().enumerate() {
+            if s != spec {
+                continue;
+            }
+            let prev = combined[..start].chars().next_back();
+            let next = combined[start + len..].chars().next();
+            let can_close = prev.is_some_and(|c| !c.is_whitespace())
+                && (!underscore
+                    || next.is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation()));
+            let can_open = next.is_some_and(|c| !c.is_whitespace())
+                && (!underscore
+                    || prev.is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation()));
+            let mut remaining = units(len);
+            if can_close {
+                while remaining > 0 {
+                    let Some(&opener) = stack.last() else { break };
+                    let (ostart, olen, _) = runs[opener];
+                    let content = &combined[ostart + olen..start];
+                    if content.is_empty()
+                        || content.trim().is_empty()
+                        || content.contains("\n\n")
+                    {
+                        break;
+                    }
+                    stack.pop();
+                    strip[opener] += width;
+                    strip[ri] += width;
+                    remaining -= 1;
+                }
+            }
+            if can_open {
+                for _ in 0..remaining {
+                    stack.push(ri);
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = text_start;
+    for (ri, &(start, len, _)) in runs.iter().enumerate() {
+        if start < text_start || start >= text_end || strip[ri] == 0 {
+            continue;
+        }
+        out.push_str(&combined[pos..start]);
+        let keep = len - strip[ri].min(len);
+        out.push_str(&combined[start..start + keep]);
+        pos = start + len;
+    }
+    out.push_str(&combined[pos..text_end]);
+    out
+}
+
+/// Length of the run of byte `b` starting at `i`.
+fn run_len(bytes: &[u8], i: usize, b: u8) -> usize {
+    bytes[i..].iter().take_while(|&&x| x == b).count()
+}
+
+/// UTF-8 length of the character whose first byte is `b`
+/// (1 for ASCII and for stray continuation bytes).
+fn utf8_len(b: u8) -> usize {
+    match b {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    }
+}
+
+/// Strip paired `<u>…</u>` tags (Ctrl+U over a selection that
+/// already contains underlined spans, or partially overlaps
+/// one — the pair may lie in the surrounding context);
+/// unpaired tags and tags inside code spans stay.
+fn strip_paired_tags_ctx(text: &str, before: &str, after: &str) -> String {
+    let combined = format!("{before}{text}{after}");
+    let text_start = before.len();
+    let text_end = text_start + text.len();
+    let bytes = combined.as_bytes();
+    let mut stack: Vec<usize> = Vec::new(); // open-tag offsets
+    let mut strip: Vec<(usize, usize)> = Vec::new(); // (offset, len)
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let n = run_len(bytes, i, b'`');
+            let mut j = i + n;
+            i += n;
+            while j < bytes.len() {
+                if bytes[j] == b'`' && run_len(bytes, j, b'`') == n {
+                    i = j + n;
+                    break;
+                }
+                j += utf8_len(bytes[j]);
+            }
+        } else if combined[i..].starts_with("<u>") {
+            stack.push(i);
+            i += 3;
+        } else if combined[i..].starts_with("</u>") {
+            if let Some(at) = stack.pop() {
+                strip.push((at, 3));
+                strip.push((i, 4));
+            }
+            i += 4;
+        } else {
+            i += utf8_len(bytes[i]);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = text_start;
+    strip.sort_unstable();
+    for (at, len) in strip {
+        if at < text_start || at >= text_end {
+            continue;
+        }
+        out.push_str(&combined[pos..at]);
+        pos = at + len;
+    }
+    out.push_str(&combined[pos..text_end]);
+    out
+}
+
 /// Wrap (or, when every segment is already wrapped, unwrap) the
 /// inline content of each line intersecting `range`, returning the
 /// replacement text for `range`. This is the per-block formatting
@@ -2767,8 +3070,15 @@ pub fn wrap_range_per_line(
             out.replace_range(rel.start..rel.start + open.len(), "");
             out.replace_range(rel.end - open.len() - close.len()..rel.end - open.len(), "");
         } else {
-            out.insert_str(rel.end, close);
-            out.insert_str(rel.start, open);
+            // Typora drops redundant inner same-kind markers
+            // instead of stacking a second layer (dyn20-c).
+            let stripped = strip_inner_same_markers_ctx(
+                &text[core.clone()],
+                open,
+                &text[..core.start],
+                &text[core.end..],
+            );
+            out.replace_range(rel, &format!("{open}{stripped}{close}"));
         }
     }
     Some(out)
@@ -4215,6 +4525,70 @@ fn strip_list_marker(line: &str) -> String {
     out
 }
 
+/// Text a cross-block document selection is counted over
+/// (dyn11-b, Typora 1.14.9 measured 2026-12-18): the source
+/// slice verbatim — inline markers, list markers and blank
+/// lines included, like the total count — except the block
+/// syntax Typora's selection text does not carry:
+/// - code fence lines (opening fence with its info string and
+///   the closing fence) are dropped, so the language tag is
+///   not a selected word (total count still includes it);
+/// - table separator rows are dropped and table rows lose
+///   their outer pipes (`| Column A | Column B |` counts as
+///   `Column A | Column B`).
+/// Trailing whitespace is trimmed. Measured against Typora
+/// drag selections: rich.md paragraph→list→code→table-header
+/// 38 words / 239 chars (this transform: 38 / 240),
+/// paragraph+table 11 / 58 (exact), paragraph+list and
+/// list-only exact, paragraph-only unchanged. The drag
+/// endpoint itself already matched Typora (pointer above the
+/// header row in column B lands at the B cell start in both;
+/// inside the row both map by character) — the R20-R22
+/// "whole-cell snap" candidate was this counting basis, not
+/// endpoint mapping.
+pub fn selection_stats_text(slice: &str) -> String {
+    let mut out = String::with_capacity(slice.len());
+    let mut in_fence = false;
+    for line in slice.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let newline = &line[content.len()..];
+        let trimmed = content.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            out.push_str(line);
+            continue;
+        }
+        // Table separator row: only pipes, dashes, colons and
+        // spaces, with at least one dash.
+        let t = trimmed.trim();
+        if t.contains('|')
+            && t.contains('-')
+            && t.chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+        {
+            continue;
+        }
+        // Table row: drop the outer pipes (and one padding
+        // space inside each), keep the inner separators.
+        if t.starts_with('|') && t.matches('|').count() >= 2 {
+            let mut row = t;
+            row = row.strip_prefix('|').unwrap_or(row);
+            row = row.strip_prefix(' ').unwrap_or(row);
+            if let Some(stripped) = row.strip_suffix('|') {
+                row = stripped.strip_suffix(' ').unwrap_or(stripped);
+            }
+            out.push_str(row);
+            out.push_str(newline);
+            continue;
+        }
+        out.push_str(line);
+    }
+    out.trim_end().to_string()
+}
+
 pub fn strip_markdown_for_stats(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_fence = false;
@@ -4369,6 +4743,56 @@ pub fn strip_markdown_for_stats(text: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn selection_stats_text_drops_fence_and_table_syntax() {
+        // dyn11-b: Typora 1.14.9 drag-selection counts
+        // (2026-12-18). The rich.md cross-block drag
+        // (paragraph→list→code→table header, focus at the
+        // Column B cell start) reads 38 words / 239 chars in
+        // Typora; the raw source slice is 259 chars and
+        // counts the fence language as a 39th word.
+        let slice = "paragraph with **boldword** and plain text following it for selection and cursor tests in the editor area.\n\n- First list item alpha\n- Second list item beta\n- Third list item gamma\n\n```python\ndef sample_function(value):\n    return value + 42\n```\n\n| Column A | ";
+        let text = selection_stats_text(slice);
+        assert!(!text.contains("python"), "fence info dropped: {text}");
+        assert!(!text.contains("```"), "fence lines dropped: {text}");
+        assert!(text.ends_with("Column A"), "outer pipes dropped: {text}");
+        assert_eq!(text.encode_utf16().count(), 240);
+        // Paragraph + table, whole table selected: Typora
+        // 11 words / 58 chars, exact.
+        let table = selection_stats_text(
+            "Alpha beta gamma.\n\n| Column A | Column B |\n| --- | --- |\n| cell one | cell two |\n",
+        );
+        assert_eq!(
+            table,
+            "Alpha beta gamma.\n\nColumn A | Column B\ncell one | cell two"
+        );
+        assert_eq!(table.encode_utf16().count(), 58);
+        // Paragraph + fence: fence language is not a word.
+        let fence = selection_stats_text(
+            "Alpha beta gamma.\n\n```python\ncode line here\n```\n",
+        );
+        assert_eq!(fence, "Alpha beta gamma.\n\ncode line here");
+        // No fence/table syntax: slice verbatim (inline and
+        // list markers kept), trailing newline trimmed.
+        assert_eq!(
+            selection_stats_text("- First item alpha\n- Second item beta\n"),
+            "- First item alpha\n- Second item beta"
+        );
+        assert_eq!(
+            selection_stats_text("paragraph with **boldword** and plain"),
+            "paragraph with **boldword** and plain"
+        );
+        // A pipe line inside a code fence is code, not a
+        // table row; a partial table row keeps inner pipes.
+        assert_eq!(
+            selection_stats_text("```\n| a | b |\n```\n"),
+            "| a | b |"
+        );
+        assert_eq!(
+            selection_stats_text("| Column A | Column B | Colu"),
+            "Column A | Column B | Colu"
+        );
+    }
 
     #[test]
     fn proxy_selection_by_scheme_and_bypass() {
@@ -4570,7 +4994,13 @@ mod tests {
     fn table_align_and_ragged_pad() {
         let src = "| A | B | C |\n| :--- | --- | ---: |\n| 1 | 2 | 3 |";
         let out = table_set_col_align(src, 1, ":---:");
-        assert!(out.contains("| :--- | :---: | ---: |"), "{out}");
+        assert!(out.contains("| :--- | :-: | ---: |"), "{out}");
+        // dyn21 B (R32): Typora writes three-character tokens —
+        // right-align `--:`, not `---:` (one byte shorter);
+        // left/center follow the same form, other columns keep
+        // their raw tokens.
+        assert!(table_set_col_align(src, 0, "---:").contains("| --: | --- | ---: |"));
+        assert!(table_set_col_align(src, 0, ":---").contains("| :-- | --- | ---: |"));
         // Out-of-range column: unchanged.
         assert_eq!(table_set_col_align(src, 9, ":---:"), src);
         // Ragged row pads surgically; other lines byte-identical.
@@ -4717,6 +5147,36 @@ mod tests {
             typing_transform_ex("a\n> ", "a\n> \n", false, false, None, true, true, None),
             Some(("a\n\n".to_string(), 3)),
             "exiting a quote leaves a blank line before the next paragraph"
+        );
+        // Preview Enter in a pure quote is a paragraph break
+        // inside the quote (R15 D-201): an empty `>` line
+        // between the paragraphs. Source mode (above) and
+        // quote+list keep the plain continuation.
+        assert_eq!(
+            typing_transform_ex(
+                "> QuoteOne",
+                "> QuoteOne\n",
+                false,
+                false,
+                None,
+                true,
+                true,
+                None
+            ),
+            Some(("> QuoteOne\n>\n> ".to_string(), 15))
+        );
+        assert_eq!(
+            typing_transform_ex(
+                "> - item",
+                "> - item\n",
+                false,
+                false,
+                None,
+                true,
+                true,
+                None
+            ),
+            Some(("> - item\n> - ".to_string(), 13))
         );
         // Plain paragraph and fenced code: literal newline.
         assert_eq!(typing_transform("para", "para\n", false, false, None), None);
@@ -5149,6 +5609,125 @@ mod tests {
         assert_eq!(clear_block_source("- **one**"), "- one");
         // Unpaired markers stay.
         assert_eq!(clear_inline_format("2 * 3 = 6"), "2 * 3 = 6");
+    }
+
+    #[test]
+    fn strip_inner_same_markers_cases() {
+        // dyn20-c (R31): paragraph Ctrl+B over an inner bold
+        // span drops the inner pair, one outer layer remains.
+        assert_eq!(
+            strip_inner_same_markers("A paragraph with **boldword** and plain", "**"),
+            "A paragraph with boldword and plain"
+        );
+        // Two inner spans, spans at both edges, no-space span.
+        assert_eq!(strip_inner_same_markers("**one** mid **two** end", "**"), "one mid two end");
+        assert_eq!(strip_inner_same_markers("**boldword** omega", "**"), "boldword omega");
+        assert_eq!(strip_inner_same_markers("Alpha**boldword**omega", "**"), "Alphaboldwordomega");
+        // Underscore bold is the same kind; intraword
+        // underscores are literal.
+        assert_eq!(strip_inner_same_markers("Alpha __boldword__ omega", "**"), "Alpha boldword omega");
+        assert_eq!(strip_inner_same_markers("a__b__c", "**"), "a__b__c");
+        // Other formats stay under Ctrl+B.
+        assert_eq!(
+            strip_inner_same_markers("A *ital* and ~~strike~~ and `code` and <u>u</u> z", "**"),
+            "A *ital* and ~~strike~~ and `code` and <u>u</u> z"
+        );
+        // `***both***` loses only the component being applied.
+        assert_eq!(strip_inner_same_markers("Alpha ***bothword*** omega", "**"), "Alpha *bothword* omega");
+        assert_eq!(strip_inner_same_markers("Alpha ***bothword*** omega", "*"), "Alpha **bothword** omega");
+        // Ctrl+I strips inner italic, keeps inner bold.
+        assert_eq!(strip_inner_same_markers("Alpha *italword* omega", "*"), "Alpha italword omega");
+        assert_eq!(strip_inner_same_markers("Alpha **boldword** omega", "*"), "Alpha **boldword** omega");
+        // Strike / highlight / subscript / superscript /
+        // underline same-kind stripping.
+        assert_eq!(strip_inner_same_markers("A ~~strike~~ z", "~~"), "A strike z");
+        assert_eq!(strip_inner_same_markers("A ==hi== z", "=="), "A hi z");
+        assert_eq!(strip_inner_same_markers("H~2~O and H~2~O", "~"), "H2O and H2O");
+        assert_eq!(strip_inner_same_markers("E=mc^2^ z", "^"), "E=mc2 z");
+        assert_eq!(strip_inner_same_markers("A <u>under</u> z", "<u>"), "A under z");
+        assert_eq!(strip_inner_same_markers("A <u>under z", "<u>"), "A <u>under z");
+        // Code spans, escapes, link destinations, image alt,
+        // and inline math are literal.
+        assert_eq!(strip_inner_same_markers("A `**code**` z", "**"), "A `**code**` z");
+        assert_eq!(strip_inner_same_markers(r"A \**literal\** z", "**"), r"A \**literal\** z");
+        assert_eq!(
+            strip_inner_same_markers("A [link](https://x.test/**y**) z", "**"),
+            "A [link](https://x.test/**y**) z"
+        );
+        assert_eq!(
+            strip_inner_same_markers("A ![**alt**](img.png) z", "**"),
+            "A ![**alt**](img.png) z"
+        );
+        assert_eq!(strip_inner_same_markers("A $x ** y$ z", "**"), "A $x ** y$ z");
+        // Bold inside link text is redundant under an outer
+        // bold wrap.
+        assert_eq!(
+            strip_inner_same_markers("A [**link**](https://x.test) z", "**"),
+            "A [link](https://x.test) z"
+        );
+        // Unpaired / literal markers stay (partial overlaps
+        // keep their previous behaviour).
+        assert_eq!(strip_inner_same_markers("Alpha **bold", "**"), "Alpha **bold");
+        assert_eq!(strip_inner_same_markers("word** omega", "**"), "word** omega");
+        assert_eq!(strip_inner_same_markers("a ** b ** c", "**"), "a ** b ** c");
+        assert_eq!(strip_inner_same_markers("2 * 3 = 6", "*"), "2 * 3 = 6");
+        // Adjacent spans share a `****` run (close + open).
+        assert_eq!(strip_inner_same_markers("**a****b**", "**"), "ab");
+        // Nested bold collapses to plain inner text.
+        assert_eq!(strip_inner_same_markers("**a **b** c**", "**"), "a b c");
+        // Link/code kinds never strip.
+        assert_eq!(strip_inner_same_markers("A **bold** z", "["), "A **bold** z");
+        assert_eq!(strip_inner_same_markers("A `code` z", "`"), "A `code` z");
+        // Partial overlaps (Typora-measured): a marker whose
+        // pair lies outside the selection is dropped too.
+        // Selection `Alpha bold` ending inside `**boldword**`
+        // wraps to `**Alpha bold**word** omega plain`.
+        assert_eq!(
+            strip_inner_same_markers_ctx("Alpha **bold", "**", "", "word** omega plain"),
+            "Alpha bold"
+        );
+        // Selection from inside the span to the line end
+        // drops the inner closer:
+        // `Alpha **b**oldword omega plain**`.
+        assert_eq!(
+            strip_inner_same_markers_ctx(
+                "oldword** omega plain",
+                "**",
+                "Alpha **b",
+                ""
+            ),
+            "oldword omega plain"
+        );
+        // No pair in context either: literal markers stay.
+        assert_eq!(
+            strip_inner_same_markers_ctx("Alpha **bold", "**", "", " omega"),
+            "Alpha **bold"
+        );
+        assert_eq!(
+            strip_inner_same_markers_ctx("word** omega", "**", "Alpha ", ""),
+            "word** omega"
+        );
+        // Underline partial overlap.
+        assert_eq!(
+            strip_inner_same_markers_ctx("Alpha <u>under", "<u>", "", "word</u> z"),
+            "Alpha under"
+        );
+        // Per-line wrap strips per core segment.
+        assert_eq!(
+            wrap_block_source("Alpha **boldword** omega", "**", "**"),
+            "**Alpha boldword omega**"
+        );
+        assert_eq!(
+            wrap_range_per_line(
+                "Alpha **one** x.\n\nBeta **two** y.\n",
+                0..33,
+                &[],
+                "**",
+                "**"
+            )
+            .unwrap(),
+            "**Alpha one x.**\n\n**Beta two y.**"
+        );
     }
 
     #[test]

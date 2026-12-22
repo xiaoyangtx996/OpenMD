@@ -1213,6 +1213,17 @@ pub struct EditTheme {
     /// Expanded-marker colour: much paler than `muted`
     /// (Typora shows `**` in light grey, ~#c8c8c8 on white).
     pub marker: Color32,
+    /// The heading was just created by typing `# ` and is
+    /// still being edited (R12 D-150): Typora keeps the
+    /// body-size line (grey `#`, bold text) until blur
+    /// instead of expanding to heading size at once.
+    pub pending_heading: bool,
+    /// Target height the trailing blank paragraph (Enter at
+    /// a paragraph end, buffer `core\n\n`) adds below the
+    /// core line: one paragraph pitch (line height +
+    /// paragraph gap + row spacing), not two line heights
+    /// (R13 D-172/D-181: +52 px vs Typora's +39).
+    pub trailing_blank_pitch: f32,
 }
 
 /// Build the `LayoutJob` for the focused block: text is `src`
@@ -1368,7 +1379,18 @@ pub fn layout_job_ex(
     show_all_markers: bool,
 ) -> egui::text::LayoutJob {
     let segs = segments(src, kind, ext);
-    let visible = visible_markers(src, &segs, &cursor, show_all_markers);
+    let mut visible = visible_markers(src, &segs, &cursor, show_all_markers);
+    let pending_heading =
+        theme.pending_heading && matches!(kind, BlockKind::Heading(_));
+    if pending_heading {
+        // The grey `#` stays visible for the whole pending
+        // edit, wherever the cursor moves in the line.
+        for (i, seg) in segs.iter().enumerate() {
+            if seg.style.marker && seg.style.heading.is_some() {
+                visible[i] = true;
+            }
+        }
+    }
     // Instant rendering on: block elements render as source
     // at body size (Typora), not at their rendered size.
     let block_source = show_all_markers
@@ -1383,6 +1405,15 @@ pub fn layout_job_ex(
     let mut job = egui::text::LayoutJob::default();
     for (i, seg) in segs.iter().enumerate() {
         let mut format = text_format(seg.style, theme);
+        if pending_heading {
+            // Body size, bold heading text, grey marker:
+            // the line must not grow until blur (D-150).
+            format.font_id.size = theme.size;
+            format.line_height = Some(theme.size * theme.line_height_mult);
+            if seg.style.heading.is_some() && !seg.style.marker {
+                format.font_id.family = theme.bold_family.clone();
+            }
+        }
         if block_source {
             format.font_id.size = if (seg.style.sub || seg.style.sup) && !seg.style.marker {
                 (theme.size * 0.72).max(8.0)
@@ -1453,6 +1484,50 @@ pub fn layout_job_ex(
         }
         if pos < seg.range.end {
             job.append(&src[pos..seg.range.end], 0.0, format);
+        }
+    }
+    // Trailing blank paragraph (R13 D-172/D-181): Enter at a
+    // paragraph end leaves `core\n\n` in the buffer — two
+    // empty galley rows at full line height, so the line
+    // below moved +52 px where Typora's new empty paragraph
+    // moves it one paragraph pitch (+39). Give each
+    // trailing newline its own section at half a pitch:
+    // egui sizes an empty paragraph from the section that
+    // contains its terminating newline, so the pair sums
+    // to exactly one pitch (and two blank paragraphs to
+    // two pitches). The caret sits in the last empty row,
+    // half a pitch lower than Typora's — the residual of
+    // representing an empty paragraph as two newlines.
+    if matches!(kind, BlockKind::Paragraph) || pending_heading {
+        let trail = src.bytes().rev().take_while(|b| *b == b'\n').count();
+        if trail >= 2 && !src[..src.len() - trail].trim().is_empty() {
+            let start = src.len() - trail;
+            let mut sections = Vec::new();
+            let mut last_format = None;
+            for sec in job.sections.drain(..) {
+                if sec.byte_range.end <= start {
+                    last_format = Some(sec.format.clone());
+                    sections.push(sec);
+                } else if sec.byte_range.start < start {
+                    last_format = Some(sec.format.clone());
+                    let mut head = sec;
+                    head.byte_range.end = start;
+                    sections.push(head);
+                } else {
+                    last_format = Some(sec.format.clone());
+                }
+            }
+            if let Some(mut format) = last_format {
+                format.line_height = Some(theme.trailing_blank_pitch / 2.0);
+                for i in 0..trail {
+                    sections.push(egui::text::LayoutSection {
+                        leading_space: 0.0,
+                        byte_range: start + i..start + i + 1,
+                        format: format.clone(),
+                    });
+                }
+                job.sections = sections;
+            }
         }
     }
     if job.text.is_empty() {
@@ -1526,8 +1601,18 @@ fn visible_markers(
         }
     }
     // The construct under the cursor/selection: expand from
-    // marker/styled segments touching the cursor through
-    // adjacent marker/styled segments; plain text stops it.
+    // marker/styled segments touching a selection endpoint
+    // through adjacent marker/styled segments; plain text
+    // stops it. Endpoint, not overlap (R29 dyn18): a drag
+    // selection spanning a whole `**boldword**` with both
+    // endpoints in plain text kept the markers hidden while
+    // dragging (layout frozen at the press cursor), then
+    // expanded them on release and shifted the text +30px
+    // (band right edge 673 -> 703); Typora never expands a
+    // construct the selection merely covers. It does expand
+    // when an endpoint sits inside the construct (caret in
+    // bold, double-click word, Shift+End from inside, drag
+    // ending inside), which the endpoint seed preserves.
     let styled = |seg: &Seg| {
         let st = seg.style;
         st.marker
@@ -1548,8 +1633,10 @@ fn visible_markers(
         .filter(|(i, seg)| {
             styled(seg)
                 && !is_prefix[*i]
-                && seg.range.start <= cursor.end
-                && seg.range.end >= cursor.start
+                && ((seg.range.start <= cursor.start
+                    && cursor.start <= seg.range.end)
+                    || (seg.range.start <= cursor.end
+                        && cursor.end <= seg.range.end))
         })
         .map(|(i, _)| i)
         .collect();
@@ -2252,6 +2339,8 @@ mod tests {
             code_text: Color32::BLACK,
             highlight: Color32::YELLOW,
             marker: Color32::LIGHT_GRAY,
+            pending_heading: false,
+            trailing_blank_pitch: 37.6,
         };
         let src = "A **bold** and [link](https://x.y) end";
         let marker_sizes = |job: &egui::text::LayoutJob| -> Vec<(String, f32)> {
@@ -2412,6 +2501,41 @@ mod tests {
     }
 
     #[test]
+    fn dyn18_selection_spanning_construct_keeps_markers_hidden() {
+        // R29: drag-selecting across `**boldword**` (both
+        // endpoints in plain text) expanded the markers on
+        // release, shifting the text +30px (band right edge
+        // 673 -> 703 x10/10); Typora expands only when a
+        // selection endpoint sits inside the construct.
+        let theme = test_theme();
+        let src = "A paragraph with **boldword** and plain text following it";
+        let bold_markers_visible = |cursor: std::ops::Range<usize>| {
+            let job = layout_job_ex(
+                src,
+                &BlockKind::Paragraph,
+                &ext_all(),
+                &theme,
+                cursor,
+                false,
+            );
+            job.sections
+                .iter()
+                .filter(|s| &job.text[s.byte_range.clone()] == "**")
+                .all(|s| s.format.font_id.size > 1.0)
+        };
+        let word = src.find("boldword").unwrap();
+        // Spanning selection (drag fwd/rev, Ctrl+A): hidden.
+        assert!(!bold_markers_visible(2..src.len() - 5));
+        assert!(!bold_markers_visible(0..src.len()));
+        // Endpoint inside: caret, double-click word,
+        // Shift+End from inside, drag ending inside: shown.
+        assert!(bold_markers_visible(word + 2..word + 2));
+        assert!(bold_markers_visible(word..word + 8));
+        assert!(bold_markers_visible(word + 2..src.len()));
+        assert!(bold_markers_visible(2..word + 3));
+    }
+
+    #[test]
     fn prefix_overlays_match_rendered_markers() {
         // F-36: the active block paints the rendered form
         // over the hidden prefix — bullet by depth, ordered
@@ -2482,7 +2606,45 @@ mod tests {
             code_text: Color32::BLACK,
             highlight: Color32::YELLOW,
             marker: Color32::LIGHT_GRAY,
+            pending_heading: false,
+            trailing_blank_pitch: 37.6,
         }
+    }
+
+    #[test]
+    fn trailing_blank_paragraph_rows_sum_to_one_pitch() {
+        // R13 D-181: `core\n\n` must add one paragraph pitch
+        // (37.6 at Github 16px), not two line heights
+        // (51.2). Each trailing newline carries half the
+        // pitch as its section line height.
+        let theme = test_theme();
+        let ext = Extensions::default();
+        for (src, trail) in [("Alpha plain line.\n\n", 2), ("Alpha plain line.\n\n\n\n", 4)] {
+            let job = layout_job(src, &BlockKind::Paragraph, &ext, &theme);
+            assert_eq!(job.text, src);
+            // Sections still partition the source.
+            let mut pos = 0;
+            for sec in &job.sections {
+                assert_eq!(sec.byte_range.start, pos);
+                pos = sec.byte_range.end;
+            }
+            assert_eq!(pos, src.len());
+            let tail: Vec<f32> = job
+                .sections
+                .iter()
+                .filter(|s| s.byte_range.start >= src.len() - trail)
+                .map(|s| s.format.line_height.unwrap())
+                .collect();
+            assert_eq!(tail.len(), trail);
+            assert!(tail.iter().all(|h| (*h - 18.8).abs() < 0.01), "{tail:?}");
+            assert!((tail.iter().sum::<f32>() - 18.8 * trail as f32).abs() < 0.01);
+        }
+        // No trailing blank: no half-pitch sections.
+        let job = layout_job("Alpha plain line.", &BlockKind::Paragraph, &ext, &theme);
+        assert!(job
+            .sections
+            .iter()
+            .all(|s| s.format.line_height != Some(18.8)));
     }
 
     #[test]
@@ -2608,6 +2770,8 @@ mod tests {
             code_text: Color32::BLACK,
             highlight: Color32::YELLOW,
             marker: Color32::LIGHT_GRAY,
+            pending_heading: false,
+            trailing_blank_pitch: 37.6,
         };
         for src in ["# T **b**", "a [t](https://x.y) `c`", "", "> q"] {
             let kind = if src.starts_with('#') {

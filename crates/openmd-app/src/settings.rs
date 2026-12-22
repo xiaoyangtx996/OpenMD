@@ -19,7 +19,9 @@
 //! Every change applies immediately and is written to
 //! config.json — there is no Save/Cancel.
 
-use crate::app::{OpenMdApp, SettingsTab, TextFieldOwner};
+use crate::app::{
+    request_anim_repaint, Ease, OpenMdApp, SettingsTab, TextFieldOwner, Tween,
+};
 use crate::i18n::{tr, tr_fmt, Lang};
 use egui::{Align, Color32, Context, Layout, RichText, Ui};
 
@@ -638,6 +640,38 @@ fn combo_open_id(ctx: &Context) -> Option<&'static str> {
 pub fn combo_is_open(ctx: &Context) -> bool {
     combo_open_id(ctx).is_some()
 }
+
+/// Is the pointer pressing/dragging the settings page's
+/// scrollbar strip (flush with the page's right edge,
+/// below the header)? `press_origin` is where the press
+/// started, so dragging the handle away from the strip
+/// still counts (dyn4 F R4-06).
+pub fn settings_scrollbar_drag(
+    primary_down: bool,
+    press_origin: Option<egui::Pos2>,
+    page_rect: egui::Rect,
+    page_top_y: f32,
+) -> bool {
+    primary_down
+        && press_origin.is_some_and(|p| {
+            p.x >= page_rect.max.x - 16.0
+                && p.x <= page_rect.max.x
+                && p.y >= page_top_y
+                && p.y <= page_rect.max.y
+        })
+}
+
+/// Must a running settings wheel tween be cancelled
+/// (dyn4 F R4-06)? The tween forces
+/// `vertical_scroll_offset` every frame, so while it ran
+/// it fought a scrollbar drag (the handle snapped back
+/// until the tween ended), scrolled the page out from
+/// under an open dropdown (D-99 only gated *new* wheel
+/// input), and kept gliding behind a modal dialog.
+pub fn wheel_tween_cancel(combo_open: bool, modal_over: bool, scrollbar_drag: bool) -> bool {
+    combo_open || modal_over || scrollbar_drag
+}
+
 fn set_combo_open(ctx: &Context, id: Option<&'static str>) {
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::new("settings-combo-open"), id);
@@ -977,7 +1011,7 @@ fn combo_str_capped(
     let offset_id = egui::Id::new(("settings-combo-offset", id));
     let mut changed = false;
 
-    if resp.clicked() {
+    if resp.clicked() && !crate::menus::menu_press_swallowed(&ctx) {
         resp.request_focus();
         if open {
             set_combo_open(&ctx, None);
@@ -1229,6 +1263,7 @@ fn combo_str_capped(
         let mut picked: Option<usize> = None;
         let mut hovered: Option<usize> = None;
         let area = egui::Area::new(egui::Id::new(("settings-combo-popup", id)))
+            .fade_in(false)
             .order(egui::Order::Foreground)
             .fixed_pos(popup_pos)
             .show(&ctx, |ui| {
@@ -1419,7 +1454,7 @@ fn combo_str_capped(
                 }
             }
         }
-        if let Some(i) = picked {
+        if let Some(i) = picked.filter(|_| !crate::menus::menu_press_swallowed(&ctx)) {
             if value.as_str() != options[i].0 {
                 *value = options[i].0.to_string();
                 changed = true;
@@ -1427,7 +1462,8 @@ fn combo_str_capped(
             set_combo_open(&ctx, None);
         } else {
             // Click outside button + popup closes (native).
-            let clicked_outside = ctx.input(|i| {
+            let clicked_outside = !crate::menus::menu_press_swallowed(&ctx)
+                && ctx.input(|i| {
                 i.pointer.any_click()
                     && i.pointer
                         .interact_pos()
@@ -1596,9 +1632,20 @@ pub fn show(app: &mut OpenMdApp, ctx: &Context, l: Lang) {
     let mut query: String = ctx.data_mut(|d| d.get_temp(search_id).unwrap_or_default());
 
     egui::Area::new(egui::Id::new("openmd-preferences"))
+        // No egui fade-in: Typora's page replaces in one
+        // frame (R12 settings appearance). default_size
+        // keeps the first-ever open from painting one
+        // clipped sizing-pass frame at the default area
+        // size before settling (R13 D-163).
+        .fade_in(false)
+        .default_size(page_rect.size())
         .order(egui::Order::Foreground)
         .fixed_pos(page_rect.min)
         .show(ctx, |ui| {
+            // A press that just closed a menu over
+            // Preferences must not reach the controls
+            // under it (combo trigger included).
+            crate::menus::disable_for_menu_press(ui);
             ui.set_min_size(page_rect.size());
             ui.set_max_size(page_rect.size());
             let painter = ui.painter().clone();
@@ -1951,7 +1998,131 @@ pub fn show(app: &mut OpenMdApp, ctx: &Context, l: Lang) {
                             | SettingsTab::Editor
                             | SettingsTab::Markdown
                     );
-                    egui::ScrollArea::vertical()
+                    // Wheel scrolling is driven by a fixed-
+                    // duration tween like the document's
+                    // (R15 D-178): egui's exponential
+                    // smoothing landed a 3-notch settings
+                    // scroll in 1 visible step / ~66 ms,
+                    // where Typora takes 5 steps / ~229 ms.
+                    // 185 ms since dyn7 C (R18: settle 242
+                    // vs Typora 210, first change +40 ms;
+                    // the half-frame advance in Tween::new
+                    // removes the dead first frame).
+                    // State lives in ctx temp data: the
+                    // running tween, the last idle offset
+                    // (scrollbar drags sync it), the last
+                    // measured max offset and the tab it
+                    // belongs to.
+                    let wheel_id = egui::Id::new("settings-wheel-anim");
+                    let (mut wheel_anim, mut wheel_offset, wheel_max, wheel_tab): (
+                        Option<Tween>,
+                        f32,
+                        f32,
+                        SettingsTab,
+                    ) = ctx
+                        .data(|d| d.get_temp(wheel_id))
+                        .unwrap_or((None, 0.0, f32::MAX, app.settings_tab));
+                    if wheel_tab != app.settings_tab {
+                        wheel_anim = None;
+                    }
+                    let page_top = ui.cursor().min;
+                    let page_wheel_rect = egui::Rect::from_min_max(
+                        page_top,
+                        egui::pos2(page_rect.max.x, page_rect.max.y),
+                    );
+                    // A modal over the settings page (every
+                    // dialog except Settings itself, which
+                    // `any_modal_dialog_open` includes) or a
+                    // scrollbar drag cancels a running wheel
+                    // tween and gates new wheel input, like
+                    // an open dropdown (dyn4 F R4-06): the
+                    // tween forces the scroll offset every
+                    // frame, so it fought the drag and
+                    // glided on behind dialogs.
+                    let modal_over = app.confirm_modal_open()
+                        || app.pending_load.is_some()
+                        || app.about_open
+                        || app.rename_target.is_some()
+                        || app.delete_target.is_some()
+                        || app.new_file_open
+                        || app.draft_prompt.is_some()
+                        || app.untitled_draft_prompt.is_some()
+                        || app.table_picker_open
+                        || app.pandoc_notice.is_some()
+                        || app.md_reference_open
+                        || app.word_count_open
+                        || app.qo_open;
+                    let scrollbar_drag = ctx.input(|i| {
+                        settings_scrollbar_drag(
+                            i.pointer.primary_down(),
+                            i.pointer.press_origin(),
+                            page_rect,
+                            page_top.y,
+                        )
+                    });
+                    if wheel_tween_cancel(combo_open, modal_over, scrollbar_drag) {
+                        if let Some(anim) = wheel_anim.take() {
+                            // Freeze at the current value;
+                            // the idle sync below then
+                            // follows egui's own offset
+                            // (the drag's, once it moves).
+                            wheel_offset = anim.value().0.max(0.0);
+                        }
+                    }
+                    if !combo_open && !modal_over && !scrollbar_drag {
+                        let (hover, raw, point_only) = ctx.input(|i| {
+                            let mut point_only = true;
+                            let mut any = false;
+                            for e in &i.events {
+                                if let egui::Event::MouseWheel {
+                                    unit,
+                                    delta,
+                                    modifiers,
+                                } = e
+                                {
+                                    any = true;
+                                    if modifiers.ctrl
+                                        || modifiers.command
+                                        || modifiers.shift
+                                        || *unit != egui::MouseWheelUnit::Point
+                                        || delta.length() >= 8.0
+                                    {
+                                        point_only = false;
+                                    }
+                                }
+                            }
+                            (
+                                i.pointer.hover_pos(),
+                                i.raw_scroll_delta,
+                                any && point_only,
+                            )
+                        });
+                        if raw.y != 0.0
+                            && hover.is_some_and(|p| page_wheel_rect.contains(p))
+                            && !ctx.input(|i| {
+                                i.modifiers.ctrl || i.modifiers.command || i.modifiers.shift
+                            })
+                        {
+                            let cur = wheel_anim
+                                .map(|a| a.value().0)
+                                .unwrap_or(wheel_offset);
+                            let base = wheel_anim.map(|a| a.to).unwrap_or(cur);
+                            let to = (base - raw.y).clamp(0.0, wheel_max.max(0.0));
+                            if point_only {
+                                wheel_anim = None;
+                                wheel_offset = to;
+                                // Force one frame at the new
+                                // offset via a zero-length
+                                // tween below.
+                                wheel_anim = Some(Tween::new(to, to, 1.0, Ease::OutQuad));
+                            } else if (to - cur).abs() >= 0.5 {
+                                wheel_anim =
+                                    Some(Tween::new(cur, to, 185.0, Ease::OutQuad));
+                            }
+                            request_anim_repaint(ctx);
+                        }
+                    }
+                    let mut scroll_area = egui::ScrollArea::vertical()
                         .max_height(body_h)
                         .auto_shrink([false, false])
                         .scroll_bar_visibility(if always_bar {
@@ -1960,11 +2131,22 @@ pub fn show(app: &mut OpenMdApp, ctx: &Context, l: Lang) {
                             egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
                         })
                         .scroll_source(egui::containers::scroll_area::ScrollSource {
-                            scroll_bar: !combo_open,
-                            drag: !combo_open,
-                            mouse_wheel: !combo_open,
-                        })
-                        .show(ui, |ui| {
+                            scroll_bar: !combo_open && !modal_over,
+                            drag: !combo_open && !modal_over,
+                            // Driven by the tween above.
+                            mouse_wheel: false,
+                        });
+                    if let Some(anim) = wheel_anim {
+                        let (value, done) = anim.value();
+                        scroll_area = scroll_area.vertical_scroll_offset(value.max(0.0));
+                        if done {
+                            wheel_anim = None;
+                            wheel_offset = value.max(0.0);
+                        } else {
+                            request_anim_repaint(ctx);
+                        }
+                    }
+                    let scroll_out = scroll_area.show(ui, |ui| {
                             ui.add_space(47.0);
                             ui.label(RichText::new(title).size(24.0));
                             // R9 D-64: 21 (was 22) puts the
@@ -2016,6 +2198,19 @@ pub fn show(app: &mut OpenMdApp, ctx: &Context, l: Lang) {
                             };
                             ui.add_space(bottom_pad);
                         });
+                    let measured_max =
+                        (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                    if wheel_anim.is_none() {
+                        // Idle: follow scrollbar drags and
+                        // tab switches from egui's own state.
+                        wheel_offset = scroll_out.state.offset.y;
+                    }
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            wheel_id,
+                            (wheel_anim, wheel_offset, measured_max, app.settings_tab),
+                        )
+                    });
                 });
             });
         });
@@ -4032,7 +4227,7 @@ fn page(app: &mut OpenMdApp, ui: &mut Ui, l: Lang, ctx: &Context) -> bool {
                     tr(l, "settings.show_status_bar"),
                 ) {
                     if !app.config.show_status_bar {
-                        app.word_count_open = false;
+                        app.close_word_count_panel();
                     }
                     changed = true;
                 }
@@ -4076,6 +4271,7 @@ fn page(app: &mut OpenMdApp, ui: &mut Ui, l: Lang, ctx: &Context) -> bool {
                     if menu_open {
                         let pos = egui::pos2(caret.rect.left() - 90.0, caret.rect.bottom());
                         egui::Area::new(menu_id.with("area"))
+                            .fade_in(false)
                             .order(egui::Order::Foreground)
                             .fixed_pos(pos)
                             .show(ui.ctx(), |ui| {
@@ -4808,5 +5004,50 @@ mod tests {
         assert!(label_aliases("上传服务设定").contains("image"));
         assert!(label_aliases("拼写检查").contains("spell"));
         assert_eq!(label_aliases("不存在的章节"), "");
+    }
+
+    #[test]
+    fn dyn4_wheel_tween_cancel_conditions() {
+        // R4-06: combo open / modal over settings /
+        // scrollbar drag each cancel the wheel tween;
+        // none of them leaves it running.
+        assert!(wheel_tween_cancel(true, false, false));
+        assert!(wheel_tween_cancel(false, true, false));
+        assert!(wheel_tween_cancel(false, false, true));
+        assert!(!wheel_tween_cancel(false, false, false));
+
+        let page = egui::Rect::from_min_max(
+            egui::pos2(200.0, 0.0),
+            egui::pos2(1400.0, 900.0),
+        );
+        // Press starting in the right-edge strip below
+        // the header is a scrollbar drag...
+        assert!(settings_scrollbar_drag(
+            true,
+            Some(egui::pos2(1395.0, 400.0)),
+            page,
+            97.0
+        ));
+        // ...but not a press on page content, in the
+        // header, or with the button up.
+        assert!(!settings_scrollbar_drag(
+            true,
+            Some(egui::pos2(800.0, 400.0)),
+            page,
+            97.0
+        ));
+        assert!(!settings_scrollbar_drag(
+            true,
+            Some(egui::pos2(1395.0, 50.0)),
+            page,
+            97.0
+        ));
+        assert!(!settings_scrollbar_drag(
+            false,
+            Some(egui::pos2(1395.0, 400.0)),
+            page,
+            97.0
+        ));
+        assert!(!settings_scrollbar_drag(true, None, page, 97.0));
     }
 }

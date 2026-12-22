@@ -5,10 +5,13 @@
 //! edit through `Document::replace_range` and re-parses.
 
 use crate::app::{
-    OpenMdApp, TableDrag, TableLayout, TableToolbarAction, placeholder_cursor_after_change,
+    Ease, OpenMdApp, TableDrag, TableLayout, TableToolbarAction, Tween,
+    placeholder_cursor_after_change,
 };
 use crate::util::char_range_to_byte_range;
-use crate::virtual_list::{OVERSCAN_PX, VIRTUALIZE_MIN_BLOCKS, visible_range};
+use crate::virtual_list::{
+    VIRTUALIZE_MIN_BLOCKS, overscan_pair, render_segments, visible_range,
+};
 use egui::{Align2, Color32, FontFamily, FontId, Pos2, RichText, Ui};
 use openmd_markdown::{Block, BlockKind, CalloutKind, InlineSpan};
 use std::sync::OnceLock;
@@ -577,17 +580,28 @@ pub(crate) fn code_theme_for(
     }
 }
 
-fn highlight(app: &mut OpenMdApp, lang: &str, code: &str) -> std::sync::Arc<HlLines> {
+pub(crate) fn highlight(
+    app: &mut OpenMdApp,
+    lang: &str,
+    code: &str,
+) -> std::sync::Arc<HlLines> {
     // The key includes the theme: light and dark syntect themes produce
     // different colors for the same code, and a theme switch must not
-    // reuse stale highlights. (theme, lang, code hash, code len) —
-    // no per-frame copy of the block text (v15).
+    // reuse stale highlights. It also includes the modal
+    // pre-dim alpha (dyn6 D P2-3): under a modal the theme
+    // tokens are a dimmed copy that keeps the theme name,
+    // so code first highlighted there cached dimmed
+    // glyph colours and stayed dark after the modal
+    // closed. (theme, code theme, lang, code hash, code
+    // len, dim alpha) — no per-frame copy of the block
+    // text (v15).
     let key = (
         app.theme.name,
         app.theme.code_theme,
         lang.to_string(),
         code_hash(code),
         code.len(),
+        app.theme_dim_alpha,
     );
     if let Some(pos) = app.hl_cache.iter().position(|(k, _)| *k == key) {
         // LRU touch; Arc clone is the whole hit cost now.
@@ -700,6 +714,132 @@ fn highlight(app: &mut OpenMdApp, lang: &str, code: &str) -> std::sync::Arc<HlLi
 /// `viewport` is the ScrollArea viewport in content coordinates
 /// (`show_viewport`): `viewport.min.y` is the scroll offset.
 
+/// Hard cap on the drag-selection prediction lead (px
+/// past the pointer), R19 D-216. The dyn7 adaptive
+/// horizon (up to 42 ms, cap 56 px) cured the D-174 lag
+/// (normal peak ~0, fast median 11 px vs Typora's 37)
+/// but overshot: the painted edge led the pointer by
+/// 22-39 px while moving (Typora 0-1, it does not
+/// predict) and, on stopping without releasing, sat
+/// +13~+35 px past the endpoint for 200-300 ms while
+/// the still decay ran — 2-4 extra characters selected,
+/// then shrinking back. A lead that large is itself
+/// the visible defect, so the extension now only
+/// covers the presentation latency of the frame that
+/// sampled the pointer (~8 ms at low load): single
+/// digits of px, under one character, gone ~120 ms
+/// after the pointer stops. The lag the old lead was
+/// masking is instead kept down by not letting decay
+/// wake-ups compete with motion frames (see the
+/// repaint scheduling at the call site).
+///
+/// R20 D-216 rebalance: the 8 px cap measured lead
+/// 7 px at both probe speeds and a +5~+6 px hold
+/// overshoot decaying over 70-190 ms (Typora lead
+/// 1 px, no overshoot), while lag_peak stayed 30 px
+/// normal / ~56 px fast (Typora 6 / ~21) — the cap
+/// was buying almost no lag (lead+lag ~= one 37 px
+/// harness step only when a frame presents a whole
+/// step late) at a visible lead/overshoot price.
+/// The cap was 3.5 px in R20 (lead/overshoot ~3 px);
+/// R21 still read lead_max 3 vs Typora 1 and hold
+/// overshoot up to +3 px, so the cap went to 2.0 px;
+/// R23 then read lead_max exactly 2 x40/40 vs
+/// Typora's <=1 and a +1 px hold overshoot on
+/// 0-1/10 low-load trials (4-7/10 under parallel
+/// load), so the cap is now 1.0 px: the painted
+/// edge never passes the stopped pointer by more
+/// than Typora's own 1 px, and the still decay
+/// below starts early enough that any residual
+/// lead is gone ~95 ms after the pointer stops.
+/// The remaining lead_max 2 at a few probe steps
+/// is the caret char boundary sitting ahead of the
+/// pointer (edges 306/343/602 vs pointer
+/// 304/341/600), not prediction — the cap no
+/// longer binds there.
+/// Lag is not bought back by painting further ahead
+/// of the pointer: a frame that presents a whole
+/// step late (software-GL present under load) reads
+/// lag ~= step - lead whatever the cap, so the cap
+/// is set for lead/overshoot (Typora 1 / none) and
+/// the remaining lag_peak is that present latency,
+/// reported as the residual. The still-decay wake
+/// also no longer fires between motion steps (see
+/// `drag_predict_still_cap`), removing one competing
+/// full repaint per step.
+const DRAG_PREDICT_MAX_LEAD_PX: f32 = 1.0;
+
+/// Drag-selection prediction extension (D-174/D-216):
+/// how far past the pointer to paint the highlight
+/// edge, from the pointer's horizontal velocity
+/// (px/s) and the presentation-latency horizon. The
+/// 300-500 px/s ramp keeps slow drags (already
+/// aligned, ~370 px/s in the R18 slow probe) from
+/// gaining a visible lead. Display only.
+fn drag_predict_extend(vel_x: f32, horizon_ms: f32) -> f32 {
+    if !vel_x.is_finite() || !horizon_ms.is_finite() {
+        return 0.0;
+    }
+    let ramp = ((vel_x.abs() - 300.0) / 200.0).clamp(0.0, 1.0);
+    (vel_x.clamp(-1500.0, 1500.0) * horizon_ms / 1000.0 * ramp)
+        .clamp(-DRAG_PREDICT_MAX_LEAD_PX, DRAG_PREDICT_MAX_LEAD_PX)
+}
+
+/// Prediction horizon from the drag's frame-interval
+/// EMA (ms): roughly half a frame interval — the
+/// sample-to-present latency of the current frame,
+/// not the travel until the next step's frame (that
+/// was the dyn7 1.9x model, whose lead D-216
+/// measured). 5 ms floor for prompt frames, 11 ms
+/// cap for throttled ones (R20 rebalance: 0.45x,
+/// was 0.55x/6-14 ms — with the 3.5 px cap the
+/// horizon only shapes sub-cap speeds, where a
+/// shorter horizon keeps the lead nearer Typora's
+/// ~1 px); the px cap above binds first at fast
+/// speeds either way.
+fn drag_predict_horizon_ms(interval_ema_ms: f32) -> f32 {
+    if !interval_ema_ms.is_finite() {
+        return 5.0;
+    }
+    (interval_ema_ms * 0.45).clamp(5.0, 11.0)
+}
+
+/// Cap on the prediction lead (px past the pointer)
+/// once the pointer has been still for `still_ms`
+/// (D-216): the lead holds 70 ms, then decays
+/// linearly to zero over 25 ms, so a stopped
+/// pointer's edge is back on the pointer by ~95 ms
+/// with at most `DRAG_PREDICT_MAX_LEAD_PX` (1.0 px)
+/// of lead in between. R20 rebalance: dyn8
+/// held 100 ms then decayed over 40 ms from an 8 px
+/// cap, which measured +5~+6 px of hold overshoot
+/// for 70-190 ms against Typora's none. Holding
+/// past one 60 ms harness step was protecting
+/// against a between-steps edge retreat, but at a
+/// 3.5 px cap that retreat is sub-character and
+/// lasts at most ~25 ms before the next step,
+/// while the hold overshoot was the measured
+/// defect — so the decay now starts just past one
+/// normal step interval: starting inside it (50 ms,
+/// first rebalance attempt) put a decay wake frame
+/// and a retreat change between every pair of
+/// steps, and those retreats presented after the
+/// next step as lag_peak 38-39 px. At 70 ms no
+/// wake or retreat fires between steps at either
+/// probe speed, and a true stop still clears the
+/// overshoot by ~95 ms. (dyn7 held 90 ms then decayed
+/// over 160 ms from up to 56 px — the 200-300 ms
+/// shrink-back R19 measured.) Display only — the
+/// real selection and the release frame never see
+/// the cap.
+fn drag_predict_still_cap(still_ms: f32) -> f32 {
+    if !still_ms.is_finite() || still_ms <= 70.0 {
+        return DRAG_PREDICT_MAX_LEAD_PX;
+    }
+    (DRAG_PREDICT_MAX_LEAD_PX * (1.0 - (still_ms - 70.0) / 25.0))
+        .clamp(0.0, DRAG_PREDICT_MAX_LEAD_PX)
+}
+
 /// Font + line height `span_richtext` uses for a span, shared so
 /// recorded selection geometry matches the painted text.
 fn span_font(app: &OpenMdApp, span: &InlineSpan, size: f32, strong: bool) -> (FontId, f32) {
@@ -811,14 +951,63 @@ fn paint_doc_selection(app: &mut OpenMdApp, ui: &mut Ui) {
                 .iter()
                 .find(|s| range.start >= s.src.start && range.start <= s.src.end)
                 .map(|s| crate::docsel::segment_caret_pos(fonts, &app.text, s, range.start))
+        })
+        .or_else(|| {
+            // Caret parked in an empty paragraph between
+            // blocks (R29 Enter-Enter-Up): no text segment
+            // covers the separator, so place the caret in
+            // the gap at the empty paragraph's share of it,
+            // at the content column's left edge.
+            let prev = app
+                .sel_block_rects
+                .iter()
+                .filter(|b| b.src.end <= range.start)
+                .last();
+            let next = app
+                .sel_block_rects
+                .iter()
+                .find(|b| b.src.start >= range.start);
+            let pitch =
+                app.font_size() * app.zoom * app.line_height_mult();
+            match (prev, next) {
+                (Some(p), Some(n)) => {
+                    let sep = &app.text[p.src.end.min(app.text.len())
+                        ..n.src.start.min(app.text.len())];
+                    let total = sep.matches('\n').count().max(1) as f32;
+                    let before = app.text[p.src.end.min(range.start)
+                        ..range.start.min(app.text.len())]
+                        .matches('\n')
+                        .count() as f32;
+                    let frac = (before / total).clamp(0.0, 1.0);
+                    let y = p.rect.bottom()
+                        + (n.rect.top() - p.rect.bottom()) * frac
+                        - pitch * 0.5;
+                    Some(egui::pos2(n.rect.left() + 4.0, y.max(p.rect.bottom())))
+                }
+                (Some(p), None) => {
+                    Some(egui::pos2(p.rect.left() + 4.0, p.rect.bottom()))
+                }
+                (None, Some(n)) => Some(egui::pos2(
+                    n.rect.left() + 4.0,
+                    (n.rect.top() - pitch).max(0.0),
+                )),
+                (None, None) => None,
+            }
         });
         if let Some(pos) = pos {
-            let h = app.font_size() * app.zoom * app.line_height_mult();
-            painter.rect_filled(
-                egui::Rect::from_min_size(pos, egui::vec2(2.0, h)),
-                0.0,
-                app.theme.accent,
-            );
+            // Typora caret blink: 500/500 ms (R12 D-173).
+            let phase = ui.input(|i| i.time) % 1.0;
+            if phase < 0.5 {
+                let h = app.font_size() * app.zoom * app.line_height_mult();
+                painter.rect_filled(
+                    egui::Rect::from_min_size(pos, egui::vec2(2.0, h)),
+                    0.0,
+                    app.theme.accent,
+                );
+            }
+            let wake = if phase < 0.5 { 0.5 - phase } else { 1.0 - phase };
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wake.max(0.01)));
         }
         return;
     }
@@ -845,6 +1034,17 @@ fn paint_doc_selection(app: &mut OpenMdApp, ui: &mut Ui) {
 }
 
 pub fn render_blocks(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, viewport: egui::Rect) {
+    // R28/dyn17 C: egui labels are selectable by
+    // default, so a drag over a paragraph also built an
+    // egui label selection painting the opaque
+    // visuals.selection fill under the document
+    // overlay's alpha fill; a bare-track right-click
+    // (press elsewhere) cleared the label selection and
+    // the highlight lightened 182,215,255 ->
+    // 212,231,255 (6182 px, Typora diff 0). The document
+    // has its own selection model (doc_sel + overlay);
+    // labels in it must not keep a second one.
+    ui.style_mut().interaction.selectable_labels = false;
     if interactive {
         // Cross-block selection: pointer state machine first
         // (last frame's geometry), then record this frame's
@@ -873,22 +1073,70 @@ fn render_blocks_column(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, vie
     // on a wide window the text stays at a readable measure
     // instead of stretching edge to edge.
     // A user theme's `content_width` token restyles the measure.
-    let max_content_width = app.theme.content_width.unwrap_or(964.0);
-    let avail = ui.available_width();
-    if avail > max_content_width + 32.0 {
-        // Typora's column sits 6px left of true centre at
-        // 1400px (x212 vs 218, D-11).
-        let margin = ((avail - max_content_width) / 2.0 - 6.0).max(0.0);
-        ui.horizontal(|ui| {
-            ui.add_space(margin);
-            ui.vertical(|ui| {
-                ui.set_width(max_content_width);
-                render_blocks_inner(app, ui, interactive, viewport);
-            });
-        });
+    //
+    // Narrow windows (R12 D-168, measured): below a 1400px
+    // window the measure drops by 164px (Github 964 -> 800,
+    // text x95 at 1000px wide) and the column always keeps
+    // ~30px side padding (22 here + the central panel's 8px
+    // inset) instead of running edge to edge (x11 before).
+    let base_max = app.theme.content_width.unwrap_or(964.0);
+    let screen = ui.ctx().screen_rect().size();
+    let max_content_width = if screen.x < 1400.0 {
+        (base_max - 164.0).max(320.0)
     } else {
-        render_blocks_inner(app, ui, interactive, viewport);
+        base_max
+    };
+    let avail = ui.available_width();
+    // Typora's column sits 6px left of true centre at
+    // 1400px (x212 vs 218, D-11).
+    let target_margin = ((avail - max_content_width) / 2.0 - 6.0).max(22.0);
+    // Resize margin transition (R12 D-168): with the sidebar
+    // open, Typora's content margin glides over ~300 ms
+    // after a window resize instead of snapping. Sidebar
+    // open/close already animates via the panel width, so
+    // only a screen-size change arms this.
+    let mut margin = target_margin;
+    if interactive {
+        let resized = app
+            .last_screen_size
+            .is_some_and(|s| (s - screen).length() > 1.0);
+        if resized
+            && app.sidebar_open
+            && app.sidebar_anim.is_none()
+            && app.content_margin_shown.is_some()
+        {
+            let from = app.content_margin_shown.unwrap();
+            if (from - target_margin).abs() > 1.0 {
+                app.content_margin_anim = Some(Tween::new(
+                    from,
+                    target_margin,
+                    300.0,
+                    Ease::InOutCubic,
+                ));
+            }
+        }
+        app.last_screen_size = Some(screen);
+        if let Some(anim) = app.content_margin_anim {
+            let (value, done) = anim.value();
+            margin = value;
+            if done {
+                app.content_margin_anim = None;
+            } else {
+                crate::app::request_anim_repaint(ui.ctx());
+            }
+        }
+        app.content_margin_shown = Some(margin);
     }
+    let col_w = max_content_width
+        .min(avail - margin - 22.0)
+        .max(50.0);
+    ui.horizontal(|ui| {
+        ui.add_space(margin);
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            render_blocks_inner(app, ui, interactive, viewport);
+        });
+    });
 }
 
 fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, viewport: egui::Rect) {
@@ -908,6 +1156,7 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
     app.image_px_rect = None;
     app.image_slider_rect = None;
     app.code_block_rects.clear();
+    app.code_lang_box_rects.clear();
     let count = app.parsed.blocks.len();
     // Table toolbar rects are NOT cleared here: render_table needs
     // last frame's rects to decide hover (the toolbar is wider than
@@ -978,6 +1227,7 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
             app.body_font_family(),
         );
         let out = egui::TextEdit::multiline(&mut app.edit_buf)
+            .interactive(!crate::menus::menu_press_edge(ui.ctx()))
             .font(caret_font)
             .desired_width(f32::INFINITY)
             .desired_rows(3)
@@ -1070,11 +1320,43 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
         .copied()
         .unwrap_or(0.0)
         + app.virt_footnote_est;
-    let virtualize =
-        count > VIRTUALIZE_MIN_BLOCKS && total_est > viewport.height() * 1.5;
+    // Drag-selecting (R16 D-174): force the virtualized
+    // path even for small documents. The non-virtualized
+    // path lays out and paints every block on every frame
+    // — including the table/code/image below the fold —
+    // and a drag step pays that twice (event frame + egui
+    // settle frame) before the next step can land, which
+    // is what made the selection edge trail the pointer
+    // in bimodal bursts. Culling to the viewport (zero
+    // overscan below) cuts the per-frame shape count to
+    // what is actually on screen; the prefix sums reserve
+    // the culled height, and the measured heights recorded
+    // by the non-virtualized path keep those sums exact,
+    // so nothing visible shifts. The first frame after
+    // release renders everything again.
+    let drag_selecting = app.drag_selecting(ui.ctx());
+    let virtualize = drag_selecting
+        || (count > VIRTUALIZE_MIN_BLOCKS && total_est > viewport.height() * 1.5);
     if !virtualize {
+        let mut heights_changed = false;
         for idx in 0..count {
-            render_block_row(app, ui, idx, interactive);
+            let h = render_block_row(app, ui, idx, interactive);
+            // Record measured heights (mirroring the
+            // virtualized path) so a drag that forces
+            // culling on a small document reserves exact
+            // heights instead of estimates. The editing
+            // block is excluded: its editor height is not
+            // the rendered height the prefix sums describe.
+            if app.editing != Some(idx)
+                && idx < app.virt_heights.len()
+                && app.virt_heights[idx] != h
+            {
+                app.virt_heights[idx] = h;
+                heights_changed = true;
+            }
+        }
+        if heights_changed && app.virt_heights.len() == count {
+            app.virt_rebuild_prefix();
         }
         render_footnotes(app, ui);
         return;
@@ -1082,71 +1364,112 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
 
     // -- virtualized path -------------------------------------------------
     app.scroll_offset_y = viewport.min.y;
-    let vis_top = (viewport.min.y - OVERSCAN_PX).max(0.0);
-    let vis_bottom = viewport.max.y + OVERSCAN_PX;
-    let (mut first, mut last) = visible_range(&app.virt_prefix, vis_top, vis_bottom);
-    // The block being edited and any scroll-to target must be rendered
-    // even when they are outside the viewport, so editing and
-    // search/outline jumps keep working.
-    if let Some(e) = app.editing {
-        first = first.min(e);
-        last = last.max(e + 1);
-    }
-    if let Some(s) = app.scroll_to {
-        first = first.min(s);
-        last = last.max(s + 1);
-    }
-    let last = last.min(count);
-    let first = first.min(last);
-    // Tables outside the rendered range will not refresh their
-    // toolbar rects this frame; drop them now so a click at their
-    // old screen coordinates cannot edit an off-screen table
-    // (v19 review B-1). The editing/scroll-to blocks are inside
-    // first..last by construction above.
+    // Animation frame budget (R13 D-178, dyn2 F): the 600 px
+    // overscan more than doubles the blocks laid out per
+    // frame. A modal/word-count fade over a settled document
+    // renders just the viewport, and short wheel glides keep
+    // a frame's worth; but while the sidebar slides (every
+    // block re-wraps at the new width) or the width estimate
+    // is still throttled (`virt_width_pending`), overscan
+    // must not drop to 0: the prefix sums describe the old
+    // width, so an exactly-viewport range can render shorter
+    // than the viewport at the new width and leave a blank
+    // strip. A small overscan covers the drift.
+    let word_count_fading = app
+        .word_count_opened_at
+        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(300));
+    // Directional overscan (R14 D-178/D-174): leading-edge
+    // cover only while a scroll animation runs, none while
+    // drag-selecting — the symmetric 600 px doubled the
+    // per-frame layout and starved the animation steps.
+    // Block-local TextEdit drags count too (R16 D-174):
+    // they never set `moved`, so they used to keep the
+    // full overscan for the whole drag.
+    let (overscan_top, overscan_bottom) = overscan_pair(
+        app.sidebar_anim.is_some(),
+        app.virt_width_pending,
+        app.confirm_modal_open() || app.about_open || word_count_fading,
+        drag_selecting,
+        app.preview_scroll_anim.map(|a| a.to - a.from),
+    );
+    let vis_top = (viewport.min.y - overscan_top).max(0.0);
+    let vis_bottom = viewport.max.y + overscan_bottom;
+    let (first, last) = visible_range(&app.virt_prefix, vis_top, vis_bottom);
+    // The block being edited and any scroll-to target must be
+    // rendered even when they are outside the viewport, so
+    // editing and search/outline jumps keep working — as
+    // their own segments, not by expanding the range over
+    // every block in between (dyn2 F: a far-away editing
+    // block used to lay out the whole span each frame).
+    let segments = render_segments(first, last, count, &[app.editing, app.scroll_to]);
+    // Segment offsets from the pre-frame prefix sums: a
+    // mid-frame reparse can clear `virt_prefix`, so the loop
+    // below must not index it for the gap reservations.
+    let seg_offsets: Vec<(usize, usize, f32, f32)> = segments
+        .iter()
+        .map(|&(a, b)| {
+            (
+                a,
+                b,
+                app.virt_prefix.get(a).copied().unwrap_or(0.0),
+                app.virt_prefix.get(b).copied().unwrap_or(0.0),
+            )
+        })
+        .collect();
+    let rendered_end = segments.last().map(|seg| seg.1).unwrap_or(0);
+    // Tables outside the rendered segments will not refresh
+    // their toolbar rects this frame; drop them now so a
+    // click at their old screen coordinates cannot edit an
+    // off-screen table (v19 review B-1).
     app.table_toolbar_rects
-        .retain(|(bidx, _, _, _)| (first..last).contains(bidx));
-    if app.virt_prefix[first] > 0.0 {
-        ui.add_space(app.virt_prefix[first]);
-    }
+        .retain(|(bidx, _, _, _)| segments.iter().any(|seg| (seg.0..seg.1).contains(bidx)));
     let mut delta_above = 0.0f32;
     let mut heights_changed = false;
-    for idx in first..last {
-        let is_editing = app.editing == Some(idx);
-        let est = app.virt_heights.get(idx).copied().unwrap_or(0.0);
-        // Was this block fully above the visible top (overscan
-        // region) under the old prefix sums? Its height correction
-        // shifts everything below it, so it feeds the scroll
-        // anchor compensation.
-        let above_viewport = app
-            .virt_prefix
-            .get(idx + 1)
-            .is_some_and(|bottom| *bottom <= viewport.min.y + 0.5);
-        let kind_dbg = if virt_debug_enabled() {
-            format!("{:?}", app.parsed.blocks[idx].kind)
-        } else {
-            String::new()
-        };
-        let h = render_block_row(app, ui, idx, interactive);
-        if !is_editing {
-            // Measured height replaces the estimate; the prefix sums
-            // are rebuilt below, so the layout converges on the true
-            // geometry as blocks scroll into view.
-            if idx < app.virt_heights.len() && app.virt_heights[idx] != h {
-                app.virt_heights[idx] = h;
-                heights_changed = true;
-            }
-            if above_viewport {
-                delta_above += h - est;
-            }
-            if virt_debug_enabled() {
-                virt_debug_log(idx, &kind_dbg, est, h);
+    let mut prev_end_offset = 0.0f32;
+    for &(seg_first, seg_last, seg_top, seg_bottom) in &seg_offsets {
+        if seg_top > prev_end_offset {
+            ui.add_space(seg_top - prev_end_offset);
+        }
+        prev_end_offset = seg_bottom;
+        for idx in seg_first..seg_last {
+            let is_editing = app.editing == Some(idx);
+            let est = app.virt_heights.get(idx).copied().unwrap_or(0.0);
+            // Was this block fully above the visible top
+            // (overscan region) under the old prefix sums? Its
+            // height correction shifts everything below it, so
+            // it feeds the scroll anchor compensation.
+            let above_viewport = app
+                .virt_prefix
+                .get(idx + 1)
+                .is_some_and(|bottom| *bottom <= viewport.min.y + 0.5);
+            let kind_dbg = if virt_debug_enabled() {
+                format!("{:?}", app.parsed.blocks[idx].kind)
+            } else {
+                String::new()
+            };
+            let h = render_block_row(app, ui, idx, interactive);
+            if !is_editing {
+                // Measured height replaces the estimate; the
+                // prefix sums are rebuilt below, so the layout
+                // converges on the true geometry as blocks
+                // scroll into view.
+                if idx < app.virt_heights.len() && app.virt_heights[idx] != h {
+                    app.virt_heights[idx] = h;
+                    heights_changed = true;
+                }
+                if above_viewport {
+                    delta_above += h - est;
+                }
+                if virt_debug_enabled() {
+                    virt_debug_log(idx, &kind_dbg, est, h);
+                }
             }
         }
     }
     // Footnotes live at the very end of the document; render them only
     // when the last block is on screen.
     let mut footnote_h = 0.0;
-    if last == count && !app.parsed.footnotes.is_empty() {
+    if rendered_end == count && !segments.is_empty() && !app.parsed.footnotes.is_empty() {
         let top = ui.cursor().min.y;
         render_footnotes(app, ui);
         footnote_h = ui.cursor().min.y - top;
@@ -1173,12 +1496,17 @@ fn render_blocks_inner(app: &mut OpenMdApp, ui: &mut Ui, interactive: bool, view
         .copied()
         .unwrap_or(0.0)
         + app.virt_footnote_est;
-    let consumed = app.virt_prefix[last] + footnote_h;
+    let consumed = app.virt_prefix[rendered_end] + footnote_h;
     if total > consumed {
         ui.add_space(total - consumed);
     }
     if virt_debug_enabled() {
-        virt_frame_log(viewport, first, last, total);
+        virt_frame_log(
+            viewport,
+            segments.first().map(|seg| seg.0).unwrap_or(0),
+            rendered_end,
+            total,
+        );
     }
 }
 
@@ -1220,24 +1548,88 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
             render_table(app, ui, &block, idx, interactive);
         } else {
             // Match the rendered first-paragraph top space
-            // (D-116) so clicking into it does not jump.
-            if matches!(app.parsed.blocks[idx].kind, BlockKind::Paragraph)
+            // (D-116) so clicking into it does not jump. A
+            // pending heading/list (just typed `# ` / `- `,
+            // R12 D-150/D-170) keeps the paragraph's top
+            // space until blur, like Typora.
+            if (matches!(app.parsed.blocks[idx].kind, BlockKind::Paragraph)
+                || app.pending_block_style == Some(idx)
+                || matches!(app.parsed.blocks[idx].kind, BlockKind::List { .. }))
                 && first_paragraph_top_applies(
                     idx,
                     app.parsed.blocks[idx].source_start,
                     true,
                 )
             {
+                // A list opening the document sits ~13px
+                // lower than a paragraph in Typora (its top
+                // margin does not collapse, R12 D-170).
+                let extra = if matches!(app.parsed.blocks[idx].kind, BlockKind::List { .. }) {
+                    13.0
+                } else {
+                    0.0
+                };
                 ui.add_space(
-                    app.theme.typo.first_paragraph_top * app.font_size()
+                    (app.theme.typo.first_paragraph_top + extra) * app.font_size()
                         / 16.0
                         * app.zoom,
                 );
+            } else if app.pending_block_style != Some(idx) {
+                if let BlockKind::Heading(level) = app.parsed.blocks[idx].kind {
+                    // Mirror the rendered heading's top space
+                    // (first-block `first_heading_top`, else the
+                    // per-level margin top) so entering the
+                    // heading does not pull everything below it
+                    // up: the editor used to add none, so
+                    // Ctrl+Home into a Github H1 opening the
+                    // document shifted the content -9px and a
+                    // following wheel notch measured 129px
+                    // against the pre-click frame instead of
+                    // Typora's 120 (R24 wheel candidate; the
+                    // wheel step itself was already 120).
+                    // Pending headings keep the paragraph
+                    // geometry above (D-150).
+                    ui.add_space(heading_edit_top_space(
+                        &app.theme.typo,
+                        level,
+                        idx,
+                        app.font_size() / 16.0 * app.zoom,
+                    ));
+                }
             }
             render_editor(app, ui, idx);
         }
         let next_block = app.parsed.blocks.get(idx + 1);
-        let gap = block_gap_after(app, &app.parsed.blocks[idx].kind, next_block);
+        // Pending heading keeps the paragraph gap until blur
+        // (D-150: the line below must not move while typing).
+        // Pending list keeps the pre-R15 12px gap: its editor
+        // is 4px shorter than the rendered list, whose gap
+        // dropped to 8, so the line below stays put on
+        // click-away (D-196).
+        let gap = if table_row_gap_is_para(
+            matches!(app.parsed.blocks[idx].kind, BlockKind::Table),
+            app.editing,
+            idx,
+            app.table_trailing_para(),
+        ) {
+            // R27: the empty paragraph below the table is
+            // the last thing in the row, so the gap after
+            // the row is a paragraph's, not the table's
+            // (the table->paragraph gap is inside
+            // render_table, before the paragraph editor).
+            block_gap_after(app, &BlockKind::Paragraph, next_block)
+        } else if app.is_literal_block(idx)
+            || (app.pending_block_style == Some(idx)
+                && matches!(app.parsed.blocks[idx].kind, BlockKind::Heading(_)))
+        {
+            block_gap_after(app, &BlockKind::Paragraph, next_block)
+        } else if app.pending_block_style == Some(idx)
+            && matches!(app.parsed.blocks[idx].kind, BlockKind::List { .. })
+        {
+            12.0
+        } else {
+            block_gap_after(app, &app.parsed.blocks[idx].kind, next_block)
+        };
         ui.add_space(gap);
         // Typewriter mode: keep the block being edited centred. (The
         // editing branch returns early, so this cannot live in the
@@ -1346,17 +1738,32 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
                 }
             }
         }
-        if resp.clicked() && !app.inner_click && !app.sel_suppress_click {
+        if resp.clicked() && !app.inner_click && !app.sel_suppress_click && !crate::menus::menu_press_swallowed(ui.ctx()) {
             // Route the click: the row interact is topmost for clicks,
             // so inner widgets never see them — the image widget and its
             // hover buttons are unreachable directly. Use the press
             // position against the rects recorded while rendering:
             // a handle or the slider row owns the click (do nothing),
-            // an image toggles selection (second click edits source),
+            // an image selects its alt (double click its syntax),
             // anywhere else opens the source editor as before.
             let mut handled = false;
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                if let Some((tidx, action)) =
+                // A press that started on the code-language
+                // box floating over this row is the language
+                // input's, not this block's (dyn19 A): the
+                // box rect was recorded while the code block
+                // above rendered this frame. Routing by the
+                // press origin (not the release pos) keeps a
+                // press on the box that releases just off it
+                // from opening the block underneath, while a
+                // press that started in this block and merely
+                // releases over the box still edits it.
+                let press_pos = ui
+                    .input(|i| i.pointer.press_origin())
+                    .unwrap_or(pos);
+                if code_lang_box_owns_press(&app.code_lang_box_rects, press_pos) {
+                    handled = true;
+                } else if let Some((tidx, action)) =
                     app.table_toolbar_hit(pos, ui.ctx().cumulative_frame_nr())
                 {
                     let idx = tidx;
@@ -1427,7 +1834,7 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
                             matches!(&b.kind, BlockKind::FootnoteDef { label: l } if *l == label)
                         })
                         .unwrap_or_else(|| app.parsed.blocks.len().saturating_sub(1));
-                    app.scroll_to = Some(target);
+                    app.request_scroll_to(target);
                     handled = true;
                 } else if let Some(range) = app
                     .task_rects
@@ -1459,12 +1866,18 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
                     .find(|(bidx, rect, _)| *bidx == idx && rect.contains(pos))
                     .map(|(_, _, url)| url.clone())
                 {
-                    // Inline link (explicit or autolinked bare URL):
-                    // follow it instead of entering the source
-                    // editor. Clicks anywhere else in the block
-                    // still edit, as before.
+                    // Inline link (R13 D-161, Typora): a plain
+                    // click expands the link source inline and
+                    // raises the CTRL+click notice bar instead
+                    // of following the link; Ctrl/Cmd+click
+                    // follows it. Clicks anywhere else in the
+                    // block still edit, as before.
                     let ctx = ui.ctx().clone();
-                    app.open_link(&ctx, &url);
+                    let open_directly = ui.input(|i| {
+                        i.modifiers.ctrl || i.modifiers.command
+                    });
+                    let offset = app.hit_test_offset(ui, pos);
+                    app.click_link(&ctx, &url, idx, offset, open_directly);
                     handled = true;
                 } else if let Some(url) = app.images.retry_at(idx, pos) {
                     // Failed image's retry button (recorded while
@@ -1526,11 +1939,32 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
                     handled = true;
                 } else if let Some((url, source_start)) = app.images.image_at(idx, pos) {
                     handled = true;
-                    if app.images.is_selected(idx, &url, source_start) {
-                        app.start_editing(idx);
+                    if app.sel_click.image_double_click_for(source_start) {
+                        // Double click on this image
+                        // selects the whole syntax
+                        // (dyn22-b: Typora `2 / 69 词`,
+                        // panel 2/34). Judged by the
+                        // press tracker, not egui's
+                        // `double_clicked()` (300 ms):
+                        // Typora's pairing is time and
+                        // position only — the previous
+                        // press within 500 ms / 3 px,
+                        // whatever it hit (another image
+                        // across a 2 px boundary, a menu
+                        // covering this one), and Escape
+                        // in between does not break it.
+                        app.select_image_syntax(idx, &url, source_start);
                     } else {
-                        app.clear_pending_image_controls();
-                        app.images.select(idx, &url, source_start);
+                        // Click selects the alt text too
+                        // (dyn20 A, R31: Typora `1 / 69 词`).
+                        // A slow re-click on the already
+                        // selected image — after Esc,
+                        // which keeps the alt selection
+                        // and source line, or plain —
+                        // re-selects the alt the same
+                        // way (dyn22-b, R33); it does
+                        // not open the source editor.
+                        app.select_image_alt(idx, &url, source_start);
                     }
                 } else if let Some(offset) = table_cell_click_offset(app, &block, pos) {
                     // Table cell: open the block source editor with
@@ -1669,7 +2103,9 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
         // driven from here, not from a separate interact in the table
         // renderer.
         if matches!(block.kind, BlockKind::Table) {
-            if resp.secondary_clicked() {
+            if crate::menus::secondary_pressed_on(&resp) {
+                // Claimed: the blank-area menu must not also open.
+                app.inner_click = true;
                 if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
                     // Outside the selection, the table menu wins
                     // over the selection menu.
@@ -1680,15 +2116,30 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
                     // one, so menu actions cannot act on the
                     // previously edited block. A live selection
                     // keeps its own menu and is left alone.
+                    let mut committed_other = false;
                     if app.doc_sel_range().is_none() {
                         if let Some(new_idx) = app.retarget_block(idx) {
                             if new_idx != idx {
+                                committed_other = true;
                                 idx = new_idx;
                                 block = app.parsed.blocks[idx].clone();
                             }
                         }
                     } else {
                         app.focus_block = Some(idx);
+                    }
+                    // Bind an image menu to the cell image
+                    // actually clicked (R4-03); painted rects
+                    // are stale after a commit shifted blocks.
+                    if app.doc_sel_range().is_none() {
+                        app.sync_ctx_image_target(
+                            idx,
+                            (!committed_other).then_some(pos),
+                        );
+                    } else {
+                        // Selection menu: no stale image target.
+                        app.ctx_image_target = None;
+                        app.ctx_image_decision_block = None;
                     }
                     let key = table_inst_key(&block);
                     if let Some(layout) = app.table_layouts.get(&key) {
@@ -1698,17 +2149,22 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
                     }
                 }
             }
-            resp.context_menu(|ui| {
-                if doc_sel_context_menu(app, ui, idx) {
-                    return;
-                }
-                crate::menus::context_menu(app, ui, idx);
+            let (ctx_dy, ctx_est_h) = crate::menus::ctx_variant(app, idx, -15.0);
+            crate::menus::with_instant_menus(ui.ctx(), || {
+                crate::menus::context_popup(&resp, ctx_dy, ctx_est_h, |ui| {
+                    if doc_sel_context_menu(app, ui, idx) {
+                        return;
+                    }
+                    crate::menus::context_menu(app, ui, idx);
+                });
             });
         } else {
             // Spell right-click menu, driven from the row response
             // via the misspelled-word rects recorded while
             // rendering (the word label never sees the click).
-            if resp.secondary_clicked() {
+            if crate::menus::secondary_pressed_on(&resp) {
+                // Claimed: the blank-area menu must not also open.
+                app.inner_click = true;
                 if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
                     // Outside the selection, the spell/block menu
                     // wins over the selection menu.
@@ -1744,9 +2200,36 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
                             .find(|(r, _, _, _)| r.contains(pos))
                             .map(|(_, w, s, e)| (idx, w.clone(), *s, *e))
                     };
+                    // Capture the suggestion count now for
+                    // the spell variant's height estimate.
+                    let spell_word = app
+                        .spell_menu_target
+                        .as_ref()
+                        .map(|(_, w, _, _)| w.clone());
+                    app.spell_menu_suggestions = spell_word
+                        .map_or(0, |w| app.spell_suggest(&w).len());
+                    // Bind an image menu to the image actually
+                    // clicked — inline, quote and list images
+                    // included — syncing the selection to it
+                    // so no item acts on a previously selected
+                    // image elsewhere (R4-03). After a commit
+                    // the painted rects are stale; the
+                    // sole-image fallback reads fresh spans.
+                    if app.doc_sel_range().is_none() {
+                        app.sync_ctx_image_target(
+                            idx,
+                            (!committed_other).then_some(pos),
+                        );
+                    } else {
+                        // Selection menu: no stale image target.
+                        app.ctx_image_target = None;
+                        app.ctx_image_decision_block = None;
+                    }
                 }
             }
-            resp.context_menu(|ui| {
+            let (ctx_dy, ctx_est_h) = crate::menus::ctx_variant(app, idx, -15.0);
+            crate::menus::with_instant_menus(ui.ctx(), || {
+                crate::menus::context_popup(&resp, ctx_dy, ctx_est_h, |ui| {
                 if doc_sel_context_menu(app, ui, idx) {
                     return;
                 }
@@ -1783,6 +2266,7 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
                     app.spell_menu_target = None;
                     ui.close();
                 }
+                });
             });
         }
     }
@@ -1807,8 +2291,51 @@ fn render_block_row_inner(app: &mut OpenMdApp, ui: &mut Ui, idx: usize, interact
         );
     }
     let next_block = app.parsed.blocks.get(idx + 1);
-    ui.add_space(block_gap_after(app, &block.kind, next_block));
+    let paragraph_kind = BlockKind::Paragraph;
+    let gap_kind = if app.is_literal_block(idx) {
+        &paragraph_kind
+    } else {
+        &block.kind
+    };
+    ui.add_space(block_gap_after(app, gap_kind, next_block));
     ui.cursor().min.y - top
+}
+
+/// The gap after a table row is a paragraph's only when
+/// *this* table is the one being edited and its buffer
+/// carries the empty paragraph below it (R27). The
+/// trailing-blank state belongs to the editing session,
+/// so an unbound check changed every table's gap while
+/// any block (a heading Enter, another table) held a
+/// trailing blank paragraph (dyn16 review P2-2).
+fn table_row_gap_is_para(
+    is_table: bool,
+    editing: Option<usize>,
+    idx: usize,
+    trailing_para: bool,
+) -> bool {
+    is_table && editing == Some(idx) && trailing_para
+}
+
+/// Consume the text events an editor already applied
+/// this frame before a structural commit re-enters the
+/// just-created block later in the same frame: its
+/// editor would otherwise read the same events again
+/// and double the first character (`V` -> `VV`, and an
+/// IME commit -> the composed character twice, dyn16
+/// review P2-1). Keys (Ctrl+S in the same batch) and
+/// IME preedit stay.
+fn consume_applied_text_events(ctx: &egui::Context) {
+    ctx.input_mut(|i| {
+        i.events.retain(|ev| {
+            !matches!(
+                ev,
+                egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Ime(egui::ImeEvent::Commit(_))
+            )
+        })
+    });
 }
 
 /// Vertical gap after a top-level block (Typora Github margins,
@@ -1880,7 +2407,15 @@ fn block_gap_after(app: &OpenMdApp, kind: &BlockKind, next_block: Option<&Block>
         BlockKind::List { .. } if matches!(next, Some(BlockKind::List { .. })) => {
             app.theme.typo.list_list_gap_after * app.font_size() / 16.0 * app.zoom
         }
-        BlockKind::List { .. } | BlockKind::DefinitionList => 12.0,
+        // R15 D-185/D-196: the rendered list's bottom
+        // spacing was 4px more than Typora's — converting a
+        // paragraph with `- ` moved the line below +17
+        // (aligned) while editing, then +4 more on
+        // click-away. The pending editor keeps the old
+        // 12px gap (see the editing branch); the rendered
+        // list and the existing-list editor take 8.
+        BlockKind::List { .. } => 8.0,
+        BlockKind::DefinitionList => 12.0,
         // Quote -> hr: Typora's rule sits 17px under the quote
         // bar (R3), not 21.
         BlockKind::BlockQuote if matches!(next, Some(BlockKind::Hr)) => {
@@ -1953,6 +2488,35 @@ fn virt_frame_log(viewport: egui::Rect, first: usize, last: usize, total: f32) {
     }
 }
 
+/// Whether the marker-visibility layout needs one more
+/// frame: the widget cursor moved away from the cursor the
+/// layout was built with, the press is not being held still
+/// in the editor, and either the cursor actually changed
+/// this frame or the button is up. During a held press the
+/// layout cursor is frozen at press time, so the mismatch
+/// persists by design: held still (dyn13-b B4) or held at
+/// the end of a drag, repainting cannot settle it and must
+/// not spin. While drag-selecting, though, each motion
+/// step changes the cursor and needs its settle frame —
+/// suppressing it for the whole held press (B4 as landed)
+/// left frames driven by motion events alone, and the
+/// present lag turned into a whole-step selection lag
+/// (R25: lag_peak median 38 vs Typora 6 at normal speed,
+/// 74 fast, ~110 ms paired update beat). The release
+/// frame (button up, cursor unchanged) still repaints
+/// once and unfreezes the layout.
+fn marker_repaint_needed(
+    now: Option<&std::ops::Range<usize>>,
+    cursor_for_layout: &std::ops::Range<usize>,
+    held_still_editor_press: bool,
+    cursor_changed: bool,
+    button_down: bool,
+) -> bool {
+    now != Some(cursor_for_layout)
+        && !held_still_editor_press
+        && (cursor_changed || !button_down)
+}
+
 fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
     let block = app.parsed.blocks[idx].clone();
     // F-27: a fence typed live gains its language inside the
@@ -1995,7 +2559,10 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         // body-size source, so the editor font (caret
         // metrics) follows suit.
         let size = match &block.kind {
-            BlockKind::Heading(level) if !app.config.instant_render => {
+            BlockKind::Heading(level)
+                if !app.config.instant_render
+                    && app.pending_block_style != Some(idx) =>
+            {
                 app.theme.heading_size(*level, app.font_size())
             }
             _ => app.font_size(),
@@ -2029,14 +2596,43 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         } else {
             Color32::from_rgb(0xc4, 0xc9, 0xce)
         },
+        pending_heading: app.pending_block_style == Some(idx),
+        // One paragraph pitch (R13 D-181: +39 px at Github
+        // 16 px): the rendered row height (font metrics
+        // floor it at 27 px, above the 25.6 line height) +
+        // paragraph gap + the column's 3 px row spacing.
+        trailing_blank_pitch: app.font_size()
+            * app.zoom
+            * app.line_height_mult().max(1.6875)
+            + app.theme.typo.paragraph_gap_after * app.font_size() / 16.0 * app.zoom
+            + 3.0,
     };
-    let kind_for_layout = block.kind.clone();
+    // A literal paragraph (dyn20-c) lays out as paragraph
+    // text: its marker is visible regular text, not a
+    // heading/list/quote prefix.
+    let is_literal = app.is_literal_block(idx);
+    let kind_for_layout = if is_literal {
+        BlockKind::Paragraph
+    } else {
+        block.kind.clone()
+    };
     let ext_for_layout = app.ext;
     // F-36: instant_render on = block source at body size +
     // all inline markers; off = construct under cursor only,
     // block prefix hidden (Typora measured in R5).
     let show_all_markers = app.config.instant_render;
-    let cursor_for_layout = app.edit_cursor.clone().unwrap_or(0..0);
+    // dyn13-b: freeze marker visibility at the press-time
+    // cursor during an in-editor drag, so expanding a
+    // construct's markers mid-drag cannot shift the text
+    // under the pointer and shorten a forward drag
+    // against its reverse (see SelDrag::layout_cursor).
+    let cursor_for_layout = match &app.sel_drag {
+        Some(drag) if drag.from_editor => drag
+            .layout_cursor
+            .clone()
+            .unwrap_or_else(|| app.edit_cursor.clone().unwrap_or(0..0)),
+        _ => app.edit_cursor.clone().unwrap_or(0..0),
+    };
     // D-10: code_wrap off must not wrap in the editor
     // either (see editor_wrap_max_width).
     let no_wrap_code = code_lang.is_some() && !app.config.code_wrap;
@@ -2148,6 +2744,9 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
     } else {
         (0.0, 0.0, 0, 0, 0, 0.0, None, 0.0)
     };
+    // Reserved slot under the glyphs for the drag
+    // prediction highlight (D-174, filled below).
+    let predict_slot = ui.painter().add(egui::Shape::Noop);
     let frame_out = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -2188,7 +2787,26 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
             // galley (content pitch + 1px fence lines)
             // drives the height instead.
             let editor_rows = if code_lang.is_some() { 1 } else { rows };
+            // Heading editor bottom margin: not a constant
+            // (see heading_edit_bottom_margin). Instant
+            // rendering keeps the old -7: the heading
+            // shrinks to body-size source there, so the
+            // sentinel movement is the mode's own, not a
+            // margin residual.
+            let heading_bottom = if matches!(block.kind, BlockKind::Heading(_))
+                && app.pending_block_style != Some(idx)
+                && !app.config.instant_render
+            {
+                heading_edit_bottom_margin(
+                    font.size,
+                    ui.fonts(|f| f.row_height(&font)),
+                    ui.spacing().interact_size.y,
+                )
+            } else {
+                -7
+            };
             let editor = egui::TextEdit::multiline(&mut app.edit_buf)
+                .interactive(!crate::menus::menu_press_edge(ui.ctx()))
                 // Stable id (F-15): the auto id shifted when
                 // the find bar closed, so the editor that
                 // Esc-from-find landed in lost its focus and
@@ -2207,15 +2825,99 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                 // last row's pitch padding already covers the
                 // space the rendered block leaves below its
                 // last item, so the next block does not move.
+                // Prose margin vertical is 0, not egui's
+                // default 2: the 2+2 made every prose editor
+                // 4 px taller than the rendered block (ink
+                // +2, line below +4 on click-into-block and
+                // on `# ` conversion, R13 D-150), where
+                // Typora's active line sits exactly on the
+                // rendered line. The list bottom margin
+                // absorbs the same 4 px so a `- ` conversion
+                // still moves the line below by Typora's
+                // +17, not +21 (R13 D-170/D-185).
+                // Per-kind click-into measurement (dyn2-G,
+                // Github 16px, ink/sentinel-below deltas):
+                // paragraph -1/0, quote 0/0 keep (4,0);
+                // existing list -1/-4 (bottom -10 was tuned
+                // for the pending conversion, not for
+                // clicking an existing list) and footnote
+                // +1/+4 get per-kind compensation below,
+                // pending conversions keep the R13 margins;
+                // heading -1/+10 is handled at the rule
+                // below plus its margin; non-inline blocks
+                // were never part of the R13 prose
+                // calibration, so they keep egui's default
+                // (4,2) instead of inheriting the prose -4
+                // (html then compensates to 0/0 below;
+                // math/yaml source expansion pushes the
+                // sentinel +28/+26 regardless — inherent
+                // to showing fences/front-matter rows, not
+                // a margin effect).
                 .margin(if code_lang.is_some() {
                     egui::Margin::ZERO
+                } else if is_literal {
+                    // Literal paragraph: paragraph margin.
+                    egui::Margin::symmetric(4, 0)
                 } else if matches!(block.kind, BlockKind::List { .. }) {
+                    if app.pending_block_style == Some(idx) {
+                        egui::Margin {
+                            left: 4,
+                            right: 4,
+                            top: 4,
+                            bottom: -10,
+                        }
+                    } else {
+                        // Existing list: ink -1, sentinel -4
+                        // measured; top +1 / bottom +3.
+                        egui::Margin {
+                            left: 4,
+                            right: 4,
+                            top: 5,
+                            bottom: -7,
+                        }
+                    }
+                } else if matches!(block.kind, BlockKind::FootnoteDef { .. }) {
+                    // Ink +1, sentinel +4 measured.
                     egui::Margin {
                         left: 4,
                         right: 4,
-                        top: 4,
-                        bottom: -6,
+                        top: -1,
+                        bottom: -3,
                     }
+                } else if matches!(block.kind, BlockKind::Heading(_))
+                    && app.pending_block_style != Some(idx)
+                {
+                    // Bottom absorbs the editor-vs-rendered
+                    // height residual (see
+                    // heading_edit_bottom_margin): the old
+                    // constant -7 (dyn13-c) was only right
+                    // for a Github first-block H1 at 16px
+                    // (sentinel 0; mid-document H2 -1, H6
+                    // -4, Night H1 +6, Whitey H2 -17 in the
+                    // dyn13-c review measurement).
+                    egui::Margin {
+                        left: 4,
+                        right: 4,
+                        top: 0,
+                        bottom: heading_bottom,
+                    }
+                } else if matches!(block.kind, BlockKind::Html) {
+                    // Ink -1 / sentinel -3 at (4,2) measured.
+                    egui::Margin {
+                        left: 4,
+                        right: 4,
+                        top: 3,
+                        bottom: 4,
+                    }
+                } else if matches!(
+                    block.kind,
+                    BlockKind::Paragraph
+                        | BlockKind::BlockQuote
+                        | BlockKind::Heading(_)
+                ) {
+                    // Paragraph/quote, and the pending
+                    // heading (R13 conversion geometry).
+                    egui::Margin::symmetric(4, 0)
                 } else {
                     egui::Margin::symmetric(4, 2)
                 })
@@ -2250,7 +2952,7 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                         let thumb_w = (viewport_w * viewport_w / content_w)
                             .clamp(24.0, bar.width());
                         let track = (bar.width() - thumb_w).max(1.0);
-                        if pressed && bar.contains(pos) {
+                        if pressed && bar.contains(pos) && !crate::menus::menu_press_swallowed(ui.ctx()) {
                             let thumb_left = bar.left()
                                 + track * (app.code_hscroll_offset / max_off);
                             let grab = pos.x - thumb_left;
@@ -2357,14 +3059,34 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                 egui::Id::new(("code-lang-box", idx)),
             ));
             // Boxed input look (R5 D-43): Typora's label is a
-            // white bordered box with centred text; the old
-            // panel_alt fill had no border and read as plain
-            // text pressed against the next block.
+            // bordered box with centred text on the 248
+            // `panel_alt` face (R20 btn20 hover/press;
+            // the pre-R5 panel_alt fill had no border and
+            // read as plain text against the next block).
+            // Register for the press routing (selection
+            // drag exclusion + commit scroll pin, D-199)
+            // and paint Typora's blue focus border in the
+            // press frame itself (D-169 first change).
+            app.code_lang_box_rects.push((idx, bar));
+            // Press must have started on the box (R4-09):
+            // dragging over it with the button held from
+            // elsewhere is not a press on the language bar.
+            let pressed_on = ui.input(|i| {
+                i.pointer.primary_down()
+                    && i.pointer
+                        .press_origin()
+                        .is_some_and(|p| bar.contains(p))
+            });
+            let border = if pressed_on {
+                ui.style().visuals.selection.stroke.color
+            } else {
+                app.theme.border
+            };
             painter.rect(
                 bar,
                 2.0,
-                app.theme.bg,
-                egui::Stroke::new(1.0_f32, app.theme.border),
+                code_lang_box_face(&app.theme),
+                egui::Stroke::new(1.0_f32, border),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -2376,8 +3098,18 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
             );
         }
     }
-    if matches!(block.kind, BlockKind::Heading(1 | 2)) && !app.config.instant_render {
-        ui.separator();
+    if let BlockKind::Heading(level) = block.kind {
+        if !app.config.instant_render && app.pending_block_style != Some(idx) {
+            // Mirror the rendered heading's rule for this
+            // theme/level (dyn13-c review): the editor used
+            // to draw the Github Full rule under every
+            // H1/H2, so Night/Pixyll/Whitey H1 and
+            // Newsprint H2 gained a rule (and 5px) on
+            // click-in that the rendered heading does not
+            // have, and Whitey H2 lost its 14px Text rule
+            // for a 5px Full one (sentinel -17).
+            draw_heading_rule(app, ui, level);
+        }
     }
     // F-39: the active block gets spell wavy underlines too
     // (previously only non-active rendered blocks did, so
@@ -2457,6 +3189,9 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                     &app.prev_edit_buf.clone(),
                     &app.edit_buf.clone(),
                     primary_byte,
+                    app.code_dragout_scope
+                        || app.code_empty_content_scope.as_deref()
+                            == Some(app.prev_edit_buf.as_str()),
                 )
             };
             if let Some((text, cursor)) = fence_fix.or_else(|| {
@@ -2498,6 +3233,24 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         // in, with that block's rendering and Enter rules.
         if let Some(byte) = cursor_byte {
             if app.maybe_commit_structural_edit(byte) {
+                // R14 D-192: the block loop keeps going this
+                // frame and reaches the just-created block
+                // (when content follows it, the frame-start
+                // block count still covers its index), so
+                // its editor renders a second time in the
+                // same frame with `edit_just_started` set.
+                // The buffered-typing path below would then
+                // re-insert this frame's text events — which
+                // this editor already applied — into the new
+                // block: Enter mid-document then typing X
+                // landed as "XX" (only the first character,
+                // only with following content; at the
+                // document end the loop never reaches the
+                // new block that frame). Consume the applied
+                // text events so the re-entered editor sees
+                // a clean frame; keys (Ctrl+S in the same
+                // batch) stay.
+                consume_applied_text_events(ui.ctx());
                 return;
             }
         }
@@ -2545,6 +3298,9 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                     &prev_buf,
                     &app.edit_buf.clone(),
                     Some(byte + typed.len()),
+                    app.code_dragout_scope
+                        || app.code_empty_content_scope.as_deref()
+                            == Some(prev_buf.as_str()),
                 ) {
                     Some((text, cursor)) => (Some(text), Some(cursor)),
                     None => (None, None),
@@ -2610,11 +3366,51 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                 char_range_to_byte_range(&app.edit_buf, range.start, range.end);
             s..e
         });
-        if now.as_ref() != Some(&cursor_for_layout) {
+        // The suppression covers only a press held still
+        // in the editor (dyn13-b B4): with the layout
+        // cursor frozen at press time, a click held still
+        // keeps `now != cursor_for_layout` on every frame,
+        // and the old distance-gated check requested a
+        // repaint each one — a self-sustaining spin for as
+        // long as the button stayed down. B4 as landed
+        // suppressed the whole held press, drag included,
+        // so no settle frame was ever requested while
+        // drag-selecting and the selection edge fell a
+        // whole motion step behind (R25 regression:
+        // lag_peak median 38/74 px, ~110 ms paired beat).
+        // Now a drag step that actually moved the cursor
+        // requests its settle frame again; holding the
+        // finished selection still (cursor unchanged,
+        // button down) does not spin, and the release
+        // frame (button up) repaints once and unfreezes.
+        // `app.edit_cursor` still holds last frame's
+        // cursor here — it is updated below.
+        let (button_down, held_still_editor_press) = ui.input(|i| {
+            let down = i.pointer.button_down(egui::PointerButton::Primary);
+            let still = down
+                && app.sel_drag.as_ref().is_some_and(|drag| {
+                    drag.from_editor
+                        && !drag.moved
+                        && i.pointer.latest_pos().is_some_and(|pos| {
+                            pos.distance(drag.press_pos) <= 4.0
+                        })
+                });
+            (down, still)
+        });
+        let cursor_changed = now.as_ref() != app.edit_cursor.as_ref();
+        if marker_repaint_needed(
+            now.as_ref(),
+            &cursor_for_layout,
+            held_still_editor_press,
+            cursor_changed,
+            button_down,
+        ) {
             ui.ctx().request_repaint();
         }
     }
-    if app.pending_edit_cursor.is_none() {
+    if app.pending_edit_cursor.is_none()
+        && !crate::menus::menu_press_swallowed(ui.ctx())
+    {
         app.edit_cursor = out.cursor_range.map(|r| {
         let range = r.as_sorted_char_range();
             let (s, e) = char_range_to_byte_range(&app.edit_buf, range.start, range.end);
@@ -2622,16 +3418,245 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         });
     }
     // Record the selection's screen rect for the floating toolbar.
-    app.edit_selection_rect = out.cursor_range.and_then(|r| {
-        let range = r.as_sorted_char_range();
-        if range.start >= range.end {
-            return None;
+    if !crate::menus::menu_press_swallowed(ui.ctx()) {
+        app.edit_selection_rect = out.cursor_range.and_then(|r| {
+            let range = r.as_sorted_char_range();
+            if range.start >= range.end {
+                return None;
+            }
+            let a = out.galley.pos_from_cursor(egui::text::CCursor::new(range.start));
+            let b = out.galley.pos_from_cursor(egui::text::CCursor::new(range.end));
+            let rect = a.union(b).translate(out.galley_pos.to_vec2());
+            Some(rect)
+        });
+    }
+    // Drag-selection prediction (R17 D-174): a motion
+    // step's selection only becomes visible after the
+    // event frame paints, and egui then paints a settle
+    // frame before the next step can land, so at a fast
+    // drag the highlight edge trails the pointer by up
+    // to two steps. Paint the highlight extended to
+    // where the pointer is heading (velocity x an
+    // adaptive horizon, capped; see
+    // `drag_predict_extend`), in the reserved slot
+    // under the glyphs.
+    // Display only: the real selection, copy content
+    // and the release frame are untouched, and the
+    // extension is capped at the row's text end.
+    if app.drag_selecting(ui.ctx()) {
+        if let Some(range) = out.cursor_range {
+            let sorted = range.as_sorted_char_range();
+            if sorted.start < sorted.end {
+                let (pos, vel, now) = ui.input(|i| {
+                    (i.pointer.latest_pos(), i.pointer.velocity(), i.time)
+                });
+                if let Some(pos) = pos {
+                    let primary = out
+                        .galley
+                        .pos_from_cursor(range.primary)
+                        .translate(out.galley_pos.to_vec2());
+                    // The primary cursor's row, with its
+                    // text bounds (glyph extents, not the
+                    // wrap width).
+                    let row = out.galley.rows.iter().find_map(|r| {
+                        let rect = r.rect().translate(out.galley_pos.to_vec2());
+                        if pos.y < rect.top() - 4.0
+                            || pos.y > rect.bottom() + 4.0
+                            || (primary.center().y - rect.center().y).abs()
+                                >= rect.height()
+                        {
+                            return None;
+                        }
+                        let text_left = r
+                            .glyphs
+                            .iter()
+                            .find(|g| !g.chr.is_whitespace())
+                            .map(|g| g.pos.x + out.galley_pos.x)
+                            .unwrap_or(rect.left());
+                        let text_right = r
+                            .glyphs
+                            .iter()
+                            .filter(|g| !g.chr.is_whitespace())
+                            .map(|g| g.max_x() + out.galley_pos.x)
+                            .fold(rect.left(), f32::max);
+                        Some((rect, text_left, text_right))
+                    });
+                    if let Some((row, text_left, text_right)) = row {
+                        let rightward = range.primary.index >= range.secondary.index;
+                        // Frame-interval EMA for the
+                        // adaptive horizon: intervals are
+                        // capped so the idle gap before a
+                        // slow step does not inflate it,
+                        // and the EMA starts at a prompt
+                        // frame's cadence so a fresh drag
+                        // does not lead until throttling
+                        // is actually measured.
+                        let mut interval_ema = 12.0_f32;
+                        // Last time the pointer actually
+                        // moved (row/direction changes count
+                        // as movement): drives the still
+                        // decay below.
+                        let mut last_move = now;
+                        if let Some((
+                            prev_right,
+                            _,
+                            prev_pos,
+                            prev_top,
+                            prev_time,
+                            prev_ema,
+                            prev_move,
+                        )) = app.drag_predict
+                        {
+                            interval_ema = prev_ema;
+                            let interval_ms =
+                                ((now - prev_time) * 1000.0) as f32;
+                            if (1.0..=100.0).contains(&interval_ms) {
+                                interval_ema = prev_ema * 0.65
+                                    + interval_ms.min(25.0) * 0.35;
+                            }
+                            if (pos.x - prev_pos).abs() < 0.5
+                                && prev_right == rightward
+                                && (prev_top - row.top()).abs() < 1.0
+                            {
+                                last_move = prev_move;
+                            }
+                        }
+                        let still_ms = ((now - last_move) * 1000.0) as f32;
+                        let extend = drag_predict_extend(
+                            vel.x,
+                            drag_predict_horizon_ms(interval_ema),
+                        );
+                        let mut pred_x = pos.x + extend;
+                        // Monotonic edge while the pointer
+                        // keeps moving the same way: egui's
+                        // settle frame recomputes velocity
+                        // from a decaying history and would
+                        // otherwise pull the edge back. The
+                        // pin releases once the pointer has
+                        // been still 70 ms (R20 D-216, with
+                        // the still cap below): past one
+                        // normal step interval the velocity
+                        // decay is real stopping, and
+                        // pinning the peak edge beyond that
+                        // was the hold overshoot Typora does
+                        // not have. Releasing inside the
+                        // step interval (35 ms, first
+                        // attempt) made the edge retreat
+                        // between steps and those retreat
+                        // changes presented after the next
+                        // step as lag_peak 38-39 px.
+                        if still_ms <= 70.0 {
+                            if let Some((
+                                prev_right,
+                                prev_edge,
+                                prev_pos,
+                                prev_top,
+                                _,
+                                _,
+                                _,
+                            )) = app.drag_predict
+                            {
+                                if prev_right == rightward
+                                    && (prev_top - row.top()).abs() < 1.0
+                                    && ((rightward && pos.x >= prev_pos - 2.0)
+                                        || (!rightward
+                                            && pos.x <= prev_pos + 2.0))
+                                {
+                                    pred_x = if rightward {
+                                        pred_x.max(prev_edge)
+                                    } else {
+                                        pred_x.min(prev_edge)
+                                    };
+                                }
+                            }
+                        }
+                        // Still decay (dyn7 review P2):
+                        // once the pointer stops, the held
+                        // lead falls back onto it instead
+                        // of painting past a stationary
+                        // pointer until release.
+                        let cap = drag_predict_still_cap(still_ms);
+                        pred_x = if rightward {
+                            pred_x.min(pos.x + cap)
+                        } else {
+                            pred_x.max(pos.x - cap)
+                        };
+                        let rect = if rightward {
+                            let x0 = primary.left();
+                            let x1 = pred_x.min(text_right);
+                            (x1 > x0 + 1.0).then(|| {
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x0, primary.top()),
+                                    egui::pos2(x1, primary.bottom()),
+                                )
+                            })
+                        } else {
+                            let x1 = primary.right();
+                            let x0 = pred_x.max(text_left);
+                            (x0 < x1 - 1.0).then(|| {
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x0, primary.top()),
+                                    egui::pos2(x1, primary.bottom()),
+                                )
+                            })
+                        };
+                        // Record state even when the
+                        // extension paints nothing (real
+                        // edge already past it), so the
+                        // interval EMA stays continuous.
+                        app.drag_predict = Some((
+                            rightward,
+                            if rightward {
+                                pred_x.min(text_right)
+                            } else {
+                                pred_x.max(text_left)
+                            },
+                            pos.x,
+                            row.top(),
+                            now,
+                            interval_ema,
+                            last_move,
+                        ));
+                        // Keep frames coming while a held
+                        // lead still has to decay: a stopped
+                        // pointer produces no motion frames
+                        // of its own, and gating the wake on
+                        // a settle frame arriving after 45 ms
+                        // still left the lead hanging ~500 ms
+                        // when no such frame came (measured).
+                        // The wake is timed to the decay
+                        // start (70 ms still, D-216 R20
+                        // rebalance), not a flat 16 ms
+                        // cadence painting extra full
+                        // frames between motion steps;
+                        // eframe drops repaint requests more
+                        // than a pass old, so it only lands
+                        // if no motion frame supersedes it.
+                        // Once decaying it repeats every
+                        // 8 ms until the lead is gone.
+                        if (pred_x - pos.x).abs() > 0.5 {
+                            let delay_ms = (74.0 - still_ms).clamp(8.0, 74.0);
+                            ui.ctx().request_repaint_after(
+                                std::time::Duration::from_millis(delay_ms as u64),
+                            );
+                        }
+                        if let Some(rect) = rect {
+                            ui.painter().set(
+                                predict_slot,
+                                egui::Shape::rect_filled(
+                                    rect,
+                                    0.0,
+                                    app.theme.selection,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
         }
-        let a = out.galley.pos_from_cursor(egui::text::CCursor::new(range.start));
-        let b = out.galley.pos_from_cursor(egui::text::CCursor::new(range.end));
-        let rect = a.union(b).translate(out.galley_pos.to_vec2());
-        Some(rect)
-    });
+    } else {
+        app.drag_predict = None;
+    }
     // Typing that already landed in this first editor frame
     // (placeholder -> block switch: focus carries over and the
     // next characters arrive before this code runs) makes the
@@ -2674,6 +3699,61 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         }
     }
     if out.response.lost_focus() {
+        // A press that dismissed a menu surrendered the
+        // editor's focus (press-elsewhere); the session
+        // and caret stay, focus comes back.
+        if crate::menus::menu_press_swallowed(ui.ctx()) {
+            out.response.request_focus();
+            return;
+        }
+        // A press on the scrollbar strip (either button:
+        // track page, handle drag, bare-track right-click)
+        // likewise leaves the session untouched in Typora
+        // (R27/dyn16 B); committing here exited the editor
+        // and reflowed the text on a track right-click.
+        if crate::menus::sbar_strip_pressed(ui.ctx()) {
+            out.response.request_focus();
+            return;
+        }
+        // R14 D-194 (editor-selection form): pressing the
+        // status-bar word-count cluster (or its card)
+        // surrendered the editor's focus and the commit
+        // below dropped the selection before the panel
+        // could show it. Typora keeps the selection; keep
+        // the session and take focus back — the cluster's
+        // click still fires on release.
+        {
+            // Require a held press that started on the
+            // cluster/card: a parked mouse over the cluster
+            // must not steal focus back from a newly opened
+            // input (Ctrl+P / Ctrl+F / Settings).
+            let screen = ui.ctx().screen_rect();
+            let (primary_down, press_origin, pressed_pos) = ui.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.press_origin(),
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        } => Some(*pos),
+                        _ => None,
+                    }),
+                )
+            });
+            if crate::app::status_cluster_press(
+                screen,
+                primary_down,
+                press_origin,
+                pressed_pos,
+                app.word_count_open,
+            ) {
+                out.response.request_focus();
+                return;
+            }
+        }
         // F-28: this editor session started this very frame
         // (blank-area click above/below while another edit was
         // open: the click surrendered the old editor's focus,
@@ -2700,8 +3780,9 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
         // handle_shortcuts before rendering, so focus is never
         // lost to it. If an Escape still lands here (a path
         // that skipped handle_shortcuts), it must open/close
-        // completion or cancel — never commit — and focus goes
-        // back to the editor when the popup opens.
+        // completion or leave the editor committing the buffer
+        // (escape_edit) — never roll the edit back — and focus
+        // goes back to the editor when the popup opens.
         if !app.ime_composing && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if app.completion.is_some() {
                 // Just opened this frame (handle_shortcuts) or
@@ -2711,7 +3792,7 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                 return;
             }
             if app.word_count_open {
-                app.word_count_open = false;
+                app.close_word_count_panel();
                 out.response.request_focus();
                 return;
             }
@@ -2719,10 +3800,27 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                 out.response.request_focus();
                 return;
             }
-            app.cancel_edit();
+            app.escape_edit();
             return;
         }
         app.completion = None;
+        // Pressing the code-language box commits the code
+        // editor and focuses the label input; egui then
+        // scrolled to that input and the document jumped
+        // (R14 D-199, title out of view). Pin the scroll
+        // offset across the transition frames.
+        let press_on_lang_box = ui.input(|i| {
+            i.pointer.primary_down()
+                && i.pointer.press_origin().is_some_and(|pos| {
+                    app.code_lang_box_rects
+                        .iter()
+                        .any(|(_, r)| r.contains(pos))
+                })
+        });
+        if press_on_lang_box {
+            app.preview_scroll_pin = Some((app.doc_scroll_y, 3));
+            app.inner_click = true;
+        }
         app.commit_edit();
         return;
     }
@@ -2770,6 +3868,7 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
             if let Some(comp) = app.completion.clone() {
                 let mut clicked: Option<usize> = None;
                 egui::Area::new(egui::Id::new("openmd-completion"))
+                    .fade_in(false)
                     .order(egui::Order::Foreground)
                     .fixed_pos(egui::pos2(
                         out.response.rect.min.x,
@@ -2808,7 +3907,7 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
                                             egui::FontId::new(13.0, egui::FontFamily::Proportional),
                                             app.theme.text,
                                         );
-                                        if resp.clicked() {
+                                        if resp.clicked() && !crate::menus::menu_press_swallowed(ui.ctx()) {
                                             clicked = Some(i);
                                         }
                                     }
@@ -2824,14 +3923,15 @@ fn render_editor(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
     }
     // While an IME composition is active, Escape cancels the
     // composition and Enter confirms a candidate — neither may
-    // cancel/commit the block edit. Otherwise Escape first tries
-    // to open emoji/math completion (Typora), and only cancels
-    // the edit when there is nothing to complete.
+    // leave/commit the block edit. Otherwise Escape first tries
+    // to open emoji/math completion (Typora), and only leaves
+    // the editor (committing, escape_edit) when there is
+    // nothing to complete.
     if !app.ime_composing && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         if app.try_open_completion() {
             return;
         }
-        app.cancel_edit();
+        app.escape_edit();
         return;
     }
     // Enter semantics (heading -> new paragraph, list/quote
@@ -2935,6 +4035,40 @@ fn render_block(
     top_level: bool,
 ) {
     let theme = app.theme.clone();
+    // Literal paragraph (dyn20-c): the block source parses
+    // as heading/list/quote, but Typora's conversion-undo
+    // left it as paragraph text (`# Alpha` at body size).
+    // Render a paragraph clone whose spans come from the
+    // marker-escaped source, offsets shifted back.
+    let literal_owned;
+    let block = if top_level && app.is_literal_block(idx) {
+        let mut clone = block.clone();
+        clone.kind = BlockKind::Paragraph;
+        clone.children.clear();
+        clone.items.clear();
+        let escaped = {
+            let src = &block.source;
+            let digits = src.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 && matches!(src.as_bytes().get(digits), Some(b'.') | Some(b')')) {
+                format!("{}\\{}", &src[..digits], &src[digits..])
+            } else {
+                format!("\\{src}")
+            }
+        };
+        clone.spans = openmd_markdown::parse_inline_fragment(&escaped, &app.ext)
+            .into_iter()
+            .map(|mut sp| {
+                sp.source_start =
+                    (sp.source_start + block.source_start).saturating_sub(1);
+                sp.source_end = (sp.source_end + block.source_start).saturating_sub(1);
+                sp
+            })
+            .collect();
+        literal_owned = clone;
+        &literal_owned
+    } else {
+        block
+    };
     match &block.kind {
         BlockKind::Heading(level) => {
             let level = *level;
@@ -2992,50 +4126,7 @@ fn render_block(
             let bold = typo.heading_bold[li];
             render_aligned_spans_styled(app, ui, &hblock, size, bold, 1.25, color);
             app.theme.font_family = saved_family;
-            match typo.heading_rule[li] {
-                crate::theme::HeadingRule::Full => {
-                    // Lane E's measured rule geometry (4px above
-                    // the line, 1px below) and Github colour
-                    // #EEEEEE; dark themes use the quote bar,
-                    // other light themes their border token.
-                    ui.add_space(4.0);
-                    let rect = ui.available_rect_before_wrap();
-                    let y = rect.top();
-                    let rule_color = if theme.dark {
-                        theme.quote_bar
-                    } else if theme.name == "Github" {
-                        Color32::from_rgb(0xee, 0xee, 0xee)
-                    } else {
-                        theme.border
-                    };
-                    ui.painter().line_segment(
-                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                        egui::Stroke::new(1.0_f32, rule_color),
-                    );
-                    ui.add_space(1.0);
-                }
-                crate::theme::HeadingRule::Text => {
-                    // Whitey H2: a short centred rule (100px at
-                    // a 16px body, heading colour) under the
-                    // heading, not a full text-width hairline
-                    // (R3: x644-743, #2F2F2F).
-                    let avail = ui.available_width();
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(avail, 14.0),
-                        egui::Sense::hover(),
-                    );
-                    let cx = rect.center().x;
-                    let half = 50.0 * app.font_size() / 16.0 * app.zoom;
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(cx - half, rect.top() + 10.0),
-                            egui::pos2(cx + half, rect.top() + 10.0),
-                        ],
-                        egui::Stroke::new(1.0_f32, theme.heading),
-                    );
-                }
-                crate::theme::HeadingRule::None => {}
-            }
+            draw_heading_rule(app, ui, level);
         }
         BlockKind::Paragraph => {
             // R5 D-116: a paragraph opening the document keeps
@@ -3156,6 +4247,17 @@ fn render_block(
             );
         }
         BlockKind::List { ordered, start } => {
+            // First-block list top margin (R12 D-170):
+            // Typora's list opening a document sits 17px
+            // below where a paragraph would start; ours
+            // collapsed to the column padding.
+            if first_paragraph_top_applies(idx, block.source_start, top_level) {
+                ui.add_space(
+                    (theme.typo.first_paragraph_top + 13.0) * app.font_size()
+                        / 16.0
+                        * app.zoom,
+                );
+            }
             render_list(app, ui, block, *ordered, *start, 0, interactive, idx);
         }
         BlockKind::DefinitionList => {
@@ -3376,11 +4478,11 @@ fn render_block(
                             .strong()
                             .family(crate::cjk_fonts::bold_family_of(&app.body_font_family()));
                     }
-                    if ui.link(rt).clicked() {
+                    if ui.link(rt).clicked() && !crate::menus::menu_press_swallowed(ui.ctx()) {
                         app.inner_click = true;
                         let map = app.parsed.source_map();
                         if let Some(bi) = map.block_index_at_offset(h.source_start) {
-                            app.scroll_to = Some(bi);
+                            app.request_scroll_to(bi);
                         }
                     }
                     },
@@ -4224,10 +5326,30 @@ fn render_span_widgets_styled(
                             ui.label(RichText::new(url.as_str()).small());
                         });
                 }
-                if resp.clicked() {
+                if resp.clicked() && !crate::menus::menu_press_swallowed(ui.ctx()) {
                     app.inner_click = true;
                     let ctx = ui.ctx().clone();
-                    app.open_link(&ctx, url);
+                    // Same plain-click semantics as the row
+                    // route (R13 D-161) in Preview; in Split
+                    // click_link follows the link instead of
+                    // expanding source into an editor the
+                    // non-interactive pane never paints.
+                    // Without a block index, follow it too.
+                    let open_directly = ui.input(|i| {
+                        i.modifiers.ctrl || i.modifiers.command
+                    });
+                    match block_idx {
+                        Some(bi) if !open_directly => {
+                            app.click_link(
+                                &ctx,
+                                url,
+                                bi,
+                                Some(span.source_start + 1),
+                                false,
+                            );
+                        }
+                        _ => app.open_link(&ctx, url),
+                    }
                 }
             }
             continue;
@@ -5204,6 +6326,7 @@ fn render_image(
         }
         if let Some((_, _, buf)) = &mut app.image_src_edit {
             let resp = egui::TextEdit::singleline(buf)
+                .interactive(!crate::menus::menu_press_edge(ui.ctx()))
                 .id(egui::Id::new(("openmd-image-src", source_start)))
                 .font(FontId::monospace(13.0))
                 .desired_width((ui.available_width() - 16.0).clamp(160.0, 720.0))
@@ -5228,6 +6351,7 @@ fn render_image(
             {
                 app.commit_image_src_edit();
             } else if resp.lost_focus()
+                && !crate::menus::menu_press_swallowed(ui.ctx())
                 && !ui.input(|i| i.key_pressed(egui::Key::Escape))
             {
                 app.commit_image_src_edit();
@@ -5244,10 +6368,16 @@ fn render_image(
         app.image_px_rect = None;
     }
 
-    match app
-        .images
-        .texture_for(ui.ctx(), doc_dir.as_deref(), root_url.as_deref(), &img.url)
-    {
+    // Drag-time quarter-res image twin on software
+    // GL (D-216, see `CachedImage::low_frames`).
+    let drag_low = crate::app::software_gl() && app.drag_selecting(ui.ctx());
+    match app.images.texture_for(
+        ui.ctx(),
+        doc_dir.as_deref(),
+        root_url.as_deref(),
+        &img.url,
+        drag_low,
+    ) {
         ImageState::Ready { tex, natural } => {
             // Layout by natural size; texture may be 2x (SVG HiDPI).
             let mut size = natural;
@@ -5298,6 +6428,7 @@ fn render_image(
             if interactive
                 && app.view == crate::app::ViewMode::Split
                 && resp.clicked()
+                && !crate::menus::menu_press_swallowed(ui.ctx())
             {
                 if let Some(bi) = block_idx {
                     if app.images.is_selected(bi, &img.url, source_start) {
@@ -5388,7 +6519,7 @@ fn render_image(
                 if let Some(bi) = block_idx {
                     app.images.record_retry_rect(bi, &img.url, btn.rect);
                 }
-                if btn.clicked() {
+                if btn.clicked() && !crate::menus::menu_press_swallowed(ui.ctx()) {
                     let doc_dir = app.doc_dir();
                     let root_url = app.parsed.front_matter.root_url.clone();
                     app.images
@@ -5485,10 +6616,21 @@ fn code_click_byte_clamp(source: &str, byte: usize) -> usize {
 /// fence, indented code) is left to the normal path.
 /// Works inside a container block's buffer too (list /
 /// quote child), where the fences are indented/prefixed.
+/// The math closing delimiter (`$$` on its own line) gets
+/// the same protection (B1: empty `$$\n$$` typed into
+/// `$$\nZ$$`). `verbatim_scope` (Ctrl+A / drag-out selected
+/// the empty content) additionally covers a lone fence
+/// line (` ```python ` / `$$` with no content or closing
+/// fence yet): typing there gains a content line and the
+/// closing fence instead of splicing into the language
+/// tag. Without the scope that spot is where a language
+/// tag is typed while creating a fence, so it is left
+/// alone.
 fn code_fence_end_insert_fix(
     prev: &str,
     new: &str,
     cursor_byte: Option<usize>,
+    verbatim_scope: bool,
 ) -> Option<(String, usize)> {
     if new.len() <= prev.len() {
         return None;
@@ -5522,6 +6664,63 @@ fn code_fence_end_insert_fix(
     {
         return None;
     }
+    // Lone fence line in verbatim scope (B1): the empty
+    // content range sits at the buffer end, right after
+    // the language tag / `$$`.
+    if verbatim_scope && at == prev.len() && !prev.contains('\n') {
+        let prefix_len = prev
+            .char_indices()
+            .find(|(_, c)| !matches!(c, '>' | ' ' | '\t'))
+            .map_or(prev.len(), |(i, _)| i);
+        let prefix = &prev[..prefix_len];
+        let rest = &prev[prefix_len..];
+        let closing = if rest.starts_with("```") {
+            "```"
+        } else if rest.starts_with("~~~") {
+            "~~~"
+        } else if rest.trim_end() == "$$" {
+            "$$"
+        } else {
+            return None;
+        };
+        let inserted = &new[at..at + ins_len];
+        // Content lines carry a container prefix (`> `)
+        // but not a plain indent.
+        let content_prefix = if prefix.contains('>') { prefix } else { "" };
+        let mut segment = String::from("\n");
+        let mut cursor_in_segment = segment.len();
+        if inserted == "\n" || inserted == "\r\n" {
+            // Enter: park on the new empty content line.
+            segment.push_str(content_prefix);
+            cursor_in_segment = segment.len();
+            segment.push('\n');
+        } else {
+            for part in inserted.split_inclusive('\n') {
+                let (body, had_eol) = match part.strip_suffix('\n') {
+                    Some(b) => (b.strip_suffix('\r').unwrap_or(b), true),
+                    None => (part, false),
+                };
+                if !content_prefix.is_empty() && !body.starts_with(content_prefix) {
+                    segment.push_str(content_prefix);
+                }
+                segment.push_str(body);
+                cursor_in_segment = segment.len();
+                if had_eol {
+                    segment.push('\n');
+                }
+            }
+            if !inserted.ends_with('\n') {
+                segment.push('\n');
+            }
+        }
+        segment.push_str(prefix);
+        segment.push_str(closing);
+        let mut fixed = String::with_capacity(prev.len() + segment.len());
+        fixed.push_str(prev);
+        fixed.push_str(&segment);
+        let cursor_char = fixed[..at + cursor_in_segment].chars().count();
+        return Some((fixed, cursor_char));
+    }
     // The insertion must sit at a fence line's start,
     // with a matching opening fence above it in the same
     // buffer — the buffer may be a whole list/quote block
@@ -5543,19 +6742,29 @@ fn code_fence_end_insert_fix(
         '`'
     } else if fence_run.starts_with("~~~") {
         '~'
+    } else if fence_run.trim_end() == "$$" {
+        '$'
     } else {
         return None;
     };
     // A closing fence carries no info string.
-    if !fence_run.trim_end().chars().all(|c| c == fence_char) {
+    if fence_char == '$' {
+        if fence_run.trim_end() != "$$" {
+            return None;
+        }
+    } else if !fence_run.trim_end().chars().all(|c| c == fence_char) {
         return None;
     }
     let has_opening = prev[..at].lines().rev().any(|line| {
         let Some(rest) = line.strip_prefix(prefix) else {
             return false;
         };
-        let run_len = rest.chars().take_while(|c| *c == fence_char).count();
-        run_len >= 3
+        if fence_char == '$' {
+            rest.starts_with("$$")
+        } else {
+            let run_len = rest.chars().take_while(|c| *c == fence_char).count();
+            run_len >= 3
+        }
     });
     if !has_opening {
         return None;
@@ -5642,6 +6851,118 @@ fn editor_wrap_max_width(no_wrap_code: bool, wrap_width: f32) -> f32 {
 /// children inherit the 13px (R6 review).
 fn first_paragraph_top_applies(idx: usize, source_start: usize, top_level: bool) -> bool {
     top_level && idx == 0 && source_start <= 3
+}
+
+/// Top space the heading editor adds above itself: the
+/// same space the rendered heading adds (see the
+/// `BlockKind::Heading` arm of `render_block`), scaled
+/// by `font_size / 16 * zoom`. Without it the content
+/// below jumped up by `first_heading_top - 2` px (9px
+/// on Github) when the caret entered a heading opening
+/// the document (dyn13-c, R24 wheel 129px candidate).
+fn heading_edit_top_space(
+    typo: &crate::theme::ThemeTypography,
+    level: u8,
+    idx: usize,
+    scale: f32,
+) -> f32 {
+    let top = if idx == 0 {
+        typo.first_heading_top
+    } else {
+        typo.heading_margins[level.clamp(1, 6) as usize - 1].0
+    };
+    top * scale
+}
+
+/// Rule under a heading, shared by the rendered heading
+/// and its editor so click-in/out cannot gain or lose
+/// rule height (dyn13-c review: the editor previously
+/// hardcoded the Github Full rule for H1/H2 in every
+/// theme). Full: lane E's measured geometry (4px above
+/// the line, 1px below) and Github colour #EEEEEE; dark
+/// themes use the quote bar, other light themes their
+/// border token. Text: Whitey H2's short centred rule
+/// (100px at a 16px body, heading colour; R3: x644-743,
+/// #2F2F2F) in a 14px allocation. None: no space at all.
+fn draw_heading_rule(app: &OpenMdApp, ui: &mut Ui, level: u8) {
+    let li = level.clamp(1, 6) as usize - 1;
+    match app.theme.typo.heading_rule[li] {
+        crate::theme::HeadingRule::Full => {
+            ui.add_space(4.0);
+            let rect = ui.available_rect_before_wrap();
+            let y = rect.top();
+            let rule_color = if app.theme.dark {
+                app.theme.quote_bar
+            } else if app.theme.name == "Github" {
+                Color32::from_rgb(0xee, 0xee, 0xee)
+            } else {
+                app.theme.border
+            };
+            ui.painter().line_segment(
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                egui::Stroke::new(1.0_f32, rule_color),
+            );
+            ui.add_space(1.0);
+        }
+        crate::theme::HeadingRule::Text => {
+            let avail = ui.available_width();
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(avail, 14.0), egui::Sense::hover());
+            let cx = rect.center().x;
+            let half = 50.0 * app.font_size() / 16.0 * app.zoom;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(cx - half, rect.top() + 10.0),
+                    egui::pos2(cx + half, rect.top() + 10.0),
+                ],
+                egui::Stroke::new(1.0_f32, app.theme.heading),
+            );
+        }
+        crate::theme::HeadingRule::None => {}
+    }
+}
+
+/// Bottom margin for the heading editor, absorbing how
+/// much taller the editor's single row is than the
+/// rendered heading's row so the block below does not
+/// move on click-in/out.
+///
+/// The rendered row is `1.25 * heading_size` (the
+/// heading line height in `render_block`), floored at
+/// `rendered_row_floor`: the label sits in a
+/// `horizontal_wrapped`, whose initial height is
+/// egui's `interact_size.y` (18px), so a heading row
+/// shorter than that (zoom 0.5, or an H6 at font 14)
+/// still occupies 18px rendered while the editor row
+/// does not — without the floor the sentinel jumped
+/// -9px at zoom 0.5. The editor row is the taller of
+/// its galley row
+/// (`1.3 * heading_size`, inline_edit's heading line
+/// height) and egui TextEdit's minimum row height for
+/// the editor font (`editor_row_height`, the font's
+/// ascent - descent + line gap): the sans body font's
+/// row height is ~1.44x the size, so it dominates,
+/// while the serif themes' is under 1.3x and the galley
+/// dominates. That is why no constant works: the old
+/// -7 was exact only for a Github H1 at 16px
+/// (extra ~6.8px) and left sentinel residuals of -1
+/// (Github H2), -4 (Github/Night H6), +6 (Night H1,
+/// with the old editor rule) and -17 (Whitey H2) in
+/// the dyn13-c review measurement, growing with zoom
+/// (extra is proportional to the heading size, which
+/// already carries font size and zoom). Reading the
+/// row height from the live font keeps the formula
+/// right per theme family, level, font size and zoom
+/// instead of baking in one font's metrics. The
+/// integer margin leaves at most ~0.5px residual.
+fn heading_edit_bottom_margin(
+    heading_size: f32,
+    editor_row_height: f32,
+    rendered_row_floor: f32,
+) -> i8 {
+    let rendered = (1.25 * heading_size).max(rendered_row_floor);
+    let editor = editor_row_height.max(1.3 * heading_size);
+    (rendered - editor).round().clamp(-127.0, 127.0) as i8
 }
 
 /// Widest line's actual layout width (R5 D-10 / R6 review):
@@ -5777,7 +7098,7 @@ fn draw_image_selection(
                 } else {
                     egui::CursorIcon::ResizeNeSw
                 });
-                if primary_pressed && !app.images.resizing() {
+                if primary_pressed && !app.images.resizing() && !crate::menus::menu_press_swallowed(ui.ctx()) {
                     app.images.begin_resize(pos.x, cur_w, *left);
                     app.inner_click = true;
                 }
@@ -5866,11 +7187,11 @@ fn draw_image_selection(
                 source_start,
             )
         });
-        if slider.changed() {
+        if slider.changed() && !crate::menus::menu_press_swallowed(ui.ctx()) {
             app.image_slider_jump = None;
             app.images.set_live_width(w);
         }
-        if slider.drag_stopped() {
+        if slider.drag_stopped() && !crate::menus::menu_press_swallowed(ui.ctx()) {
             if let Some(fw) = app.images.take_live_width() {
                 if let Some(bi) = block_idx {
                     if !app.set_image_width(bi, url, source_start, fw) { app.images.clear_live_width(); }
@@ -5948,6 +7269,7 @@ fn draw_image_selection(
             });
         }
         let px_resp = egui::TextEdit::singleline(&mut px_buf)
+            .interactive(!crate::menus::menu_press_edge(ui.ctx()))
             .id(px_id)
             .desired_width(56.0)
             .font(egui::FontId::proportional(12.0))
@@ -6024,7 +7346,7 @@ fn draw_image_selection(
                 px_resp.surrender_focus();
             }
         }
-        if px_resp.lost_focus() {
+        if px_resp.lost_focus() && !crate::menus::menu_press_swallowed(ui.ctx()) {
             let committed = if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 None
             } else {
@@ -6140,12 +7462,120 @@ fn raw_search_segments(
 /// has focus). Kept in egui temp data so `render_code` needs no
 /// extra app state; at most one block is edited at a time.
 #[derive(Clone)]
-struct CodeLangEdit {
-    idx: usize,
-    source_start: usize,
-    buf: String,
+pub(crate) struct CodeLangEdit {
+    pub(crate) idx: usize,
+    pub(crate) source_start: usize,
+    /// End of the block's source range, so the edit can
+    /// be committed from another block's bar (the press
+    /// that focuses that bar overwrites this state —
+    /// see `commit_other_code_lang_edit`).
+    pub(crate) source_end: usize,
+    pub(crate) buf: String,
     /// Keyboard-selected suggestion (arrow keys), if any.
-    selected: Option<usize>,
+    pub(crate) selected: Option<usize>,
+    /// Suggestions dismissed by an Esc/Enter commit that
+    /// kept focus in the box (dyn18 C, Typora 1.14.9:
+    /// Esc commits the typed label — `rustx`/`py` land
+    /// on disk — closes the suggestion list and keeps
+    /// the caret in the box, so typing continues into
+    /// the label). Cleared as soon as the buffer changes.
+    pub(crate) suggestions_hidden: bool,
+}
+
+/// What a language-input lost-focus frame settles
+/// (dyn18 C). Esc used to cancel the edit outright,
+/// rolling the label back to the old language where
+/// Typora commits it exactly like Enter (R29 A
+/// esc29c: OpenMD 489B ```python vs Typora 488B
+/// ```rustx, Enter 487B both) and keeps focus in the
+/// box with the suggestion list closed — even with a
+/// suggestion keyboard-selected, the typed text is
+/// what commits (`py` + Down + Esc lands ```py, not
+/// ```python). A plain blur commits and releases
+/// focus; a blur onto the suggestion list defers to
+/// the clicked suggestion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodeLangLostFocus {
+    CommitKeepFocus,
+    Commit,
+    DeferToSuggestion,
+}
+
+/// Live-commit decision for the language input
+/// (dyn18 C): Typora writes the label through as it
+/// is typed — type `rustx`, Ctrl+S with no Esc/Enter/
+/// blur, and the fence on disk is already ```rustx
+/// (ours kept ```python until a blur that a click on
+/// the image never delivered). Returns the language
+/// to write when the buffer normalises to something
+/// different from the fence's current language;
+/// invalid input (whitespace, backticks) writes
+/// nothing and stays pending in the box.
+pub(crate) fn code_lang_live_commit(
+    buf: &str,
+    lang_name: &str,
+) -> Option<String> {
+    normalize_code_lang_input(buf).filter(|lang| lang != lang_name)
+}
+
+pub(crate) fn code_lang_lost_focus(
+    escape: bool,
+    enter: bool,
+    on_suggestions: bool,
+) -> CodeLangLostFocus {
+    if escape || enter {
+        CodeLangLostFocus::CommitKeepFocus
+    } else if on_suggestions {
+        CodeLangLostFocus::DeferToSuggestion
+    } else {
+        CodeLangLostFocus::Commit
+    }
+}
+
+/// Commit a pending language edit that belongs to a
+/// *different* code block before this block's bar seeds
+/// its own edit state over it (dyn5 review P2). The
+/// press-frame focus seed (dyn5 C D-169/D-199) and the
+/// focus-gain seed both overwrite the single temp-data
+/// slot; when the other block renders after this one,
+/// its lost-focus commit never sees its edit again and
+/// the typed language was silently lost. Committing
+/// here matches the blur behaviour (Enter/blur commit,
+/// invalid input cancels). Returns this block's source
+/// range adjusted for the text-length change when the
+/// committed block sits before it, so the seeded edit
+/// and any same-frame commit address the shifted
+/// fence, not the stale offsets.
+pub(crate) fn commit_other_code_lang_edit(
+    app: &mut OpenMdApp,
+    lang_edit: &Option<CodeLangEdit>,
+    cur_start: usize,
+    cur_end: usize,
+) -> (usize, usize) {
+    let Some(old) = lang_edit else {
+        return (cur_start, cur_end);
+    };
+    if old.source_start == cur_start {
+        return (cur_start, cur_end);
+    }
+    let Some(new_lang) = normalize_code_lang_input(&old.buf) else {
+        return (cur_start, cur_end);
+    };
+    let before = app.text.len() as isize;
+    // Same undo session as the typing that produced
+    // this label (C-7), then the session ends: the
+    // box being seeded is a different block's.
+    app.set_code_language_live_at(old.source_start, old.source_end, &new_lang);
+    app.end_code_language_live_session();
+    let delta = app.text.len() as isize - before;
+    if delta != 0 && old.source_start < cur_start {
+        (
+            (cur_start as isize + delta).max(0) as usize,
+            (cur_end as isize + delta).max(0) as usize,
+        )
+    } else {
+        (cur_start, cur_end)
+    }
 }
 
 /// Normalise a typed language label: trimmed, empty means plain
@@ -6187,6 +7617,77 @@ fn code_lang_suggestions(query: &str) -> Vec<&'static str> {
     }
     prefix.extend(substring);
     prefix
+}
+
+/// Face colour of the code-language box (editor-path
+/// painted box, floating input, unknown-language rest
+/// box): Typora's hover/press face measures 248 on the
+/// Github theme (R20 btn20), i.e. `panel_alt` (#f8f8f8),
+/// not the white document bg (255) ours painted.
+pub(crate) fn code_lang_box_face(theme: &crate::theme::ThemeTokens) -> Color32 {
+    theme.panel_alt
+}
+
+/// Is this the press frame that seeded the language
+/// edit from the editor-path painted box? That frame
+/// paints only the button state; the fold/copy tools
+/// and the suggestion row join on the next frame (R20:
+/// Typora's press surface is almost unchanged, diff
+/// 0.0018, while ours added the python suggestion row
+/// + V/copy in the press frame, diff 0.0369, and its
+/// first change read median 30-67 ms against Typora's
+/// 17-24). The stamp is written by
+/// `press_code_lang_box_early` in `app.rs`.
+pub(crate) fn code_lang_press_defer(
+    stamp: Option<(usize, u64)>,
+    idx: usize,
+    frame: u64,
+) -> bool {
+    stamp == Some((idx, frame))
+}
+
+/// A press that started on a painted code-language box
+/// (editor-path box or the floating bar, both recorded in
+/// `code_lang_box_rects` while rendering) is owned by the
+/// language input, even though the box floats over the
+/// following block's row and that row's `clicked()` fires
+/// on the release frame (dyn19 A, R30: a fresh session's
+/// first press on the box fell through to the table below
+/// and typing replaced its header — the bar's own
+/// press latch keyed off the previous frame's overlay
+/// rect, which a fresh editor-path press has never had).
+pub(crate) fn code_lang_box_owns_press(
+    rects: &[(usize, egui::Rect)],
+    pos: egui::Pos2,
+) -> bool {
+    rects.iter().any(|(_, r)| r.contains(pos))
+}
+
+/// Code language-bar opacity (R4-09): full while editing
+/// the label or while a press that *started* on the bar /
+/// block is held, latched full after such a press until
+/// the fade catches up so a quick tap does not dip
+/// (press frame 1.0, release frame back to the young
+/// fade, then up again). A press anywhere else — the old
+/// unbounded `primary_down` — must not force the bar up.
+/// Returns (opacity, latch for the next frame).
+pub(crate) fn code_bar_opacity(
+    active: bool,
+    editing: bool,
+    fade: f32,
+    press_in: bool,
+    latched: bool,
+) -> (f32, bool) {
+    if !active {
+        return (fade, false);
+    }
+    if editing || press_in {
+        return (1.0, true);
+    }
+    if latched && fade < 0.999 {
+        return (1.0, true);
+    }
+    (fade, false)
 }
 
 fn render_code(
@@ -6254,11 +7755,92 @@ fn render_code(
     // Short fade-in like Typora's label appearing; hiding is
     // immediate (measured: gone within a frame or two of blur),
     // which also avoids ghost clicks on a fading-out bar.
-    let opacity = ctx.animate_bool_with_time(
+    let fade = ctx.animate_bool_with_time(
         egui::Id::new(("code-controls-fade", idx)),
         active,
         0.12,
     );
+    // Pressing the language box commits the block editor,
+    // whose own box was already fully visible; restarting
+    // this fade from 0 made the press read as 69-77 ms of
+    // nothing (R15 D-169, Typora 28-35 ms one step). While
+    // a press that started on the bar/block is down or the
+    // label input holds focus the bar is simply up — the
+    // tween keeps running underneath. The press must have
+    // started on the bar/block (R4-09): the old unbounded
+    // `primary_down` forced every active block's bar up on
+    // any press anywhere, and a quick tap dipped back to
+    // the young fade on release; the latch holds full
+    // opacity until the fade catches up.
+    let latch_id = egui::Id::new(("code-controls-latch", idx));
+    let latched = ctx
+        .data_mut(|d| d.get_temp::<Option<usize>>(latch_id).flatten())
+        == Some(block.source_start);
+    // Press-seed frame (see `code_lang_press_defer`):
+    // button state only, tools + suggestions next frame.
+    // The bar is right-anchored, so they join to the
+    // left/below without moving the input or document.
+    // The stamp also proves this press started on the
+    // editor-path painted box (dyn19 A): on a fresh
+    // session's first press there is no previous overlay
+    // rect for `press_in` / `bar_pressed` below to key
+    // off, so the bar restarted its fade from 0 and the
+    // release fell through to the block underneath.
+    let press_defer = code_lang_press_defer(
+        ctx.data(|d| {
+            d.get_temp::<(usize, u64)>(egui::Id::new(
+                "openmd-code-lang-press-seed",
+            ))
+        }),
+        idx,
+        ctx.cumulative_frame_nr(),
+    );
+    if press_defer {
+        ctx.request_repaint();
+    }
+    let press_in = active && (press_defer || {
+        let (down, pressed, released, origin, pos) = ctx.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.press_origin(),
+                i.pointer.interact_pos(),
+            )
+        });
+        let at = origin.or(pos);
+        (down || pressed || released)
+            && at.is_some_and(|p| {
+                let in_block = ctx
+                    .data_mut(|d| {
+                        d.get_temp::<(usize, egui::Rect)>(rect_id)
+                    })
+                    .is_some_and(|(start, r)| {
+                        start == block.source_start && r.contains(p)
+                    });
+                let in_bar = ctx
+                    .data_mut(|d| {
+                        d.get_temp::<egui::Rect>(egui::Id::new((
+                            "code-overlay-rect",
+                            idx,
+                        )))
+                    })
+                    .is_some_and(|r| r.contains(p))
+                    || app
+                        .code_lang_box_rects
+                        .iter()
+                        .any(|(bidx, r)| *bidx == idx && r.contains(p));
+                in_block || in_bar
+            })
+    });
+    let (opacity, latch) =
+        code_bar_opacity(active, editing_this, fade, press_in, latched);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            latch_id,
+            latch.then_some(block.source_start),
+        )
+    });
 
     let cg = theme.typo.code_geom;
     let code_pitch = cg.5 * app.font_size() / 16.0 * app.zoom;
@@ -6312,7 +7894,11 @@ fn render_code(
             // geometry (exact for fenced blocks; approximate for
             // indented/quoted code whose content was dedented).
             let content_offset = if inner.trim().is_empty() {
-                0
+                // Empty/blank content: the verbatim range
+                // start (closing-fence line start), so the
+                // empty segment recorded below anchors a
+                // drag inside this block (B1 drag-out).
+                crate::app::OpenMdApp::verbatim_content_range(&block.source).start
             } else {
                 crate::docsel::code_content_offset(&block.source, &inner)
             };
@@ -6322,7 +7908,7 @@ fn render_code(
             // overflowing the window with no way to reach
             // their end.
             let code_wrap = app.config.code_wrap;
-            let render_lines = |ui: &mut Ui| {
+            let mut render_lines = |ui: &mut Ui| {
             // Code lines use their own pitch (23px at a 16px
             // body, R3 D-43), not the body line-height.
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -6391,6 +7977,35 @@ fn render_code(
                                     }
                                 }
                                 let resp = ui.label(rt);
+                                if text[range.clone()].is_empty() && app.sel_record {
+                                    // Blank code line: record an
+                                    // empty segment spanning the
+                                    // row, or a press/drag in an
+                                    // empty code block anchors on
+                                    // the nearest paragraph and
+                                    // drag-out selects across
+                                    // blocks instead of the code
+                                    // content (B1).
+                                    let at = this_line_src + run_offset + range.start;
+                                    app.sel_segments.push(
+                                        crate::docsel::TextSegment {
+                                            rect: egui::Rect::from_min_size(
+                                                resp.rect.min,
+                                                egui::vec2(
+                                                    ui.available_width().max(1.0),
+                                                    code_pitch,
+                                                ),
+                                            ),
+                                            display: "".into(),
+                                            logical: "".into(),
+                                            font: font.clone(),
+                                            italics: false,
+                                            line_height: code_pitch,
+                                            src: at..at,
+                                            clip: ui.clip_rect(),
+                                        },
+                                    );
+                                }
                                 record_raw_segment(
                                     app,
                                     ui.clip_rect(),
@@ -6413,7 +8028,26 @@ fn render_code(
                 });
             }
             if lines.is_empty() {
-                ui.label(RichText::new("").font(font));
+                let resp = ui.label(RichText::new("").font(font.clone()));
+                if app.sel_record {
+                    // Empty code block: same empty segment
+                    // as a blank line above (B1 drag-out
+                    // anchor).
+                    let at = block.source_start + content_offset;
+                    app.sel_segments.push(crate::docsel::TextSegment {
+                        rect: egui::Rect::from_min_size(
+                            resp.rect.min,
+                            egui::vec2(ui.available_width().max(1.0), code_pitch),
+                        ),
+                        display: "".into(),
+                        logical: "".into(),
+                        font: font.clone(),
+                        italics: false,
+                        line_height: code_pitch,
+                        src: at..at,
+                        clip: ui.clip_rect(),
+                    });
+                }
             }
             };
             if code_wrap {
@@ -6479,7 +8113,7 @@ fn render_code(
                 painter.rect(
                     bar,
                     2.0,
-                    theme.bg,
+                    code_lang_box_face(&theme),
                     egui::Stroke::new(1.0_f32, theme.border),
                     egui::StrokeKind::Inside,
                 );
@@ -6528,6 +8162,14 @@ fn render_code(
     let mut bar_pressed = ctx
         .data_mut(|d| d.get_temp::<bool>(pressed_id))
         .unwrap_or(false);
+    // The press-seed stamp is this press starting on the
+    // editor-path painted box (dyn19 A): latch it even
+    // though no overlay rect exists yet for the check
+    // below (fresh session), so the release frame sets
+    // `inner_click` and the row underneath stays closed.
+    if press_defer {
+        bar_pressed = true;
+    }
     if primary_pressed {
         if let Some(pos) = pointer_pos {
             let on_bar = ctx
@@ -6547,11 +8189,27 @@ fn render_code(
     ctx.data_mut(|d| d.insert_temp(pressed_id, bar_pressed));
 
     let mut commit: Option<String> = None;
-    let mut cancel_edit = false;
+    // Esc/Enter commit keeps focus in the box (dyn18 C).
+    let mut commit_keep_focus = false;
+    // Enter/Tab with a keyboard-selected suggestion:
+    // the suggestion block below still runs this frame
+    // to override the typed-text commit with the
+    // selected language (Esc does not override).
+    let mut commit_suggestion_override = false;
+    // This block's source range for seeding/committing
+    // the language edit; adjusted in place when seeding
+    // first commits another block's pending edit and
+    // the fence rewrite shifts this block (P2, see
+    // `commit_other_code_lang_edit`).
+    let mut block_start = block.source_start;
+    let mut block_end = block.source_end;
     // The Area's own response rect is pivot-anchored and does not
     // match the painted bar; capture the frame rect instead.
     let mut bar_rect = egui::Rect::NOTHING;
     egui::Area::new(egui::Id::new(("code-controls", idx)))
+        // The bar runs its own opacity tween; egui's Area
+        // fade on top doubled the transition (R13 D-169).
+        .fade_in(false)
         // Middle, not Foreground: the bar must not cover modal
         // windows (settings) opened above the document.
         .order(egui::Order::Middle)
@@ -6561,6 +8219,10 @@ fn render_code(
         // (below) sat at 467, this focus-path bar at +2.
         .fixed_pos(egui::pos2(block_rect.max.x, block_rect.max.y + 4.0))
         .show(&ctx, |ui| {
+            // No egui fade transitions inside the bar
+            // (tooltips/suggestions): Typora's code controls
+            // change in the press frame (R13 D-169).
+            ui.style_mut().animation_time = 0.0;
             ui.set_opacity(opacity);
             bar_rect = egui::Frame::new()
                 // No strip fill (R5 D-43): only the boxed
@@ -6574,8 +8236,14 @@ fn render_code(
                         // Typora's floating bar is just the
                         // language box (R3 D-43); fold/copy only
                         // join it while the block is focused.
-                        let show_tools =
-                            app.focus_block == Some(idx) || editing_this;
+                        // Panel-pinned selection (dyn22 A):
+                        // focus has left the box, and
+                        // Typora shows just the language
+                        // box with its label highlighted —
+                        // no fold/copy tools.
+                        let show_tools = !press_defer
+                            && app.code_lang_panel_pin != Some(idx)
+                            && (app.focus_block == Some(idx) || editing_this);
                         // ASCII arrows: the triangle glyphs are
                         // missing from some bundled font subsets
                         // and rendered as tofu boxes.
@@ -6589,6 +8257,7 @@ fn render_code(
                                 "render.code_fold"
                             }))
                             .clicked()
+                            && !crate::menus::menu_press_swallowed(ui.ctx())
                         {
                             app.inner_click = true;
                             if folded {
@@ -6599,61 +8268,662 @@ fn render_code(
                         }
                         if show_tools
                             && ui.small_button(app.t("render.copy")).clicked()
+                            && !crate::menus::menu_press_swallowed(ui.ctx())
                         {
                             app.inner_click = true;
                             app.copy_text_to_clipboard(&inner);
                         }
                         if rewritable {
                             let mut buf = match &lang_edit {
-                                Some(e) if e.idx == idx => e.buf.clone(),
+                                // Only this block's own edit
+                                // seeds the input; another
+                                // block's pending edit (same
+                                // container idx when nested)
+                                // must not leak its text here.
+                                Some(e)
+                                    if e.idx == idx
+                                        && e.source_start == block.source_start =>
+                                {
+                                    e.buf.clone()
+                                }
                                 _ if lang_name == "text" => String::new(),
                                 _ => lang_name.to_string(),
                             };
-                            let resp = egui::TextEdit::singleline(&mut buf)
-                                .id(egui::Id::new(("code-lang-input", idx)))
-                                .desired_width(182.0)
-                                .margin(egui::vec2(6.0, 5.0))
-                                .horizontal_align(egui::Align::Center)
-                                .font(FontId::monospace(12.0))
-                                .hint_text(
-                                    RichText::new("text").color(theme.muted),
-                                )
-                                .show(ui)
-                                .response;
+                            // Typora's pressed/focused language
+                            // box: 248 face (`panel_alt`, R20
+                            // btn20; ours painted white 255),
+                            // blue focus border, in the press
+                            // frame. Ours once washed grey
+                            // (#f2f2f2 extreme-bg) with a grey
+                            // border, a 13-step change that
+                            // read as ~120 ms of nothing
+                            // (R13 D-169).
+                            // Down from the code's last line
+                            // (dyn21 A, R32): seed the edit
+                            // with suggestions hidden and
+                            // the language selected, as
+                            // Typora lands in the box
+                            // (`1 / 68 词`, no list shown);
+                            // focus is requested below.
+                            if app.code_lang_focus_request == Some(idx) {
+                                let state = CodeLangEdit {
+                                    idx,
+                                    source_start: block_start,
+                                    source_end: block_end,
+                                    buf: buf.clone(),
+                                    selected: None,
+                                    suggestions_hidden: true,
+                                };
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(edit_id, Some(state.clone()));
+                                });
+                                lang_edit = Some(state);
+                                let input_id =
+                                    egui::Id::new(("code-lang-input", idx));
+                                let mut text_state =
+                                    egui::text_edit::TextEditState::load(
+                                        &ctx, input_id,
+                                    )
+                                    .unwrap_or_default();
+                                text_state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(
+                                            buf.chars().count(),
+                                        ),
+                                    ),
+                                ));
+                                text_state.store(&ctx, input_id);
+                            }
+                            let face = code_lang_box_face(&theme);
+                            let (resp, cursor_range) = ui
+                                .scope(|ui| {
+                                    let v = &mut ui.style_mut().visuals;
+                                    v.extreme_bg_color = face;
+                                    for w in [
+                                        &mut v.widgets.inactive,
+                                        &mut v.widgets.hovered,
+                                        &mut v.widgets.active,
+                                    ] {
+                                        w.weak_bg_fill = face;
+                                        w.bg_fill = face;
+                                    }
+                                    v.widgets.active.bg_stroke = egui::Stroke::new(
+                                        1.0_f32,
+                                        v.selection.stroke.color,
+                                    );
+                                    let output =
+                                        egui::TextEdit::singleline(&mut buf)
+                                        .interactive(!crate::menus::menu_press_edge(ui.ctx()))
+                                        .id(egui::Id::new(("code-lang-input", idx)))
+                                        .desired_width(182.0)
+                                        .margin(egui::vec2(6.0, 5.0))
+                                        .horizontal_align(egui::Align::Center)
+                                        .font(FontId::monospace(12.0))
+                                        .hint_text(
+                                            RichText::new("text").color(theme.muted),
+                                        )
+                                        .show(ui);
+                                    (output.response, output.cursor_range)
+                                })
+                                .inner;
+                            // Pressed/focused blue border in the
+                            // press frame itself (Typora): egui
+                            // focus may land a frame later (or
+                            // be reclaimed by the document click
+                            // under the floating bar), which left
+                            // the press visually silent.
+                            let pointer_down_on = ui.input(|i| {
+                                i.pointer.primary_down()
+                                    && i.pointer
+                                        .press_origin()
+                                        .is_some_and(|p| resp.rect.contains(p))
+                            });
+                            // Track box focus for the panel
+                            // latch (dyn22 A adjacency): a
+                            // mouse press in the box ends
+                            // the Down-entry / panel-pin
+                            // selection semantics — Typora
+                            // drops `1 / 68 词` to `68 词`
+                            // on the click and keeps the
+                            // latched total while the box
+                            // is focused and typed in.
+                            // A quick click can press and
+                            // release inside one frame batch,
+                            // so `pointer_down_on` never
+                            // reads true; the click event
+                            // itself is the mouse entry.
+                            let mouse_press_on = pointer_down_on
+                                || resp.clicked()
+                                || ui.input(|i| {
+                                    i.pointer.primary_pressed()
+                                        && i.pointer
+                                            .interact_pos()
+                                            .is_some_and(|p| {
+                                                resp.rect.contains(p)
+                                            })
+                                });
+                            if mouse_press_on {
+                                // Another block's pinned /
+                                // Down-entry state ends
+                                // when this box takes the
+                                // press (dyn22-a-fix
+                                // P1-1c); a press in the
+                                // pinned box itself ends
+                                // its pin semantics.
+                                app.note_code_lang_box_focus(idx, true);
+                            } else if resp.has_focus() {
+                                // Tab traversal into this
+                                // box is the same exit for
+                                // another block's pin.
+                                app.note_code_lang_box_focus(idx, false);
+                            }
+                            if pointer_down_on || resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    resp.rect,
+                                    2.0,
+                                    egui::Stroke::new(
+                                        1.0_f32,
+                                        ui.style().visuals.selection.stroke.color,
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            // Panel-pinned selection (dyn22
+                            // A, R33): the input is blurred,
+                            // so egui paints no selection,
+                            // but Typora keeps the language
+                            // highlighted after the panel
+                            // closes. Paint it by hand:
+                            // selection wash + label, centred
+                            // like the input's own text.
+                            if app.code_lang_panel_pin == Some(idx)
+                                && app
+                                    .code_lang_selection
+                                    .is_some_and(|(owner, _, _)| {
+                                        owner == idx
+                                    })
+                                && !resp.has_focus()
+                                && !buf.is_empty()
+                            {
+                                let galley = ui.fonts(|fonts| {
+                                    fonts.layout_no_wrap(
+                                        buf.clone(),
+                                        FontId::monospace(12.0),
+                                        theme.text,
+                                    )
+                                });
+                                let text_rect = egui::Rect::from_center_size(
+                                    resp.rect.center(),
+                                    galley.size(),
+                                );
+                                // Only the selected range
+                                // washes (dyn22-a-fix
+                                // P2-1, Typora measured: a
+                                // pinned mouse partial
+                                // selection keeps `pyt`
+                                // highlighted, not the
+                                // whole `python` the panel
+                                // counts as 1 word / 3
+                                // chars).
+                                let (sel_lo, sel_hi) = app
+                                    .code_lang_selection_range
+                                    .filter(|(owner, _, _)| *owner == idx)
+                                    .map(|(_, lo, hi)| (lo, hi))
+                                    .unwrap_or((0, buf.chars().count()));
+                                let char_w = if buf.is_empty() {
+                                    0.0
+                                } else {
+                                    galley.size().x / buf.chars().count() as f32
+                                };
+                                let wash = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        text_rect.min.x + char_w * sel_lo as f32,
+                                        text_rect.min.y,
+                                    ),
+                                    egui::pos2(
+                                        text_rect.min.x + char_w * sel_hi as f32,
+                                        text_rect.max.y,
+                                    ),
+                                );
+                                ui.painter().rect_filled(
+                                    wash.expand2(egui::vec2(1.0, 0.0)),
+                                    0.0,
+                                    ui.style().visuals.selection.bg_fill,
+                                );
+                                ui.painter().galley(
+                                    text_rect.min,
+                                    galley,
+                                    theme.text,
+                                );
+                            }
                             app.register_other_text_field(
                                 resp.id,
                                 crate::app::TextFieldOwner::CodeLang,
                             );
+                            // The entry frame itself reads
+                            // as blurred (focus lands next
+                            // frame); the blur cleanup
+                            // below must not eat the state
+                            // it just seeded.
+                            let lang_focus_requested =
+                                app.code_lang_focus_request == Some(idx);
+                            if lang_focus_requested {
+                                app.code_lang_focus_request = None;
+                                resp.request_focus();
+                                app.inner_click = true;
+                            }
+                            // Typing in the box ends the
+                            // Down-entry state: Down then
+                            // walks suggestions again.
+                            if app.code_lang_down_entry == Some(idx)
+                                && buf != lang_name
+                                && !(lang_name == "text" && buf.is_empty())
+                            {
+                                app.code_lang_down_entry = None;
+                            }
+                            // Second Down (label unedited)
+                            // exits below the block (dyn21
+                            // A, R32: `1 / 68 词` -> `69
+                            // 词`), instead of walking the
+                            // suggestion list.
+                            let lang_down_exit =
+                                app.code_lang_down_entry == Some(idx)
+                                    && resp.has_focus()
+                                    && ui.input(|i| {
+                                        i.key_pressed(egui::Key::ArrowDown)
+                                    });
+                            if lang_down_exit {
+                                ui.ctx().input_mut(|i| {
+                                    i.consume_key(
+                                        egui::Modifiers::NONE,
+                                        egui::Key::ArrowDown,
+                                    );
+                                });
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(
+                                        edit_id,
+                                        None::<CodeLangEdit>,
+                                    );
+                                });
+                                lang_edit = None;
+                                resp.surrender_focus();
+                                app.exit_code_lang_box_down(idx);
+                            }
+                            // Record the language selection
+                            // for the status bar / panel
+                            // (dyn21 A, R32). Entered by
+                            // Down, the whole label counts
+                            // even after Right/End collapse
+                            // the input cursor (Typora
+                            // keeps `1 / 68 词`); a mouse
+                            // focus counts its actual
+                            // cursor range.
+                            // The footer word-count toggle
+                            // blurs the box on its press,
+                            // a frame or more before the
+                            // panel opens on release
+                            // (measured: the panel then
+                            // showed no selection). That
+                            // opening gesture — press held
+                            // or released on the footer
+                            // toggle zone — is part of
+                            // "panel open" for the blur
+                            // exemption below; a gesture
+                            // that ends elsewhere, or a
+                            // panel that never opens,
+                            // clears on the next blurred
+                            // frame.
+                            let panel_toggle_gesture = {
+                                let screen = ui.ctx().screen_rect();
+                                let footer = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        screen.right() - 260.0,
+                                        screen.bottom() - 28.0,
+                                    ),
+                                    screen.max,
+                                );
+                                ui.input(|i| {
+                                    (i.pointer.primary_down()
+                                        && i.pointer
+                                            .press_origin()
+                                            .is_some_and(|p| {
+                                                footer.contains(p)
+                                            }))
+                                        || (i.pointer.any_released()
+                                            && i.pointer
+                                                .interact_pos()
+                                                .is_some_and(|p| {
+                                                    footer.contains(p)
+                                                }))
+                                })
+                            };
+                            // Focus left the box for good
+                            // (not the panel opening/closing
+                            // around it): drop the focus
+                            // marker so the latch recounts
+                            // on the next status read. A
+                            // panel pin, if any, keeps the
+                            // latched total on its own.
+                            if !resp.has_focus()
+                                && !mouse_press_on
+                                && !lang_focus_requested
+                                && !ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        || i.key_pressed(egui::Key::Escape)
+                                })
+                                && app.code_lang_focus == Some(idx)
+                                && !app.word_count_open
+                                && !panel_toggle_gesture
+                            {
+                                app.code_lang_focus = None;
+                            }
+                            if !lang_down_exit && resp.has_focus() {
+                                let (sel_lo, sel_hi) =
+                                    if app.code_lang_down_entry == Some(idx)
+                                    {
+                                        (0, buf.chars().count())
+                                    } else if let Some(range) = cursor_range {
+                                        (
+                                            range.primary.index
+                                                .min(range.secondary.index),
+                                            range.primary.index
+                                                .max(range.secondary.index),
+                                        )
+                                    } else {
+                                        (0, 0)
+                                    };
+                                let selected_text: String = buf
+                                    .chars()
+                                    .skip(sel_lo)
+                                    .take(sel_hi.saturating_sub(sel_lo))
+                                    .collect();
+                                app.code_lang_selection =
+                                    if selected_text.is_empty() {
+                                        None
+                                    } else {
+                                        Some((
+                                            idx,
+                                            crate::app::compute_doc_stats(
+                                                &selected_text,
+                                            )
+                                            .words,
+                                            selected_text
+                                                .encode_utf16()
+                                                .count(),
+                                        ))
+                                    };
+                                app.code_lang_selection_range =
+                                    if selected_text.is_empty() {
+                                        None
+                                    } else {
+                                        Some((idx, sel_lo, sel_hi))
+                                    };
+                            } else if !lang_focus_requested
+                                && !mouse_press_on
+                                && (app.code_lang_down_entry == Some(idx)
+                                    || app
+                                        .code_lang_selection
+                                        .is_some_and(|(owner, _, _)| {
+                                            owner == idx
+                                        }))
+                                && !(app.word_count_open
+                                    || panel_toggle_gesture
+                                    || app.code_lang_panel_pin
+                                        == Some(idx))
+                                && !ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        || i.key_pressed(egui::Key::Escape)
+                                })
+                            {
+                                // The box blurred and focus
+                                // is leaving it (dyn21 review
+                                // P1-1): clear the whole
+                                // Down-entry state, not just
+                                // the recorded selection, so
+                                // Tabbing away cannot leave a
+                                // phantom panel selection or
+                                // a latched status total. The
+                                // exemption is the word-count
+                                // panel being open (or its
+                                // footer toggle gesture
+                                // opening it; Typora's panel
+                                // shows the selection there)
+                                // and — dyn22 A, R33 — after
+                                // the panel closes again:
+                                // opening it pinned the
+                                // selection
+                                // (`code_lang_panel_pin`), so
+                                // Typora keeps `1 / 68 词`
+                                // and the highlighted
+                                // language focus-less until a
+                                // document press / another
+                                // block's edit ends it. That
+                                // covers a mouse partial
+                                // selection too (dyn22-a-fix
+                                // P2-1: `pyt` pinned by the
+                                // panel used to self-clear
+                                // on the first blurred frame
+                                // after it closed, because
+                                // the exemption only
+                                // recognised Down-entry).
+                                // Enter/Esc are
+                                // not a leave: they commit and
+                                // keep focus in the box (the
+                                // lost-focus path below
+                                // re-requests it), and if that
+                                // focus does not return the
+                                // next blurred frame clears.
+                                app.clear_code_lang_state();
+                            }
                             if resp.gained_focus() || resp.clicked() {
                                 app.inner_click = true;
                             }
-                            if resp.has_focus() {
+                            // A quick click whose press and
+                            // release land in the same frame
+                            // batch (dyn19 A): the input is
+                            // created after the press event, so
+                            // egui grants it neither focus nor
+                            // a click, and `pointer_down_on`
+                            // is already false. The press-seed
+                            // stamp proves the press started on
+                            // the painted box this frame; seed
+                            // focus from it when the pointer is
+                            // still down or released on the box.
+                            // The input's first-frame rect is
+                            // not yet at its settled position
+                            // (the pivot-anchored Area sizes
+                            // itself a frame late, measured
+                            // x576-770 on the press frame vs
+                            // x1046-1176 settled), so judge
+                            // the release against where the
+                            // box paints: right edge on the
+                            // block's right edge, top 4px
+                            // below its bottom.
+                            let settled_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    block_rect.max.x - resp.rect.width(),
+                                    block_rect.max.y + 4.0,
+                                ),
+                                resp.rect.size(),
+                            );
+                            let press_seed_click = press_defer
+                                && ui.input(|i| {
+                                    i.pointer.primary_down()
+                                        || i.pointer
+                                            .interact_pos()
+                                            .is_some_and(|p| {
+                                                settled_rect.contains(p)
+                                            })
+                                });
+                            if lang_down_exit {
+                                // Exited below the block
+                                // above; do not reseed the
+                                // edit from this frame's
+                                // stale focus snapshot.
+                            } else if resp.has_focus() {
                                 // Typing in the label: keep the edit
-                                // state (and the bar) alive.
+                                // state (and the bar) alive. On
+                                // the focus-gain frame the slot
+                                // may still hold another block's
+                                // unsubmitted edit: commit it
+                                // before overwriting (P2), and
+                                // only carry the suggestion
+                                // selection over from this
+                                // block's own edit.
+                                let own = lang_edit.as_ref().is_some_and(|e| {
+                                    e.source_start == block.source_start
+                                });
+                                let selected = if own {
+                                    lang_edit
+                                        .as_ref()
+                                        .filter(|e| e.buf == buf)
+                                        .and_then(|e| e.selected)
+                                } else {
+                                    (block_start, block_end) =
+                                        commit_other_code_lang_edit(
+                                            app,
+                                            &lang_edit,
+                                            block_start,
+                                            block_end,
+                                        );
+                                    None
+                                };
+                                // Write the label through as
+                                // it is typed, like Typora
+                                // (dyn18 C); Esc/Enter then
+                                // only close the suggestion
+                                // list and keep focus. The
+                                // per-key writes coalesce into
+                                // one undo step (C-7).
+                                if let Some(new_lang) =
+                                    code_lang_live_commit(&buf, lang_name)
+                                {
+                                    let before = app.text.len() as isize;
+                                    app.set_code_language_live_at(
+                                        block_start,
+                                        block_end,
+                                        &new_lang,
+                                    );
+                                    block_end = (block_end as isize
+                                        + (app.text.len() as isize
+                                            - before))
+                                        .max(block_start as isize)
+                                        as usize;
+                                }
+                                let suggestions_hidden = own
+                                    && lang_edit.as_ref().is_some_and(|e| {
+                                        e.buf == buf && e.suggestions_hidden
+                                    });
                                 let state = CodeLangEdit {
                                     idx,
-                                    source_start: block.source_start,
-                                    buf: buf.clone(),
-                                    selected: lang_edit
-                                        .as_ref()
-                                        .filter(|e| e.buf == buf)
-                                        .and_then(|e| e.selected),
+                                    source_start: block_start,
+                                    source_end: block_end,
+                                    buf,
+                                    selected,
+                                    suggestions_hidden,
                                 };
                                 ctx.data_mut(|d| {
-                                    d.insert_temp(edit_id, Some(state));
+                                    d.insert_temp(edit_id, Some(state.clone()));
                                 });
-                                lang_edit = Some(CodeLangEdit {
+                                lang_edit = Some(state);
+                            } else if (pointer_down_on || press_seed_click)
+                                && !lang_edit.as_ref().is_some_and(|e| {
+                                    e.source_start == block.source_start
+                                })
+                                && !crate::menus::menu_press_swallowed(ui.ctx())
+                            {
+                                // The press started on the
+                                // editor-path painted box, which
+                                // committed the block editor; this
+                                // input only exists from the next
+                                // frame, when the pointer is
+                                // already down and egui grants it
+                                // no focus (no fresh press event),
+                                // so the suggestion list waited
+                                // for release+click and the press
+                                // read 51-59 ms to first change
+                                // vs Typora's 19-25 ms (R16
+                                // D-169/D-199). Focus it and seed
+                                // the edit state now so the list
+                                // shows under the held press, as
+                                // Typora's does. Another block's
+                                // unsubmitted edit in the slot
+                                // commits first instead of being
+                                // overwritten and lost (P2).
+                                resp.request_focus();
+                                app.inner_click = true;
+                                app.note_code_lang_box_focus(idx, true);
+                                // Latch the press through its
+                                // release frame (dyn19 A): if
+                                // this seed frame is not the
+                                // press frame itself (the bar
+                                // only appeared mid-hold), the
+                                // `bar_pressed` latch above
+                                // never saw the press start and
+                                // the release would open the
+                                // block under the bar.
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(pressed_id, true)
+                                });
+                                (block_start, block_end) =
+                                    commit_other_code_lang_edit(
+                                        app,
+                                        &lang_edit,
+                                        block_start,
+                                        block_end,
+                                    );
+                                let state = CodeLangEdit {
                                     idx,
-                                    source_start: block.source_start,
-                                    selected: lang_edit
-                                        .as_ref()
-                                        .filter(|e| e.buf == buf)
-                                        .and_then(|e| e.selected),
-                                    buf,
+                                    source_start: block_start,
+                                    source_end: block_end,
+                                    buf: buf.clone(),
+                                    selected: None,
+                                    suggestions_hidden: false,
+                                };
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(edit_id, Some(state.clone()));
                                 });
-                            } else if resp.lost_focus() && editing_this {
-                                let escape =
-                                    ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                lang_edit = Some(state);
+                                // Stamp the seed (dyn19 A): a
+                                // quick click's release can
+                                // surrender this just-seeded
+                                // focus before it settles (the
+                                // row under the bar owns that
+                                // press in egui's snapshot), and
+                                // the lost-focus path below must
+                                // not read that as a blur commit.
+                                let seed_time = ui.input(|i| i.time);
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::new((
+                                            "code-lang-seed-time",
+                                            idx,
+                                        )),
+                                        (block.source_start, seed_time),
+                                    )
+                                });
+                            } else if resp.lost_focus()
+                                && editing_this
+                                // Only this block's own edit
+                                // commits/cancels here; another
+                                // block's edit in the slot (this
+                                // bar seeded over it, or a nested
+                                // sibling sharing the idx) is
+                                // not this input's to settle.
+                                && lang_edit.as_ref().is_some_and(|e| {
+                                    e.source_start == block.source_start
+                                })
+                                && !crate::menus::menu_press_swallowed(ui.ctx())
+                            {
+                                let (escape, enter, tab) = ui.input(|i| {
+                                    (
+                                        i.key_pressed(egui::Key::Escape),
+                                        i.key_pressed(egui::Key::Enter),
+                                        i.key_pressed(egui::Key::Tab),
+                                    )
+                                });
+                                commit_suggestion_override = enter || tab;
                                 // Clicking a suggestion also drops
                                 // focus; let the suggestion commit
                                 // instead of the half-typed text.
@@ -6665,13 +8935,74 @@ fn render_code(
                                         })
                                         .is_some_and(|r| r.contains(pos))
                                     });
-                                if escape {
-                                    cancel_edit = true;
-                                } else if !on_suggestions {
-                                    // Enter and blur both commit,
-                                    // like Typora.
-                                    if let Some(e) = &lang_edit {
-                                        commit = Some(e.buf.clone());
+                                // Release of the very press that
+                                // seeded this edit (dyn19 A,
+                                // quick fresh click): focus was
+                                // surrendered to the row under
+                                // the bar, not blurred by the
+                                // user — keep it in the box and
+                                // keep the suggestion list up,
+                                // as a held press does. A real
+                                // blur (pointer elsewhere, Tab,
+                                // or long after the seed) still
+                                // commits below.
+                                let seed_release_keep = !escape
+                                    && !enter
+                                    && !tab
+                                    && ui
+                                        .input(|i| {
+                                            i.pointer.interact_pos()
+                                        })
+                                        .is_some_and(|pos| {
+                                            resp.rect.contains(pos)
+                                        })
+                                    && ctx
+                                        .data_mut(|d| {
+                                            d.get_temp::<(usize, f64)>(
+                                                egui::Id::new((
+                                                    "code-lang-seed-time",
+                                                    idx,
+                                                )),
+                                            )
+                                        })
+                                        .is_some_and(|(start, at)| {
+                                            start == block.source_start
+                                                && ui.input(|i| i.time)
+                                                    - at
+                                                    <= 0.6
+                                        });
+                                if seed_release_keep {
+                                    app.inner_click = true;
+                                    resp.request_focus();
+                                } else {
+                                    match code_lang_lost_focus(
+                                    escape,
+                                    enter,
+                                    on_suggestions,
+                                ) {
+                                    CodeLangLostFocus::CommitKeepFocus => {
+                                        // Esc commits like Enter
+                                        // and the caret stays in
+                                        // the box (Typora, dyn18
+                                        // C); the suggestion list
+                                        // closes until the buffer
+                                        // changes again. A
+                                        // keyboard-selected
+                                        // suggestion still wins
+                                        // on Enter below; on Esc
+                                        // the typed text commits.
+                                        if let Some(e) = &lang_edit {
+                                            commit = Some(e.buf.clone());
+                                        }
+                                        commit_keep_focus = true;
+                                        resp.request_focus();
+                                    }
+                                    CodeLangLostFocus::Commit => {
+                                        if let Some(e) = &lang_edit {
+                                            commit = Some(e.buf.clone());
+                                        }
+                                    }
+                                    CodeLangLostFocus::DeferToSuggestion => {}
                                     }
                                 }
                             }
@@ -6688,8 +9019,22 @@ fn render_code(
                     });
                     // Autocomplete under the input while editing,
                     // filtered by what was typed (Typora-style).
-                    if editing_this && !cancel_edit {
-                        if let Some(edit) = &lang_edit.clone() {
+                    // `lang_edit` already reflects this frame's
+                    // focus gain (R16 D-169/D-199), except on
+                    // the editor-path press-seed frame, where
+                    // the list is deferred one frame behind
+                    // the button state (R20, see
+                    // `code_lang_press_defer`): Typora's press
+                    // surface barely changes, and laying the
+                    // list out in that frame made the first
+                    // change slow and high-variance.
+                    let editing_now =
+                        lang_edit.as_ref().is_some_and(|e| e.idx == idx);
+                    if editing_now && (commit.is_none() || commit_suggestion_override) && !press_defer {
+                        if let Some(edit) = &lang_edit
+                            .clone()
+                            .filter(|e| !e.suggestions_hidden)
+                        {
                             let suggestions = code_lang_suggestions(&edit.buf);
                             // Keyboard completion: arrows move the
                             // selection, Enter/Tab commit it.
@@ -6742,17 +9087,55 @@ fn render_code(
                                 // lost-focus check above needs the
                                 // real rect to defer to a click here.
                                 let mut suggest_rect = egui::Rect::NOTHING;
+                                // Window-render the list (dyn7 C):
+                                // all 43 language buttons used to
+                                // lay out on every frame the list
+                                // was up — including the press
+                                // frame whose first-change latency
+                                // is measured against Typora
+                                // (R18 median aligned 21 vs 20 ms
+                                // but with 61/127 ms spikes) —
+                                // while only ~7 rows fit the
+                                // 168 px viewport. `show_rows`
+                                // keeps the content height (and
+                                // scrollbar) identical; a hand-
+                                // rolled spacer version collapsed
+                                // to 3 rows and would not scroll
+                                // (add_space clamps to the
+                                // viewport-sized content rect).
+                                // `suggest_rect` is rebuilt as the
+                                // full union the lost-focus check
+                                // has always seen.
+                                let spacing_y = ui.spacing().item_spacing.y;
+                                let pitch = 20.0 + spacing_y;
+                                let total = suggestions.len();
                                 ui.with_layout(
                                     egui::Layout::top_down(egui::Align::Max),
                                     |ui| {
                                         egui::ScrollArea::vertical()
                                             .id_salt(("code-lang-suggest", idx))
                                             .max_height(168.0)
-                                            .show(ui, |ui| {
-                                                for (si, lang) in
-                                                    suggestions.iter().enumerate()
-                                                {
-                                                    let lang = *lang;
+                                            // The bar's horizontal row
+                                            // offers almost no height,
+                                            // so without this the area
+                                            // collapses to egui's 64 px
+                                            // minimum-scrolled floor
+                                            // (3 rows, no wheel travel)
+                                            // instead of the intended
+                                            // ~7-row viewport.
+                                            .min_scrolled_height(
+                                                (total as f32 * pitch
+                                                    - spacing_y)
+                                                    .min(168.0),
+                                            )
+                                            .show_rows(
+                                                ui,
+                                                20.0,
+                                                total,
+                                                |ui, range| {
+                                                    for si in range {
+                                                        let lang =
+                                                            suggestions[si];
                                                     let btn = ui.add_sized(
                                                         [182.0, 20.0],
                                                         egui::Button::new(
@@ -6769,15 +9152,34 @@ fn render_code(
                                                             },
                                                         ),
                                                     );
-                                                    suggest_rect =
-                                                        suggest_rect.union(btn.rect);
-                                                    if btn.clicked() {
-                                                        app.inner_click = true;
-                                                        commit =
-                                                            Some(lang.to_string());
+                                                    if suggest_rect
+                                                        == egui::Rect::NOTHING
+                                                    {
+                                                        let top = btn.rect.top()
+                                                            - si as f32 * pitch;
+                                                        suggest_rect =
+                                                            egui::Rect::from_min_max(
+                                                                egui::pos2(
+                                                                    btn.rect.left(),
+                                                                    top,
+                                                                ),
+                                                                egui::pos2(
+                                                                    btn.rect.right(),
+                                                                    top + total as f32
+                                                                        * pitch
+                                                                        - spacing_y,
+                                                                ),
+                                                            );
                                                     }
-                                                }
-                                            });
+                                                        if btn.clicked() && !crate::menus::menu_press_swallowed(ui.ctx()) {
+                                                            app.inner_click = true;
+                                                            commit = Some(
+                                                                lang.to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                },
+                                            );
                                     },
                                 );
                                 ctx.data_mut(|d| {
@@ -6793,18 +9195,57 @@ fn render_code(
     ctx.data_mut(|d| {
         d.insert_temp(overlay_id, bar_rect);
     });
-    if cancel_edit {
+    if bar_rect.is_positive() {
+        app.code_lang_box_rects.push((idx, bar_rect));
+    }
+    if let Some(typed) = commit {
         ctx.data_mut(|d| d.insert_temp(edit_id, None::<CodeLangEdit>));
-    } else if let Some(typed) = commit {
-        ctx.data_mut(|d| d.insert_temp(edit_id, None::<CodeLangEdit>));
-        if let Some(new_lang) = normalize_code_lang_input(&typed) {
+        let normalized = normalize_code_lang_input(&typed);
+        let mut new_end = block_end;
+        if let Some(new_lang) = &normalized {
             if new_lang != lang_name {
                 app.inner_click = true;
                 // Rewrites the fence and re-parses; the highlight
                 // cache is keyed by language, so the block
-                // re-highlights in the new language.
-                app.set_code_language_at(block.source_start, block.source_end, &new_lang);
+                // re-highlights in the new language. A
+                // suggestion pick lands in the same undo
+                // step as the typing before it (C-7).
+                let before = app.text.len() as isize;
+                app.set_code_language_live_at(block_start, block_end, new_lang);
+                new_end = (block_end as isize
+                    + (app.text.len() as isize - before))
+                    .max(block_start as isize) as usize;
             }
+        }
+        // Esc/Enter/blur/suggestion commit ends the
+        // undo session; typing on in the kept-focus box
+        // is a new step (C-7).
+        app.end_code_language_live_session();
+        if commit_keep_focus {
+            // Reseed the edit so the bar and the refocused
+            // input survive the commit (dyn18 C); the
+            // buffer shows the committed label (empty for
+            // the plain-text fence, whose hint reads
+            // "text"), or the typed text when it was not
+            // a writable language and nothing committed.
+            let buf = match &normalized {
+                Some(lang) if lang == "text" => String::new(),
+                Some(lang) => lang.clone(),
+                None => typed.clone(),
+            };
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    edit_id,
+                    Some(CodeLangEdit {
+                        idx,
+                        source_start: block_start,
+                        source_end: new_end,
+                        buf,
+                        selected: None,
+                        suggestions_hidden: true,
+                    }),
+                );
+            });
         }
     }
 }
@@ -7013,43 +9454,110 @@ fn table_column_widths(app: &mut OpenMdApp, ui: &mut Ui, block: &Block) -> Vec<f
     widths
 }
 
-/// Drop target for a row/column drag: given the rects along one axis,
-/// the pointer coordinate and the dragged index, return the final
-/// index `to` (in the list without the dragged item) and the screen
-/// position of the insertion line. `None` means "no move".
-fn drop_target(rects: &[egui::Rect], pos: f32, from: usize, horizontal: bool) -> Option<(usize, f32)> {
+/// Intent of a press on an invisible table grip (the column
+/// strip above the grid, the row strip left of it), judged
+/// from the pointer's travel since the press (dyn24-b, R35).
+/// The grips sense drags only while the table is hovered, and
+/// egui picks the drag target from the *previous* frame's
+/// widgets: whether a press just above the table (rich.md
+/// (235,366), inside the column strip) became a column drag
+/// or a document drag depended on whether a frame ran
+/// between the pointer arriving and the press — the column
+/// drag aborted the selection drag and typing after release
+/// in the last row was lost (489B) in about half the trials,
+/// where Typora always leaves a caret in the release cell
+/// (490B). So a grip press no longer starts a reorder at
+/// once: travelling along the strip (24px with at most 6px
+/// of drift toward the grid) is a reorder; entering the
+/// grid, or drifting more than 10px toward it first, is a
+/// document drag and the grip stays out of its way for the
+/// rest of the press. `horizontal` is the column grip
+/// (travel along x, grid below `grid_edge`); the row grip
+/// mirrors it (travel along y, grid right of `grid_edge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GripDragIntent {
+    Pending,
+    Reorder,
+    Document,
+}
+
+fn grip_drag_intent(
+    horizontal: bool,
+    press: egui::Pos2,
+    pos: egui::Pos2,
+    grid_edge: f32,
+) -> GripDragIntent {
+    let (along, toward_grid, entered_grid) = if horizontal {
+        (pos.x - press.x, pos.y - press.y, pos.y >= grid_edge)
+    } else {
+        (pos.y - press.y, pos.x - press.x, pos.x >= grid_edge)
+    };
+    if entered_grid || toward_grid > 10.0 {
+        GripDragIntent::Document
+    } else if along.abs() >= 24.0 && toward_grid.abs() <= 6.0 {
+        GripDragIntent::Reorder
+    } else {
+        GripDragIntent::Pending
+    }
+}
+
+/// Drop target for a column drag (dyn25-c, R36): the
+/// dragged column inserts *before* the column under
+/// the pointer — releasing A over B (760) is no move,
+/// releasing B over A (470) or C over A (300) moves
+/// it in front, releasing A over C (900) lands it
+/// between B and C. Midpoint semantics moved A past
+/// B at 760, which Typora does not. Returns the final
+/// index (list without the dragged item) and the
+/// insertion line x; `None` is "no move".
+fn col_drop_target(rects: &[egui::Rect], pos: f32, from: usize) -> Option<(usize, f32)> {
     let n = rects.len();
     if n == 0 || from >= n {
         return None;
     }
-    let range = |r: &egui::Rect| -> (f32, f32) {
-        if horizontal {
-            (r.min.x, r.max.x)
-        } else {
-            (r.min.y, r.max.y)
-        }
-    };
-    // Index (in the current list) before which the dragged item goes.
-    let mut insert_before: Option<usize> = None;
-    for (i, r) in rects.iter().enumerate() {
-        let (lo, hi) = range(r);
-        if pos < lo {
-            insert_before = Some(i);
-            break;
-        }
-        if pos <= hi {
-            let mid = (lo + hi) / 2.0;
-            insert_before = Some(if pos <= mid { i } else { i + 1 });
-            break;
-        }
-    }
-    let insert_before = insert_before.unwrap_or(n);
+    let insert_before = rects
+        .iter()
+        .position(|r| pos < r.max.x)
+        .unwrap_or(n);
     let line = if insert_before < n {
-        range(&rects[insert_before]).0
+        rects[insert_before].min.x
     } else {
-        range(&rects[n - 1]).1
+        rects[n - 1].max.x
     };
-    // Convert to the final index in the list without the dragged item.
+    let to = if insert_before <= from {
+        insert_before
+    } else {
+        insert_before - 1
+    };
+    if to == from {
+        return None;
+    }
+    Some((to, line))
+}
+
+/// Drop target for a row drag (dyn25-c, R36): midpoint
+/// semantics over *all* rows, header included, with
+/// the pointer read 10px up — row2 released at the
+/// header centre (390) or at 400 becomes the header,
+/// at 410/433 swaps with row1, at 452 stays; row1 at
+/// 452 stays, at 520 swaps. `from` is the all-rows
+/// index (body row + 1); returns the final all-rows
+/// index and the insertion line y.
+fn row_drop_target(rects: &[egui::Rect], pos: f32, from: usize) -> Option<(usize, f32)> {
+    let n = rects.len();
+    if n == 0 || from >= n {
+        return None;
+    }
+    let eff = pos - 10.0;
+    let insert_before = rects
+        .iter()
+        .position(|r| eff < (r.min.y + r.max.y) / 2.0)
+        .unwrap_or(n);
+    let line = if insert_before < n {
+        rects[insert_before].min.y
+    } else {
+        rects[n - 1].max.y
+    };
     let to = if insert_before <= from {
         insert_before
     } else {
@@ -7258,6 +9766,7 @@ fn render_table_cell_editor(
         FontId::new(size, app.body_font_family())
     };
     let out = egui::TextEdit::singleline(&mut text)
+        .interactive(!crate::menus::menu_press_edge(ui.ctx()))
         .id(egui::Id::new(("openmd-table-cell", idx, ri, ci)))
         .frame(false)
         .font(font)
@@ -7348,6 +9857,16 @@ fn render_table_cell_editor(
         app.edit_just_started = false;
     }
     if out.response.lost_focus() {
+        if crate::menus::menu_press_swallowed(ui.ctx()) {
+            out.response.request_focus();
+            return;
+        }
+        // Scrollbar-strip press: keep the cell session,
+        // as in render_editor (R27/dyn16 B).
+        if crate::menus::sbar_strip_pressed(ui.ctx()) {
+            out.response.request_focus();
+            return;
+        }
         // F-28/F-33: a cell session started this frame reports
         // the click's focus surrender as lost_focus; committing
         // here would close it before typing (see render_editor).
@@ -7358,7 +9877,203 @@ fn render_table_cell_editor(
         // Clicking another cell switches cells (handled by
         // the cell click interacts after the grid); clicking
         // outside the table commits. Escape is handled by
-        // the shortcut layer (cancel), never commit here.
+        // the shortcut layer (escape_edit commits), never here.
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let in_table = pointer.is_some_and(|pos| {
+            app.table_layouts
+                .values()
+                .any(|l| l.table_rect.expand(4.0).contains(pos))
+                || app
+                    .table_trailing_rect
+                    .is_some_and(|(bidx, r)| bidx == idx && r.expand(4.0).contains(pos))
+        });
+        if !in_table && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            app.completion = None;
+            // Clicking the blank area below the document
+            // drops a single untyped empty paragraph
+            // instead of materializing it (R28,
+            // Typora-measured); clicking another block
+            // materializes it like Ctrl+S/Esc. The
+            // click-below handler (begin_trailing_
+            // paragraph) applies the same rule if it
+            // runs first.
+            let below_last = pointer.is_some_and(|pos| {
+                app.sel_block_rects
+                    .last()
+                    .is_some_and(|b| {
+                        b.idx + 1 == app.parsed.blocks.len()
+                            && pos.y > b.rect.bottom() + 4.0
+                            && pos.x >= b.rect.left()
+                            && pos.x <= b.rect.right()
+                    })
+                    && !app
+                        .sel_block_rects
+                        .iter()
+                        .any(|b| b.rect.contains(pos))
+            });
+            if below_last {
+                app.commit_edit_discarding_table_trailing();
+            } else {
+                app.commit_edit();
+            }
+        }
+    }
+}
+
+/// The empty paragraph below the table being edited (R27:
+/// Enter on the last row exits the table into it). The
+/// edit buffer carries it as a trailing blank paragraph
+/// (`table source + "\n\n"`); this field edits only that
+/// slice. Typing makes the buffer structural (table +
+/// paragraph), so the commit splits it and editing
+/// continues in the real paragraph block — the same
+/// landing heading Enter produces. Blurring without
+/// typing normalizes the blank paragraph away.
+fn render_table_trailing_para(app: &mut OpenMdApp, ui: &mut Ui, idx: usize) {
+    if app.editing != Some(idx) || !app.table_trailing_para() {
+        if app.table_trailing_rect.is_some_and(|(bidx, _)| bidx == idx) {
+            app.table_trailing_rect = None;
+        }
+        return;
+    }
+    let core_len = app.edit_buf.trim_end_matches(['\n', '\r']).len();
+    let suffix = &app.edit_buf[core_len..];
+    let para_start = core_len
+        + suffix.rfind("\n\n").map(|p| p + 2).unwrap_or(suffix.len());
+    let mut text = app.edit_buf[para_start..].to_string();
+    let next_block = app.parsed.blocks.get(idx + 1);
+    // Table -> paragraph gap, minus the column's 3px row
+    // spacing the caller-side gap calibration already
+    // folds in; the row's trailing gap is the paragraph's
+    // (see render_block_row_inner).
+    let gap = block_gap_after(app, &BlockKind::Table, next_block) - 3.0;
+    ui.add_space(gap.max(0.0));
+    let pitch = app.font_size()
+        * app.zoom
+        * app.line_height_mult().max(1.6875);
+    let width = ui.available_width();
+    let out = egui::TextEdit::multiline(&mut text)
+        .interactive(!crate::menus::menu_press_edge(ui.ctx()))
+        .id(egui::Id::new(("openmd-table-trailing-para", idx)))
+        .frame(false)
+        .font(FontId::new(
+            app.font_size() * app.zoom,
+            app.body_font_family(),
+        ))
+        .margin(egui::Margin {
+            left: 4,
+            right: 4,
+            top: 4,
+            bottom: 4,
+        })
+        .desired_width(width)
+        .desired_rows(1)
+        .min_size(egui::vec2(width, pitch))
+        .show(ui);
+    app.table_trailing_rect = Some((idx, out.response.rect));
+    app.inner_click = true;
+    let cursor_below = app.table_cursor_in_trailing_para();
+    if out.response.changed() {
+        app.note_typing();
+        app.edit_buf.replace_range(para_start.., &text);
+        app.prev_edit_buf = app.edit_buf.clone();
+        let local_char = out
+            .cursor_range
+            .map(|r| r.primary.index)
+            .unwrap_or_else(|| text.chars().count());
+        let local_byte = text
+            .char_indices()
+            .nth(local_char)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len());
+        let at = para_start + local_byte.min(text.len());
+        app.edit_cursor = Some(at..at);
+        // First real character: split table + paragraph
+        // and continue editing in the paragraph. The
+        // paragraph editor renders later this same frame
+        // and would read the same Text event again
+        // (typing V landed as VV), so consume the text
+        // events this field already applied.
+        if app.maybe_commit_structural_edit(at) {
+            // Same consumption as render_editor, IME
+            // commit included: a Chinese IME's first
+            // composed character otherwise lands twice
+            // (dyn16 review P2-1).
+            consume_applied_text_events(ui.ctx());
+        }
+        return;
+    }
+    if out.response.has_focus() {
+        app.edit_focused = true;
+        app.edit_widget_id = Some(out.response.id);
+        app.edit_surface = crate::app::EditSurface::Preview;
+        if app.pending_edit_cursor.is_none() {
+            if let Some(r) = out.cursor_range {
+                let sorted = r.as_sorted_char_range();
+                let (ls, le) =
+                    char_range_to_byte_range(&text, sorted.start, sorted.end);
+                app.edit_cursor = Some(para_start + ls..para_start + le);
+            }
+        }
+    }
+    ui.ctx().memory_mut(|m| {
+        m.set_focus_lock_filter(
+            out.response.id,
+            egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        );
+    });
+    if !app.doc_editor_ids.contains(&out.response.id) {
+        app.doc_editor_ids.push(out.response.id);
+    }
+    // Landing here (last-row Enter, save-restore, click):
+    // pending cursor is in whole-buffer coordinates.
+    if cursor_below && (app.edit_just_started || app.pending_edit_cursor.is_some()) {
+        out.response.request_focus();
+        if let Some(pending) = app.pending_edit_cursor.take() {
+            let sorted = pending.as_sorted_char_range();
+            let (bs, be) =
+                char_range_to_byte_range(&app.edit_buf, sorted.start, sorted.end);
+            let local = |byte: usize| {
+                let clamped = byte.clamp(para_start, app.edit_buf.len());
+                app.edit_buf[para_start..clamped].chars().count()
+            };
+            let mut state = out.state.clone();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(local(bs)),
+                egui::text::CCursor::new(local(be)),
+            )));
+            state.store(ui.ctx(), out.response.id);
+            app.edit_cursor = Some(bs..be);
+        }
+        app.edit_just_started = false;
+    }
+    if out.response.lost_focus() {
+        if crate::menus::menu_press_swallowed(ui.ctx()) {
+            out.response.request_focus();
+            return;
+        }
+        // Scrollbar-strip press (either button): keep
+        // the empty-paragraph session, as in
+        // render_editor / the cell editor (R27/dyn16 B).
+        // Committing here materialized the empty
+        // paragraph on a bare-track click/right-click
+        // (dyn16 review P2-4).
+        if crate::menus::sbar_strip_pressed(ui.ctx()) {
+            out.response.request_focus();
+            return;
+        }
+        // Clicking a cell switches back into the table
+        // (cell-switch interacts); clicking elsewhere
+        // commits. Clicking the blank area below the
+        // document drops a single untyped empty
+        // paragraph instead of materializing it (R28,
+        // Typora-measured); clicking another block
+        // materializes it like Ctrl+S/Esc.
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let in_table = pointer.is_some_and(|pos| {
             app.table_layouts
@@ -7367,7 +10082,25 @@ fn render_table_cell_editor(
         });
         if !in_table && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             app.completion = None;
-            app.commit_edit();
+            let below_last = pointer.is_some_and(|pos| {
+                app.sel_block_rects
+                    .last()
+                    .is_some_and(|b| {
+                        b.idx + 1 == app.parsed.blocks.len()
+                            && pos.y > b.rect.bottom() + 4.0
+                            && pos.x >= b.rect.left()
+                            && pos.x <= b.rect.right()
+                    })
+                    && !app
+                        .sel_block_rects
+                        .iter()
+                        .any(|b| b.rect.contains(pos))
+            });
+            if below_last {
+                app.commit_edit_discarding_table_trailing();
+            } else {
+                app.commit_edit();
+            }
         }
     }
 }
@@ -7416,9 +10149,57 @@ fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
         // the table (click), never on hover, and it sits in
         // the gap directly above the table (R3 D-42) instead
         // of over the heading above.
-        let table_active = app.focus_block == Some(idx)
-            || app.editing == Some(idx)
-            || app.table_drag.is_some();
+        // R27: cursor in the empty paragraph below the
+        // table (last-row Enter exit) is no longer in the
+        // table — Typora hides the toolbar there.
+        let cursor_below_table = app.editing == Some(idx)
+            && app.table_cursor_in_trailing_para();
+        let table_active = !cursor_below_table
+            && (app.focus_block == Some(idx)
+                || app.editing == Some(idx)
+                || app.table_drag.is_some());
+        // Arm the grip/toolbar press zone on hover
+        // (dyn25-c, R36): hovering the table (or its
+        // toolbar strip) with no button down latches
+        // the armed state Typora's handles need; a
+        // teleport press with no prior hover stays a
+        // document drag. An active table (cursor in it)
+        // is armed at once. The left margin fringe is
+        // outside the hover rect, so dwelling there
+        // alone never arms.
+        {
+            let (time, button_down) = ui.input(|i| {
+                (
+                    i.time,
+                    i.pointer.button_down(egui::PointerButton::Primary),
+                )
+            });
+            if table_active && !button_down {
+                // Not while a drag is in flight: a document
+                // drag into the table sets focus_block, and
+                // arming mid-drag would let the row grip
+                // claim an unarmed left-margin drag.
+                let entry = app.table_grip_armed.entry(key).or_insert(time - 10.0);
+                *entry = entry.min(time - 10.0);
+            } else if !button_down {
+                if let Some(pos) = pointer {
+                    let over = app.table_layouts.get(&key).is_some_and(|layout| {
+                        layout
+                            .table_rect
+                            .expand2(egui::vec2(4.0, 34.0))
+                            .contains(pos)
+                    });
+                    let moved = app
+                        .table_hover_last_pos
+                        .get(&key)
+                        .is_some_and(|prev| *prev != pos);
+                    if over && moved {
+                        app.table_grip_armed.entry(key).or_insert(time);
+                    }
+                    app.table_hover_last_pos.insert(key, pos);
+                }
+            }
+        }
         // Refresh this table's recorded button rects below (only
         // re-recorded while the toolbar is actually shown, so a
         // hidden toolbar can never receive a routed click).
@@ -7498,18 +10279,31 @@ fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                             egui::vec2(18.0, bar_h),
                         );
                         let hovered = hover_pos.is_some_and(|pos| rect.contains(pos));
+                        // Hover/pressed face on every button,
+                        // including the current-alignment one
+                        // (R12 D-154: it only drew its outline, so
+                        // hovering/pressing it changed nothing).
+                        // Pressed is one step darker than hovered,
+                        // matching Typora's two-step change.
+                        let pressed = hovered
+                            && ui.input(|i| i.pointer.primary_down());
+                        if pressed || hovered {
+                            painter.rect_filled(
+                                rect,
+                                2.0,
+                                crate::theme::blend(
+                                    app.theme.bg,
+                                    app.theme.text,
+                                    if pressed { 0.16 } else { 0.08 },
+                                ),
+                            );
+                        }
                         if *current {
                             painter.rect_stroke(
                                 rect.shrink(0.5),
                                 2.0,
                                 egui::Stroke::new(1.0_f32, muted),
                                 egui::StrokeKind::Inside,
-                            );
-                        } else if hovered {
-                            painter.rect_filled(
-                                rect,
-                                2.0,
-                                crate::theme::blend(app.theme.bg, app.theme.text, 0.08),
                             );
                         }
                         if hovered {
@@ -7595,6 +10389,7 @@ fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                         // deduped by frame against the row
                         // route when the bar overlaps a row.
                         if app.table_toolbar_click_frame != frame_nr
+                            && !crate::menus::menu_press_swallowed(ui.ctx())
                             && ui.input(|i| i.pointer.any_click())
                             && ui
                                 .input(|i| i.pointer.interact_pos())
@@ -7633,6 +10428,7 @@ fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                         );
                         let area = egui::Area::new(egui::Id::new(("openmd-table-toolbar-menu", idx)))
                             .order(egui::Order::Foreground)
+                            .fade_in(false)
                             .fixed_pos(menu_pos)
                             .show(ui.ctx(), |ui| {
                                 egui::Frame::new()
@@ -7650,7 +10446,7 @@ fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
                                         crate::menus::table_toolbar_menu(app, ui, idx);
                                     });
                             });
-                        let clicked_outside = ui.input(|i| i.pointer.any_click())
+                        let clicked_outside = ui.input(|i| i.pointer.any_pressed())
                             && ui
                                 .input(|i| i.pointer.interact_pos())
                                 .is_some_and(|pos| {
@@ -7712,6 +10508,9 @@ fn render_table(app: &mut OpenMdApp, ui: &mut Ui, block: &Block, idx: usize, int
             }
         });
     });
+    if interactive {
+        render_table_trailing_para(app, ui, idx);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7795,7 +10594,10 @@ fn render_table_body(
     // the cell containing the edit cursor, else nearest
     // preceding (same rule as Tab navigation).
     let active_cell: Option<(usize, usize)> =
-        if interactive && app.editing == Some(idx) {
+        if interactive
+            && app.editing == Some(idx)
+            && !app.table_cursor_in_trailing_para()
+        {
             let cursor = app
                 .edit_cursor
                 .clone()
@@ -8073,8 +10875,8 @@ fn render_table_body(
     // While editing, clicking another cell switches to it
     // (commit + re-enter so the previous cell re-renders
     // parsed). The active cell keeps its own TextEdit clicks.
-    if let Some(active) = active_cell {
-        if app.editing == Some(idx) {
+    if app.editing == Some(idx) {
+        if let Some(active) = active_cell.or(Some((usize::MAX, usize::MAX))) {
             let mut switch: Option<(usize, usize, f32)> = None;
             for (ri, row_r) in layout.row_rects.iter().enumerate() {
                 for (ci, col_r) in layout.col_rects.iter().enumerate() {
@@ -8093,7 +10895,7 @@ fn render_table_body(
                         egui::Id::new(("openmd-table-cell-click", idx, ri, ci)),
                         egui::Sense::click(),
                     );
-                    if resp.clicked() {
+                    if resp.clicked() && !crate::menus::menu_press_swallowed(ui.ctx()) {
                         let frac = ui
                             .input(|i| i.pointer.interact_pos())
                             .map(|pos| {
@@ -8160,7 +10962,7 @@ fn render_table_body(
         let hovered = resp.hovered() || resp.dragged();
         let dragged = resp.dragged();
         let drag_dx = resp.drag_delta().x;
-        if resp.drag_started() && table_hovered {
+        if resp.drag_started() && table_hovered && !crate::menus::menu_press_swallowed(ui.ctx()) {
             ui.ctx().data_mut(|d| d.insert_temp(sep_active_id, true));
         }
         if resp.drag_stopped() {
@@ -8206,25 +11008,56 @@ fn render_table_body(
             } else {
                 egui::Sense::hover()
             };
-            let hit_rect = egui::Rect::from_center_size(
-                egui::pos2(col_r.center().x, data_rect.min.y - 5.0),
-                egui::vec2(col_r.width(), 10.0),
+            // The grip band is 11..6px above the grid
+            // (dyn25-c): y366 grips at grid top 373,
+            // y361 is document, y367 is header.
+            let hit_rect = egui::Rect::from_min_max(
+                egui::pos2(col_r.min.x, data_rect.min.y - 11.0),
+                egui::pos2(col_r.max.x, data_rect.min.y - 6.0),
             );
-            let resp = ui.interact(
-                hit_rect,
-                ui.id().with(("table-col-grip", idx, ci)),
-                sense,
-            );
-            if resp.drag_started() {
-                app.table_drag = Some(TableDrag::Col { key, from: ci });
-                app.inner_click = true;
+            let grip_id = ui.id().with(("table-col-grip", idx, ci));
+            // Latched once this press reads as a document
+            // drag (see `grip_drag_intent`): the grip must
+            // not claim it later when the pointer happens
+            // to travel horizontally inside the grid.
+            let doc_intent_id = grip_id.with("doc-intent");
+            let mut doc_intent: bool =
+                ui.ctx().data(|d| d.get_temp(doc_intent_id)).unwrap_or(false);
+            let resp = ui.interact(hit_rect, grip_id, sense);
+            if resp.dragged()
+                && app.table_drag.is_none()
+                && !doc_intent
+                && !crate::menus::menu_press_swallowed(ui.ctx())
+            {
+                let (press, pos) = ui.input(|i| {
+                    (i.pointer.press_origin(), i.pointer.latest_pos())
+                });
+                if let (Some(press), Some(pos)) = (press, pos) {
+                    // The strip's left fringe (toolbar
+                    // icon gap, press x < left+22) never
+                    // reorders, armed or not (dyn25-c).
+                    if press.x < layout.table_rect.min.x + 22.0 {
+                        doc_intent = true;
+                    }
+                    match grip_drag_intent(true, press, pos, data_rect.min.y) {
+                        GripDragIntent::Reorder if !doc_intent => {
+                            app.table_drag =
+                                Some(TableDrag::Col { key, from: ci });
+                            app.inner_click = true;
+                        }
+                        GripDragIntent::Reorder => {}
+                        GripDragIntent::Document => doc_intent = true,
+                        GripDragIntent::Pending => {}
+                    }
+                }
             }
             if resp.drag_stopped() {
+                doc_intent = false;
                 if let Some(TableDrag::Col { key: k, from }) = app.table_drag.take() {
                     if k == key {
                         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                             if let Some((to, _)) =
-                                drop_target(&layout.col_rects, pos.x, from, true)
+                                col_drop_target(&layout.col_rects, pos.x, from)
                             {
                                 app.table_pending_move =
                                     Some((idx, TableDrag::Col { key, from }, to));
@@ -8233,6 +11066,8 @@ fn render_table_body(
                     }
                 }
             }
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(doc_intent_id, doc_intent));
         }
     }
     // Row drag handles (drag a body row to reorder it),
@@ -8253,21 +11088,54 @@ fn render_table_body(
         } else {
             egui::Sense::hover()
         };
-        let resp = ui.interact(grip_rect, egui::Id::new(("table-rowgrip", idx, bi)), sense);
-        let hovered = resp.hovered() || resp.dragged();
-        let drag_started = resp.drag_started();
-        let drag_stopped = resp.drag_stopped();
-        let _ = hovered;
-        if drag_started {
-            app.table_drag = Some(TableDrag::Row { key, from: bi });
-            app.inner_click = true;
+        let grip_id = egui::Id::new(("table-rowgrip", idx, bi));
+        // Same intent gate as the column grip: a press in
+        // the left margin that travels into the grid is a
+        // document drag (collapse caret), not a row drag.
+        let doc_intent_id = grip_id.with("doc-intent");
+        let mut doc_intent: bool =
+            ui.ctx().data(|d| d.get_temp(doc_intent_id)).unwrap_or(false);
+        let resp = ui.interact(grip_rect, grip_id, sense);
+        if resp.dragged()
+            && app.table_drag.is_none()
+            && !doc_intent
+            && !crate::menus::menu_press_swallowed(ui.ctx())
+        {
+            let (press, pos) =
+                ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
+            if let (Some(press), Some(pos)) = (press, pos) {
+                // The left-margin fringe reorders only
+                // once the table has been hovered
+                // (dyn25-c: unarmed vertical drag at
+                // x210 does nothing, armed swaps); a
+                // press at the grid edge (x>=left)
+                // grips unhovered.
+                let armed = app
+                    .table_grip_armed
+                    .get(&key)
+                    .is_some_and(|t| ui.input(|i| i.time) - t >= 0.025);
+                if !armed && press.x < layout.table_rect.min.x {
+                    doc_intent = true;
+                }
+                match grip_drag_intent(false, press, pos, layout.table_rect.min.x) {
+                    GripDragIntent::Reorder if !doc_intent => {
+                        app.table_drag = Some(TableDrag::Row { key, from: bi });
+                        app.inner_click = true;
+                    }
+                    GripDragIntent::Reorder => {}
+                    GripDragIntent::Document => doc_intent = true,
+                    GripDragIntent::Pending => {}
+                }
+            }
         }
-        if drag_stopped {
+        if resp.drag_stopped() {
+            doc_intent = false;
             if let Some(TableDrag::Row { key: k, from }) = app.table_drag.take() {
                 if k == key {
                     if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                        let rects: Vec<egui::Rect> = layout.row_rects[1..].to_vec();
-                        if let Some((to, _)) = drop_target(&rects, pos.y, from, false) {
+                        if let Some((to, _)) =
+                            row_drop_target(&layout.row_rects, pos.y, from + 1)
+                        {
                             app.table_pending_move =
                                 Some((idx, TableDrag::Row { key, from }, to));
                         }
@@ -8275,6 +11143,8 @@ fn render_table_body(
                 }
             }
         }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(doc_intent_id, doc_intent));
     }
     // Drop highlight while a row/column of this table is dragged.
     if let Some(drag) = app.table_drag {
@@ -8286,12 +11156,12 @@ fn render_table_body(
             let pos = ui
                 .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
             if let Some(pos) = pos {
-                let (rects, coord) = if horizontal {
-                    (layout.col_rects.clone(), pos.x)
+                let target = if horizontal {
+                    col_drop_target(&layout.col_rects, pos.x, from)
                 } else {
-                    (layout.row_rects[1..].to_vec(), pos.y)
+                    row_drop_target(&layout.row_rects, pos.y, from + 1)
                 };
-                if let Some((_, line)) = drop_target(&rects, coord, from, horizontal) {
+                if let Some((_, line)) = target {
                     let (a, b) = if horizontal {
                         (
                             egui::pos2(line, data_rect.min.y),
@@ -8319,7 +11189,7 @@ fn render_table_body(
     if let Some((bidx, drag, to)) = app.table_pending_move.take() {
         match drag {
             TableDrag::Row { from, .. } => {
-                app.table_edit(bidx, |src| crate::util::table_move_row(src, from, to))
+                app.table_edit(bidx, |src| crate::util::table_move_row_to(src, from, to))
             }
             TableDrag::Col { from, .. } => {
                 app.table_edit(bidx, |src| crate::util::table_move_col(src, from, to))
@@ -8329,17 +11199,376 @@ fn render_table_body(
 }
 
 /// Re-exported so other modules share one highlight cache type.
-/// Key: (theme name, language, code hash, code length) — see
-/// `code_hash`; the block text itself is never copied into a key.
+/// Key: (theme name, code theme, language, code hash, code
+/// length, modal dim alpha) — see `code_hash`; the block
+/// text itself is never copied into a key.
 /// LRU list (most recent last), bounded in `highlight`: the old
 /// HashMap deep-cloned the highlighted runs on every hit (every
 /// frame, every visible code block) and cleared *everything*
 /// past 64 entries, so scrolling a code-dense document past 64
 /// blocks re-ran syntect for the whole viewport each frame.
-pub type HlCache = Vec<((&'static str, Option<&'static str>, String, u64, usize), std::sync::Arc<HlLines>)>;
+pub type HlCache = Vec<(
+    (
+        &'static str,
+        Option<&'static str>,
+        String,
+        u64,
+        usize,
+        Option<u8>,
+    ),
+    std::sync::Arc<HlLines>,
+)>;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dyn24b_grip_drag_intent_table_above() {
+        // R35 rich.md geometry: press (235,366) in the
+        // column strip, grid top ~375, drag steps to
+        // (630,472). The first step is still pending, the
+        // second has entered the grid: a document drag,
+        // never a column reorder, whichever frame the
+        // press landed in.
+        use super::GripDragIntent::*;
+        let press = egui::pos2(235.0, 366.0);
+        assert_eq!(
+            super::grip_drag_intent(true, press, press, 375.0),
+            Pending
+        );
+        assert_eq!(
+            super::grip_drag_intent(true, press, egui::pos2(263.0, 374.0), 375.0),
+            Pending
+        );
+        assert_eq!(
+            super::grip_drag_intent(true, press, egui::pos2(291.0, 381.0), 375.0),
+            Document
+        );
+        // Coalesced steps read as document at once.
+        assert_eq!(
+            super::grip_drag_intent(true, press, egui::pos2(630.0, 472.0), 375.0),
+            Document
+        );
+        // Travelling along the strip is a reorder, either
+        // direction, with a few px of drift.
+        assert_eq!(
+            super::grip_drag_intent(true, press, egui::pos2(300.0, 368.0), 375.0),
+            Reorder
+        );
+        assert_eq!(
+            super::grip_drag_intent(true, press, egui::pos2(180.0, 363.0), 375.0),
+            Reorder
+        );
+        // A slow diagonal into the grid never reads as a
+        // reorder on the way (drift grows past 6px before
+        // the along-strip travel can claim it).
+        assert_eq!(
+            super::grip_drag_intent(true, press, egui::pos2(259.0, 372.5), 375.0),
+            Pending
+        );
+        // Row grip mirrors it: press in the left margin,
+        // grid right of x218.
+        let press = egui::pos2(210.0, 433.0);
+        assert_eq!(
+            super::grip_drag_intent(false, press, egui::pos2(218.0, 461.0), 218.0),
+            Document
+        );
+        assert_eq!(
+            super::grip_drag_intent(false, press, egui::pos2(212.0, 500.0), 218.0),
+            Reorder
+        );
+        assert_eq!(
+            super::grip_drag_intent(false, press, egui::pos2(214.0, 450.0), 218.0),
+            Pending
+        );
+    }
+
+    #[test]
+    fn dyn25c_drop_targets_match_typora() {
+        // rich.md geometry in OpenMD: columns
+        // 214-533/533-857/857-1177, rows header
+        // 373-411, body 411-450, 450-489 (dyn25-c).
+        let cols = vec![
+            egui::Rect::from_min_max(egui::pos2(214.0, 373.0), egui::pos2(533.0, 489.0)),
+            egui::Rect::from_min_max(egui::pos2(533.0, 373.0), egui::pos2(857.0, 489.0)),
+            egui::Rect::from_min_max(egui::pos2(857.0, 373.0), egui::pos2(1177.0, 489.0)),
+        ];
+        // Column: insert before the column under the
+        // pointer. A over B is no move, B/C over A move
+        // in front, A over C lands between B and C.
+        assert_eq!(super::col_drop_target(&cols, 760.0, 0), None);
+        assert_eq!(super::col_drop_target(&cols, 470.0, 0), None);
+        assert_eq!(super::col_drop_target(&cols, 470.0, 1).map(|t| t.0), Some(0));
+        assert_eq!(super::col_drop_target(&cols, 300.0, 2).map(|t| t.0), Some(0));
+        assert_eq!(super::col_drop_target(&cols, 900.0, 0).map(|t| t.0), Some(1));
+        assert_eq!(super::col_drop_target(&cols, 1055.0, 1), None);
+        assert_eq!(super::col_drop_target(&cols, 560.0, 1), None);
+        assert_eq!(super::col_drop_target(&cols, 180.0, 1).map(|t| t.0), Some(0));
+        let rows = vec![
+            egui::Rect::from_min_max(egui::pos2(214.0, 373.0), egui::pos2(1177.0, 411.0)),
+            egui::Rect::from_min_max(egui::pos2(214.0, 411.0), egui::pos2(1177.0, 450.0)),
+            egui::Rect::from_min_max(egui::pos2(214.0, 450.0), egui::pos2(1177.0, 489.0)),
+        ];
+        // Row: midpoint over all rows, pointer read
+        // 10px up. Row2 (all-rows 2) over the header
+        // becomes the header; at 410/433 swaps; at 452
+        // stays. Row1 at 452 stays, at 520 swaps.
+        assert_eq!(super::row_drop_target(&rows, 390.0, 2).map(|t| t.0), Some(0));
+        assert_eq!(super::row_drop_target(&rows, 400.0, 2).map(|t| t.0), Some(0));
+        assert_eq!(super::row_drop_target(&rows, 410.0, 2).map(|t| t.0), Some(1));
+        assert_eq!(super::row_drop_target(&rows, 433.0, 2).map(|t| t.0), Some(1));
+        assert_eq!(super::row_drop_target(&rows, 452.0, 2), None);
+        assert_eq!(super::row_drop_target(&rows, 495.0, 2), None);
+        assert_eq!(super::row_drop_target(&rows, 410.0, 1), None);
+        assert_eq!(super::row_drop_target(&rows, 452.0, 1), None);
+        assert_eq!(super::row_drop_target(&rows, 520.0, 1).map(|t| t.0), Some(2));
+    }
+
+    #[test]
+    fn dyn16_review_table_gap_bound_to_editing_table() {
+        // P2-2: only the table being edited, with the
+        // trailing empty paragraph, takes the paragraph
+        // gap; another table (or another block's
+        // trailing blank) must not move every table.
+        assert!(super::table_row_gap_is_para(true, Some(2), 2, true));
+        assert!(!super::table_row_gap_is_para(true, Some(0), 2, true));
+        assert!(!super::table_row_gap_is_para(true, None, 2, true));
+        assert!(!super::table_row_gap_is_para(true, Some(2), 2, false));
+        assert!(!super::table_row_gap_is_para(false, Some(2), 2, true));
+    }
+
+    #[test]
+    fn dyn16_review_consume_applied_text_includes_ime_commit() {
+        // P2-1: Text/Paste/IME-commit already applied by
+        // the empty-paragraph editor are consumed before
+        // the structural re-entry; preedit and keys stay.
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::Text("v".into()),
+                egui::Event::Paste("p".into()),
+                egui::Event::Ime(egui::ImeEvent::Commit("\u{4f60}".into())),
+                egui::Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+                egui::Event::Key {
+                    key: egui::Key::S,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+            ],
+            ..Default::default()
+        };
+        let remaining = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let remaining2 = remaining.clone();
+        let _ = ctx.run(input, |ctx| {
+            super::consume_applied_text_events(ctx);
+            *remaining2.borrow_mut() = ctx.input(|i| i.events.clone());
+        });
+        let remaining = remaining.borrow();
+        assert_eq!(remaining.len(), 2, "{remaining:?}");
+        assert!(matches!(
+            remaining[0],
+            egui::Event::Ime(egui::ImeEvent::Preedit(_))
+        ));
+        assert!(matches!(remaining[1], egui::Event::Key { .. }));
+    }
+
+    #[test]
+    fn dyn13c_heading_edit_top_space_mirrors_rendered() {
+        // Github: first-block heading keeps its 11px top
+        // space in the editor (the missing space shifted
+        // content -9px on Ctrl+Home and made a wheel
+        // notch read 129px, R24); mid-document levels
+        // keep their margin tops (H1 4, H2/H3 0, H4-6 5).
+        let typo = &crate::theme::github_theme().typo;
+        assert_eq!(super::heading_edit_top_space(typo, 1, 0, 1.0), 11.0);
+        assert_eq!(super::heading_edit_top_space(typo, 2, 0, 1.0), 11.0);
+        assert_eq!(super::heading_edit_top_space(typo, 1, 3, 1.0), 4.0);
+        assert_eq!(super::heading_edit_top_space(typo, 2, 3, 1.0), 0.0);
+        assert_eq!(super::heading_edit_top_space(typo, 3, 3, 1.0), 0.0);
+        assert_eq!(super::heading_edit_top_space(typo, 4, 3, 1.0), 5.0);
+        assert_eq!(super::heading_edit_top_space(typo, 6, 3, 1.0), 5.0);
+        // Scale is font_size / 16 * zoom.
+        assert_eq!(super::heading_edit_top_space(typo, 1, 0, 1.5), 16.5);
+        // Display themes: the first-block space is large
+        // and must not vanish in the editor either.
+        let night = &crate::theme::night_theme().typo;
+        assert_eq!(super::heading_edit_top_space(night, 1, 0, 1.0), 78.0);
+        assert_eq!(super::heading_edit_top_space(night, 2, 3, 1.0), 10.0);
+        assert_eq!(super::heading_edit_top_space(night, 6, 3, 1.0), 14.0);
+        let newsprint = &crate::theme::newsprint_theme().typo;
+        assert_eq!(super::heading_edit_top_space(newsprint, 1, 0, 1.0), 68.0);
+        assert_eq!(super::heading_edit_top_space(newsprint, 2, 3, 1.0), 22.0);
+        let pixyll = &crate::theme::pixyll_theme().typo;
+        assert_eq!(super::heading_edit_top_space(pixyll, 1, 0, 1.0), 84.0);
+        assert_eq!(super::heading_edit_top_space(pixyll, 6, 3, 1.0), 6.0);
+        let whitey = &crate::theme::whitey_theme().typo;
+        assert_eq!(super::heading_edit_top_space(whitey, 1, 0, 1.0), 128.0);
+        assert_eq!(super::heading_edit_top_space(whitey, 2, 3, 1.0), 9.0);
+        // Font 14 (D-03) at zoom 1: scale 14/16.
+        assert_eq!(super::heading_edit_top_space(whitey, 1, 0, 0.875), 112.0);
+    }
+
+    #[test]
+    fn dyn13c_heading_edit_bottom_margin_scales() {
+        // Sans body font: TextEdit's minimum row height
+        // (~1.44x size) dominates the 1.3x galley row, so
+        // the extra over the rendered 1.25x row is
+        // ~0.19x the heading size. Github 16px: H1/H2/H6
+        // sizes 36/29.12/16.48 -> -7/-6/-3 (the old
+        // constant -7 left sentinel 0/-1/-4).
+        let sans = |size: f32| super::heading_edit_bottom_margin(size, 1.44 * size, 18.0);
+        assert_eq!(sans(36.0), -7);
+        assert_eq!(sans(29.12), -6);
+        assert_eq!(sans(16.48), -3);
+        // Night 16px H1/H6 sizes 40/16.
+        assert_eq!(sans(40.0), -8);
+        assert_eq!(sans(16.0), -3);
+        // Font 14 (D-03) Github H1/H2 sizes 31.5/25.48.
+        assert_eq!(sans(31.5), -6);
+        assert_eq!(sans(25.48), -5);
+        // Zoom 2 Github H1: font_size() clamps the
+        // doubled 16 to 32 and the heading size doubles
+        // again to 144, so the margin must grow with it
+        // (a constant -7 would leave ~+20 sentinel).
+        assert_eq!(sans(144.0), -27);
+        // Serif themes: the font row height is under the
+        // 1.3x galley row, so the extra is exactly
+        // 0.05x size. Whitey 16px H1/H2/H6 sizes
+        // 61/36/21 -> -3/-2/-1 (old -7 plus the old
+        // editor rule left sentinel +1/-17/-6).
+        let serif = |size: f32| super::heading_edit_bottom_margin(size, 1.2 * size, 18.0);
+        assert_eq!(serif(61.0), -3);
+        assert_eq!(serif(36.0), -2);
+        assert_eq!(serif(21.0), -1);
+        // Newsprint/Pixyll 16px H1 sizes 31/60.
+        assert_eq!(serif(31.0), -2);
+        assert_eq!(serif(60.0), -3);
+        // Tiny headings: the rendered row is floored at
+        // interact_size.y (18), so the margin goes
+        // positive to stretch the editor row to match.
+        // Zoom 0.5 Github H1/H6 sizes 9/4.12 and Whitey
+        // H2 size 9 (old constant left sentinel -9/-9/
+        // -20); Night H6 at font 14, size 14, is just
+        // under the floor too.
+        assert_eq!(sans(9.0), 5);
+        assert_eq!(sans(4.12), 12);
+        assert_eq!(serif(9.0), 6);
+        assert_eq!(sans(14.0), -2);
+        // Degenerate sizes stay in i8 range.
+        assert_eq!(super::heading_edit_bottom_margin(0.0, 0.0, 18.0), 18);
+        assert_eq!(super::heading_edit_bottom_margin(2000.0, 2880.0, 18.0), -127);
+    }
+
+    #[test]
+    fn dyn7d_drag_predict_extend_horizon_and_ramp() {
+        // D-216 horizon: under half a frame interval
+        // (the sample-to-present latency), 5 ms floor
+        // for prompt frames, 11 ms cap for throttled
+        // ones — not the dyn7 1.9x model whose 22-39 px
+        // lead R19 measured against Typora's 0-1, and
+        // shorter than dyn8's 0.55x/6-14 ms (R20: lead
+        // 7 px / overshoot +5~+6 px vs Typora 1 / none).
+        assert_eq!(super::drag_predict_horizon_ms(0.0), 5.0);
+        assert_eq!(super::drag_predict_horizon_ms(8.0), 5.0);
+        assert!((super::drag_predict_horizon_ms(16.0) - 7.2).abs() < 0.01);
+        assert_eq!(super::drag_predict_horizon_ms(25.0), 11.0);
+        assert_eq!(super::drag_predict_horizon_ms(80.0), 11.0);
+        assert_eq!(super::drag_predict_horizon_ms(f32::NAN), 5.0);
+        // Still / slow: no or negligible lead (R18 slow
+        // probe ~370 px/s already aligned at 3 px lag).
+        assert_eq!(super::drag_predict_extend(0.0, 14.0), 0.0);
+        assert_eq!(super::drag_predict_extend(300.0, 14.0), 0.0);
+        assert_eq!(super::drag_predict_extend(-300.0, 14.0), 0.0);
+        let slow = super::drag_predict_extend(370.0, 7.2);
+        assert!((0.5..2.0).contains(&slow), "slow {slow}");
+        // Probe speeds: normal 37px/60ms and fast
+        // 37px/30ms both sit at the 1.0 px cap (R21:
+        // the R20 3.5 px cap read lead_max 3 vs
+        // Typora's 1 and overshoot up to +3; R23: the
+        // 2.0 px cap read lead_max 2 x40/40 and +1 px
+        // hold overshoot) — never the 22-39 px of
+        // R19, at any horizon.
+        let norm = super::drag_predict_extend(617.0, 7.2);
+        assert_eq!(norm, super::DRAG_PREDICT_MAX_LEAD_PX);
+        let fast = super::drag_predict_extend(1233.0, 7.2);
+        assert_eq!(fast, super::DRAG_PREDICT_MAX_LEAD_PX);
+        assert!(super::DRAG_PREDICT_MAX_LEAD_PX <= 1.0);
+        for horizon in [5.0, 7.2, 11.0, 42.0] {
+            for vel in [617.0, 1233.0, 4000.0] {
+                assert!(
+                    super::drag_predict_extend(vel, horizon).abs()
+                        <= super::DRAG_PREDICT_MAX_LEAD_PX
+                );
+            }
+        }
+        // Symmetric, capped, continuous across the ramp.
+        assert_eq!(super::drag_predict_extend(-1233.0, 14.0), -fast);
+        let mut prev = 0.0;
+        for v in (0..=2000).step_by(10) {
+            let e = super::drag_predict_extend(v as f32, 14.0);
+            assert!(e >= prev && e - prev < 1.6, "v {v} e {e} prev {prev}");
+            prev = e;
+        }
+        assert_eq!(super::drag_predict_extend(f32::NAN, 14.0), 0.0);
+        assert_eq!(super::drag_predict_extend(1233.0, f32::NAN), 0.0);
+        // Still decay (D-216 R20 rebalance): full
+        // (capped) lead through 70 ms still (past one
+        // normal step, so no retreat fires between
+        // steps), then linear fallback to the pointer
+        // by 95 ms — dyn8's
+        // 100+40 ms from an 8 px cap measured +5~+6 px
+        // overshoot for 70-190 ms vs Typora's none.
+        let cap = super::DRAG_PREDICT_MAX_LEAD_PX;
+        assert_eq!(super::drag_predict_still_cap(0.0), cap);
+        assert_eq!(super::drag_predict_still_cap(70.0), cap);
+        assert_eq!(super::drag_predict_still_cap(82.5), cap / 2.0);
+        assert_eq!(super::drag_predict_still_cap(95.0), 0.0);
+        assert_eq!(super::drag_predict_still_cap(10_000.0), 0.0);
+        assert_eq!(super::drag_predict_still_cap(f32::NAN), cap);
+        let mut prev_cap = cap;
+        for still in (0..=400).step_by(10) {
+            let c = super::drag_predict_still_cap(still as f32);
+            assert!(c <= prev_cap && c >= 0.0, "still {still} cap {c}");
+            prev_cap = c;
+        }
+    }
+
+    #[test]
+    fn dyn4g_code_bar_opacity_press_scope_and_latch() {
+        // R4-09: a press outside the bar/block does not
+        // force the bar up; it follows the fade.
+        assert_eq!(
+            super::code_bar_opacity(true, false, 0.3, false, false),
+            (0.3, false)
+        );
+        // Press inside: full, latched.
+        assert_eq!(
+            super::code_bar_opacity(true, false, 0.3, true, false),
+            (1.0, true)
+        );
+        // Quick tap released before the fade caught up:
+        // no dip back to the young fade.
+        assert_eq!(
+            super::code_bar_opacity(true, false, 0.45, false, true),
+            (1.0, true)
+        );
+        // Fade caught up: latch clears, opacity is the fade.
+        assert_eq!(
+            super::code_bar_opacity(true, false, 1.0, false, true),
+            (1.0, false)
+        );
+        // Editing the label: full. Inactive: fade, no latch.
+        assert_eq!(
+            super::code_bar_opacity(true, true, 0.2, false, false),
+            (1.0, true)
+        );
+        assert_eq!(
+            super::code_bar_opacity(false, false, 0.2, true, true),
+            (0.2, false)
+        );
+    }
+
     #[test]
     fn r6_image_px_and_resize_guards() {
         // Px box: unchanged value must not write back.
@@ -8396,7 +11625,9 @@ mod tests {
 
     #[test]
     fn r7fix_code_fence_end_insert() {
-        let fix = super::code_fence_end_insert_fix;
+        let fix = |prev: &str, new: &str, cursor: Option<usize>| {
+            super::code_fence_end_insert_fix(prev, new, cursor, false)
+        };
         // Empty block: typing at the closing fence start
         // becomes a content line, fence intact, cursor
         // after the typed text.
@@ -8468,6 +11699,109 @@ mod tests {
         assert_eq!(fix("```\nlet x;\n", "```\nlet x;\nY", Some(12)), None);
         assert_eq!(fix("```\n```\n", "```\nX\n```\n", Some(6)), None);
         assert_eq!(fix("    let x;\n", "    let x;\nY", Some(12)), None);
+    }
+
+    #[test]
+    fn dyn13b_review_empty_verbatim_typing_and_marker_repaint() {
+        let fix = |prev: &str, new: &str, cursor: Option<usize>| {
+            super::code_fence_end_insert_fix(prev, new, cursor, false)
+        };
+        let scoped = |prev: &str, new: &str, cursor: Option<usize>| {
+            super::code_fence_end_insert_fix(prev, new, cursor, true)
+        };
+        // B1: empty math block — typing at the closing
+        // delimiter's line start becomes a content line,
+        // never `$$\nZ$$`.
+        assert_eq!(
+            fix("$$\n$$", "$$\nZ$$", Some(4)),
+            Some(("$$\nZ\n$$".to_string(), 4))
+        );
+        assert_eq!(
+            fix("$$x\n$$", "$$x\nZ$$", Some(5)),
+            Some(("$$x\nZ\n$$".to_string(), 5))
+        );
+        // Typing at an opening `$$` with nothing above is
+        // source editing, left alone.
+        assert_eq!(fix("$$\nx\n$$", "Z$$\nx\n$$", Some(1)), None);
+        // B1: lone fence line in verbatim scope (Ctrl+A /
+        // drag-out selected the empty content) — typing
+        // gains a content line + closing fence instead of
+        // splicing into the language tag / `$$`.
+        assert_eq!(
+            scoped("```python", "```pythonZ", Some(10)),
+            Some(("```python\nZ\n```".to_string(), 11))
+        );
+        assert_eq!(
+            scoped("~~~rust", "~~~rustZ", Some(8)),
+            Some(("~~~rust\nZ\n~~~".to_string(), 9))
+        );
+        assert_eq!(
+            scoped("$$", "$$Z", Some(3)),
+            Some(("$$\nZ\n$$".to_string(), 4))
+        );
+        assert_eq!(
+            scoped("```", "```Z", Some(4)),
+            Some(("```\nZ\n```".to_string(), 5))
+        );
+        // Enter in scope parks on the empty content line.
+        assert_eq!(
+            scoped("```python", "```python\n", Some(10)),
+            Some(("```python\n\n```".to_string(), 10))
+        );
+        // Without the scope the same spot is language-tag
+        // typing while creating a fence: untouched.
+        assert_eq!(fix("```python", "```pythonZ", Some(10)), None);
+        assert_eq!(fix("$$", "$$Z", Some(3)), None);
+        // B4: a press held still in the editor freezes
+        // the layout cursor, so the mismatch must not
+        // request a repaint every frame — even on the
+        // press frame where the cursor changed.
+        assert!(!super::marker_repaint_needed(
+            Some(&(9..9)),
+            &(4..4),
+            true,
+            true,
+            true
+        ));
+        // dyn14-a: a drag step that moved the cursor
+        // requests its settle frame again (the whole-held
+        // -press suppression was the R25 drag lag).
+        assert!(super::marker_repaint_needed(
+            Some(&(9..9)),
+            &(4..4),
+            false,
+            true,
+            true
+        ));
+        // Holding the finished selection still: cursor
+        // unchanged, button down — no spin.
+        assert!(!super::marker_repaint_needed(
+            Some(&(9..9)),
+            &(4..4),
+            false,
+            false,
+            true
+        ));
+        // Release frame: button up repaints once and
+        // unfreezes, cursor unchanged or not.
+        assert!(super::marker_repaint_needed(
+            Some(&(9..9)),
+            &(4..4),
+            false,
+            false,
+            false
+        ));
+        // No mismatch, no repaint; a vanished cursor
+        // still settles when the button is up.
+        assert!(!super::marker_repaint_needed(
+            Some(&(4..4)),
+            &(4..4),
+            false,
+            true,
+            false
+        ));
+        assert!(super::marker_repaint_needed(None, &(4..4), false, true, false));
+        assert!(!super::marker_repaint_needed(None, &(4..4), true, true, true));
     }
 
     #[test]
@@ -8859,6 +12193,44 @@ mod tests {
     }
 
     #[test]
+    fn code_lang_box_face_and_press_defer() {
+        // R20 btn20: Typora hover/press face 248 on
+        // Github, ours was white 255.
+        let face = code_lang_box_face(&crate::theme::github_theme());
+        assert_eq!((face.r(), face.g(), face.b()), (248, 248, 248));
+        // Only the exact press-seed frame defers the
+        // tools + suggestion row; the next frame (and
+        // other blocks / no stamp) show them.
+        assert!(code_lang_press_defer(Some((3, 100)), 3, 100));
+        assert!(!code_lang_press_defer(Some((3, 100)), 3, 101));
+        assert!(!code_lang_press_defer(Some((3, 100)), 4, 100));
+        assert!(!code_lang_press_defer(None, 3, 100));
+        // dyn19 A (R30 fresh first press): a press starting
+        // on the painted language box is owned by the box,
+        // not by the following block's row it floats over;
+        // a press starting elsewhere in that row is not.
+        let rects = vec![(
+            5,
+            egui::Rect::from_min_size(
+                egui::pos2(1019.0, 339.0),
+                egui::vec2(182.0, 26.0),
+            ),
+        )];
+        assert!(code_lang_box_owns_press(
+            &rects,
+            egui::pos2(1110.0, 352.0)
+        ));
+        assert!(!code_lang_box_owns_press(
+            &rects,
+            egui::pos2(300.0, 352.0)
+        ));
+        assert!(!code_lang_box_owns_press(
+            &[],
+            egui::pos2(1110.0, 352.0)
+        ));
+    }
+
+    #[test]
     fn code_lang_suggestions_filter() {
         assert_eq!(code_lang_suggestions("py"), vec!["python"]);
         assert_eq!(code_lang_suggestions("PY"), vec!["python"]);
@@ -8870,6 +12242,42 @@ mod tests {
         // Empty query browses the whole list.
         assert_eq!(code_lang_suggestions("").len(), CODE_LANGUAGES.len());
         assert_eq!(code_lang_suggestions("  ").len(), CODE_LANGUAGES.len());
+    }
+
+    #[test]
+    fn dyn18c_code_lang_esc_commits_like_enter() {
+        // R29 A esc29c: Esc rolled the label back
+        // (489B ```python) where Typora commits it
+        // (488B ```rustx) and keeps focus in the box;
+        // Enter committed on both sides. Esc over the
+        // suggestion list (py + Down) still commits the
+        // typed text, not the selected suggestion and
+        // not a cancel. Only a blur onto the list
+        // defers, to the clicked suggestion.
+        use CodeLangLostFocus::*;
+        assert_eq!(code_lang_lost_focus(true, false, false), CommitKeepFocus);
+        assert_eq!(code_lang_lost_focus(true, false, true), CommitKeepFocus);
+        assert_eq!(code_lang_lost_focus(false, true, false), CommitKeepFocus);
+        assert_eq!(code_lang_lost_focus(false, true, true), CommitKeepFocus);
+        assert_eq!(code_lang_lost_focus(false, false, false), Commit);
+        assert_eq!(
+            code_lang_lost_focus(false, false, true),
+            DeferToSuggestion
+        );
+        // Live write-through: typing commits, invalid
+        // input and the unchanged label write nothing,
+        // clearing the box clears the fence.
+        assert_eq!(
+            code_lang_live_commit("rustx", "python").as_deref(),
+            Some("rustx")
+        );
+        assert_eq!(code_lang_live_commit("python", "python"), None);
+        assert_eq!(code_lang_live_commit("a b", "python"), None);
+        assert_eq!(
+            code_lang_live_commit("", "python").as_deref(),
+            Some("text")
+        );
+        assert_eq!(code_lang_live_commit("", "text"), None);
     }
 
     #[test]

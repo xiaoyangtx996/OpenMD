@@ -248,6 +248,17 @@ pub enum ImageState {
 #[derive(Clone)]
 struct CachedImage {
     frames: Vec<(TextureHandle, Duration)>,
+    /// Quarter-resolution twin of each frame (large
+    /// frames only), painted while drag-selecting on
+    /// software GL (D-216): sampling a 1200x675 texture
+    /// into its ~964x315 display rect cost ~2.6 ms of
+    /// the ~11 ms median llvmpipe doc frame, and the
+    /// quarter-res twin recovers nearly all of it
+    /// (measured med 10.9 -> 8.6 ms, same as dropping
+    /// the image). The full texture returns on the
+    /// release frame; layout uses `natural` either
+    /// way, so nothing moves.
+    low_frames: Vec<Option<TextureHandle>>,
     natural: egui::Vec2,
     started: Instant,
 }
@@ -255,18 +266,30 @@ struct CachedImage {
 impl CachedImage {
     /// Resident RGBA bytes across all animation frames.
     fn bytes(&self) -> u64 {
-        self.frames
-            .iter()
-            .map(|(tex, _)| {
-                let [w, h] = tex.size();
-                (w as u64).saturating_mul(h as u64).saturating_mul(4)
-            })
-            .sum()
+        let tex_bytes = |tex: &TextureHandle| {
+            let [w, h] = tex.size();
+            (w as u64).saturating_mul(h as u64).saturating_mul(4)
+        };
+        self.frames.iter().map(|(tex, _)| tex_bytes(tex)).sum::<u64>()
+            + self
+                .low_frames
+                .iter()
+                .flatten()
+                .map(tex_bytes)
+                .sum::<u64>()
     }
 
-    fn current(&self, ctx: &Context) -> (TextureHandle, egui::Vec2) {
+    fn current(&self, ctx: &Context, drag_low: bool) -> (TextureHandle, egui::Vec2) {
+        let pick = |i: usize| {
+            if drag_low {
+                if let Some(Some(low)) = self.low_frames.get(i) {
+                    return low.clone();
+                }
+            }
+            self.frames[i].0.clone()
+        };
         if self.frames.len() <= 1 {
-            return (self.frames[0].0.clone(), self.natural);
+            return (pick(0), self.natural);
         }
         let total: Duration = self.frames.iter().map(|(_, d)| *d).sum();
         let mut t = self.started.elapsed();
@@ -274,15 +297,15 @@ impl CachedImage {
             t = Duration::from_millis((t.as_millis() % total.as_millis().max(1)) as u64);
         }
         let mut acc = Duration::ZERO;
-        for (tex, delay) in &self.frames {
+        for (i, (_, delay)) in self.frames.iter().enumerate() {
             if t < acc + *delay {
                 // Wake for the next frame.
                 ctx.request_repaint_after((acc + *delay - t).max(Duration::from_millis(5)));
-                return (tex.clone(), self.natural);
+                return (pick(i), self.natural);
             }
             acc += *delay;
         }
-        (self.frames[0].0.clone(), self.natural)
+        (pick(0), self.natural)
     }
 }
 
@@ -616,7 +639,12 @@ impl ImageCache {
     /// next frame instead of showing the stale image / placeholder
     /// until the document is reopened. Failures are cached only for
     /// the stamp that produced them, never permanently.
-    pub fn texture(&mut self, ctx: &Context, path: &Path) -> Option<(TextureHandle, egui::Vec2)> {
+    pub fn texture(
+        &mut self,
+        ctx: &Context,
+        path: &Path,
+        drag_low: bool,
+    ) -> Option<(TextureHandle, egui::Vec2)> {
         let stamp = std::fs::metadata(path).ok().and_then(|m| {
             #[cfg(unix)]
             let ino = {
@@ -629,7 +657,7 @@ impl ImageCache {
         });
         if let Some(hit) = self.textures.get(path) {
             if hit.stamp == stamp {
-                let out = hit.tex.as_ref().map(|img| img.current(ctx));
+                let out = hit.tex.as_ref().map(|img| img.current(ctx, drag_low));
                 self.touch(CacheKey::Local(path.to_path_buf()));
                 return out;
             }
@@ -639,7 +667,7 @@ impl ImageCache {
         } else {
             None
         };
-        let out = loaded.as_ref().map(|img| img.current(ctx));
+        let out = loaded.as_ref().map(|img| img.current(ctx, drag_low));
         self.textures.insert(
             path.to_path_buf(),
             CachedLocal { tex: loaded, stamp },
@@ -695,16 +723,17 @@ impl ImageCache {
         doc_dir: Option<&Path>,
         root_url: Option<&str>,
         url: &str,
+        drag_low: bool,
     ) -> ImageState {
         // Remember the window's context so download threads can wake
         // the UI on completion (see `texture_remote`).
         self.ctx = Some(ctx.clone());
         self.poll_completed(ctx);
         if is_http_url(url) {
-            return self.texture_remote(ctx, url);
+            return self.texture_remote(ctx, url, drag_low);
         }
         if is_data_url(url) {
-            return self.texture_data(ctx, url);
+            return self.texture_data(ctx, url, drag_low);
         }
         // http(s) typora-root-url: relative images load from the
         // remote root, except a document-relative file that exists
@@ -717,11 +746,11 @@ impl ImageCache {
                         .is_file()
                 });
             if !local_shadow {
-                return self.texture_remote(ctx, &remote);
+                return self.texture_remote(ctx, &remote, drag_low);
             }
         }
         match Self::resolve(doc_dir, root_url, url) {
-            Some(path) => match self.texture(ctx, &path) {
+            Some(path) => match self.texture(ctx, &path, drag_low) {
                 Some((tex, natural)) => ImageState::Ready { tex, natural },
                 None => ImageState::Failed { reason: None },
             },
@@ -798,12 +827,12 @@ impl ImageCache {
         }
     }
 
-    fn texture_remote(&mut self, ctx: &Context, url: &str) -> ImageState {
+    fn texture_remote(&mut self, ctx: &Context, url: &str, drag_low: bool) -> ImageState {
         let key = url.to_string();
         let mut attempt = 1;
         match self.remote.get(&key) {
             Some(RemoteSlot::Ready(img)) => {
-                let (tex, natural) = img.current(ctx);
+                let (tex, natural) = img.current(ctx, drag_low);
                 self.touch(CacheKey::Remote(key));
                 return ImageState::Ready { tex, natural };
             }
@@ -837,7 +866,7 @@ impl ImageCache {
             if bytes.len() as u64 <= MAX_REMOTE_BYTES {
                 if let Some(img) = make_cached_image(ctx, &format!("remote:{key}"), &bytes) {
                     touch_disk_cache(&key);
-                    let (tex, natural) = img.current(ctx);
+                    let (tex, natural) = img.current(ctx, drag_low);
                     self.touch(CacheKey::Remote(key.clone()));
                     self.remote.insert(key, RemoteSlot::Ready(img));
                     self.evict_over_cap();
@@ -868,11 +897,11 @@ impl ImageCache {
         ImageState::Loading
     }
 
-    fn texture_data(&mut self, ctx: &Context, url: &str) -> ImageState {
+    fn texture_data(&mut self, ctx: &Context, url: &str, drag_low: bool) -> ImageState {
         let key = format!("data:{:016x}", hash_str(url));
         match self.remote.get(&key) {
             Some(RemoteSlot::Ready(img)) => {
-                let (tex, natural) = img.current(ctx);
+                let (tex, natural) = img.current(ctx, drag_low);
                 self.touch(CacheKey::Remote(key));
                 return ImageState::Ready { tex, natural };
             }
@@ -894,7 +923,7 @@ impl ImageCache {
         };
         let state = match &slot {
             RemoteSlot::Ready(img) => {
-                let (tex, natural) = img.current(ctx);
+                let (tex, natural) = img.current(ctx, drag_low);
                 ImageState::Ready { tex, natural }
             }
             _ => ImageState::Failed { reason: None },
@@ -960,6 +989,37 @@ impl ImageCache {
     /// Record where a corner resize handle was rendered this frame.
     pub fn record_handle_rect(&mut self, block_idx: usize, rect: Rect) {
         self.handle_rects.push((block_idx, rect));
+    }
+
+    /// (block_idx, URL, source_start) of any painted image
+    /// at `pos` — the blank-area / Split right-click route,
+    /// where no block row claimed the click (R4-03).
+    pub fn image_at_pos(&self, pos: Pos2) -> Option<(usize, String, usize)> {
+        self.image_rects
+            .iter()
+            .rev()
+            .find(|(_, _, _, r)| r.contains(pos))
+            .map(|(bi, u, ss, _)| (*bi, u.clone(), *ss))
+    }
+
+    /// Painted rect of the image at `pos`, if any
+    /// (dyn21 B: drag focus snaps to the nearer syntax
+    /// edge by the rect's vertical centre).
+    pub fn image_rect_at_pos(&self, pos: Pos2) -> Option<Rect> {
+        self.image_rects
+            .iter()
+            .rev()
+            .find(|(_, _, _, r)| r.contains(pos))
+            .map(|(_, _, _, r)| *r)
+    }
+
+    /// True when any image rect was recorded for
+    /// `block_idx` this frame (dyn19 B review): a press
+    /// that then misses every rect is on the blank
+    /// margin beside the image or on its expanded
+    /// source line, not on the image body.
+    pub fn has_image_rect(&self, block_idx: usize) -> bool {
+        self.image_rects.iter().any(|(bi, _, _, _)| *bi == block_idx)
     }
 
     /// (URL, source_start) of the image in `block_idx` at `pos`.
@@ -1700,22 +1760,69 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Option<ColorImage> {
     decode_image_frames(bytes)?.into_iter().next().map(|f| f.color)
 }
 
+/// Quarter-resolution (per axis) box-averaged copy
+/// for the drag-time twin texture (see
+/// `CachedImage::low_frames`). `None` for frames too
+/// small to be worth a twin.
+fn drag_low_image(color: &ColorImage) -> Option<ColorImage> {
+    let [w, h] = color.size;
+    if w < 256 || h < 256 {
+        return None;
+    }
+    let (w2, h2) = (w / 4, h / 4);
+    let mut pixels = Vec::with_capacity(w2 * h2);
+    for y in 0..h2 {
+        for x in 0..w2 {
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    let c = color.pixels[(y * 4 + dy) * w + x * 4 + dx];
+                    r += c.r() as u32;
+                    g += c.g() as u32;
+                    b += c.b() as u32;
+                    a += c.a() as u32;
+                }
+            }
+            // Averaging premultiplied components, so
+            // construct premultiplied (unmultiplied
+            // would double-apply alpha).
+            pixels.push(egui::Color32::from_rgba_premultiplied(
+                (r / 16) as u8,
+                (g / 16) as u8,
+                (b / 16) as u8,
+                (a / 16) as u8,
+            ));
+        }
+    }
+    Some(ColorImage {
+        size: [w2, h2],
+        source_size: color.source_size,
+        pixels,
+    })
+}
+
 /// Decode + upload textures for one image (all animation frames).
 fn make_cached_image(ctx: &Context, name: &str, bytes: &[u8]) -> Option<CachedImage> {
     let frames = decode_image_frames(bytes)?;
     let natural = frames.first().map(|f| egui::vec2(f.natural.0, f.natural.1))?;
-    let textures = frames
-        .into_iter()
-        .enumerate()
-        .map(|(i, f)| {
-            (
-                ctx.load_texture(format!("{name}#{i}"), f.color, egui::TextureOptions::LINEAR),
-                f.delay,
+    let mut textures = Vec::with_capacity(frames.len());
+    let mut low_frames = Vec::with_capacity(frames.len());
+    for (i, f) in frames.into_iter().enumerate() {
+        low_frames.push(drag_low_image(&f.color).map(|low| {
+            ctx.load_texture(
+                format!("{name}#{i}-drag"),
+                low,
+                egui::TextureOptions::LINEAR,
             )
-        })
-        .collect();
+        }));
+        textures.push((
+            ctx.load_texture(format!("{name}#{i}"), f.color, egui::TextureOptions::LINEAR),
+            f.delay,
+        ));
+    }
     Some(CachedImage {
         frames: textures,
+        low_frames,
         natural,
         started: Instant::now(),
     })
@@ -8266,6 +8373,30 @@ mod tests {
     }
 
     #[test]
+    fn dyn11c_drag_low_image_quarter_res() {
+        // D-216: large frames get a quarter-res drag
+        // twin; small frames do not.
+        let big = ColorImage {
+            size: [1200, 675],
+            source_size: egui::vec2(1200.0, 675.0),
+            pixels: vec![egui::Color32::from_rgba_unmultiplied(16, 32, 48, 255); 1200 * 675],
+        };
+        let low = super::drag_low_image(&big).expect("large frame gets a twin");
+        assert_eq!(low.size, [300, 168]);
+        assert_eq!(low.pixels.len(), 300 * 168);
+        assert_eq!(
+            low.pixels[0],
+            egui::Color32::from_rgba_unmultiplied(16, 32, 48, 255)
+        );
+        let small = ColorImage {
+            size: [200, 400],
+            source_size: egui::vec2(200.0, 400.0),
+            pixels: vec![egui::Color32::WHITE; 200 * 400],
+        };
+        assert!(super::drag_low_image(&small).is_none());
+    }
+
+    #[test]
     fn decode_downsamples_large_images_instead_of_rejecting() {
         // 5000px-wide screenshot: previously "[image unavailable]".
         let img = image::RgbImage::from_fn(5000, 1200, |x, y| {
@@ -8332,23 +8463,23 @@ mod tests {
         let ctx = Context::default();
         let mut cache = ImageCache::default();
         // Missing file: failure is not cached permanently.
-        assert!(cache.texture(&ctx, &path).is_none());
+        assert!(cache.texture(&ctx, &path, false).is_none());
         std::fs::write(&path, red_png_bytes()).unwrap();
-        let (tex, _) = cache.texture(&ctx, &path).expect("created file loads");
+        let (tex, _) = cache.texture(&ctx, &path, false).expect("created file loads");
         assert_eq!(tex.size(), [1, 1]);
         // External replacement (different size) refreshes.
         let bigger = image::RgbaImage::from_fn(4, 2, |_, _| image::Rgba([0, 255, 0, 255]));
         bigger.save(&path).unwrap();
-        let (tex, _) = cache.texture(&ctx, &path).expect("replaced file reloads");
+        let (tex, _) = cache.texture(&ctx, &path, false).expect("replaced file reloads");
         assert_eq!(tex.size(), [4, 2]);
         // Corruption shows failure; fixing the file recovers.
         std::fs::write(&path, b"not an image at all........").unwrap();
-        assert!(cache.texture(&ctx, &path).is_none());
+        assert!(cache.texture(&ctx, &path, false).is_none());
         std::fs::write(&path, red_png_bytes()).unwrap();
-        assert!(cache.texture(&ctx, &path).is_some());
+        assert!(cache.texture(&ctx, &path, false).is_some());
         // Deletion also refreshes to failure.
         std::fs::remove_file(&path).unwrap();
-        assert!(cache.texture(&ctx, &path).is_none());
+        assert!(cache.texture(&ctx, &path, false).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8431,7 +8562,7 @@ mod tests {
         let ctx = Context::default();
         let mut cache = ImageCache::default();
         assert!(matches!(
-            cache.texture_for(&ctx, None, None, &url),
+            cache.texture_for(&ctx, None, None, &url, false),
             ImageState::Loading
         ));
         // No frame runs while we wait: the download thread itself
@@ -8450,7 +8581,7 @@ mod tests {
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match cache.texture_for(&ctx, None, None, &url) {
+            match cache.texture_for(&ctx, None, None, &url, false) {
                 ImageState::Ready { .. } => break,
                 _ => {
                     assert!(Instant::now() < deadline, "image never became Ready");
@@ -8472,7 +8603,7 @@ mod tests {
             },
         );
         assert!(matches!(
-            cache.texture_for(&ctx, None, None, &url2),
+            cache.texture_for(&ctx, None, None, &url2, false),
             ImageState::Retrying { attempts: 1 }
         ));
         cache.remote.insert(
@@ -8483,7 +8614,7 @@ mod tests {
                 reason: Some("remote image exceeds the 16 MiB download cap".to_string()),
             },
         );
-        match cache.texture_for(&ctx, None, None, &url2) {
+        match cache.texture_for(&ctx, None, None, &url2, false) {
             ImageState::Failed { reason } => {
                 assert!(reason.unwrap().contains("16 MiB"));
             }
@@ -8509,12 +8640,12 @@ mod tests {
         let ctx = Context::default();
         let mut cache = ImageCache::default();
         assert!(matches!(
-            cache.texture_for(&ctx, None, None, &url),
+            cache.texture_for(&ctx, None, None, &url, false),
             ImageState::Loading
         ));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match cache.texture_for(&ctx, None, None, &url) {
+            match cache.texture_for(&ctx, None, None, &url, false) {
                 ImageState::Retrying { attempts: 1 } => break,
                 ImageState::Loading => {
                     assert!(Instant::now() < deadline, "stuck in Loading");
@@ -8598,7 +8729,7 @@ mod tests {
         let ctx = Context::default();
         let mut cache = ImageCache::default();
         assert!(matches!(
-            cache.texture_for(&ctx, None, None, &url),
+            cache.texture_for(&ctx, None, None, &url, false),
             ImageState::Loading
         ));
         // Wait until the first request actually reached the server,
@@ -8611,12 +8742,12 @@ mod tests {
         }
         cache.clear();
         assert!(matches!(
-            cache.texture_for(&ctx, None, None, &url),
+            cache.texture_for(&ctx, None, None, &url, false),
             ImageState::Loading
         ));
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match cache.texture_for(&ctx, None, None, &url) {
+            match cache.texture_for(&ctx, None, None, &url, false) {
                 ImageState::Ready { tex, .. } => {
                     assert_eq!(tex.size(), [4, 2], "stale pre-clear download won");
                     break;

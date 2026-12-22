@@ -7005,7 +7005,7 @@ fn split_unclosed_inert_html_inner(
         );
         head.children = parse_html_block(&head_src, block.source_start);
         head.spans = flatten_spans(&head.children);
-        let mut sub = parse_single_impl(rest_text, ext, false);
+        let mut sub = parse_single_impl(rest_text, ext, false, false);
         for b in &mut sub.blocks {
             shift_block(b, rest_start);
         }
@@ -7028,25 +7028,90 @@ fn split_unclosed_inert_html_inner(
     changed
 }
 
+/// Typora's YAML Front Matter insert writes an empty
+/// block — `---\n\n---` (R20 D-219). pulldown-cmark's
+/// metadata block does not survive the blank line, so
+/// it yields two thematic breaks; merge that exact
+/// shape (opener, only blank lines, closer, at the
+/// document start) back into one Yaml block. Only a
+/// true document start may merge (dyn9 review P2-1):
+/// an incremental slice or inert-HTML sub-parse that
+/// happens to begin mid-document with `---\n\n---`
+/// is two thematic breaks, not front matter — the
+/// caller passes `at_doc_start` to say which. A
+/// leading BOM and trailing spaces/tabs on the fence
+/// lines are tolerated, as pulldown-cmark tolerates
+/// them on a non-empty metadata block.
+fn merge_empty_front_matter(blocks: &mut Vec<Block>, text: &str) {
+    let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut lines = text[bom..].split_inclusive('\n');
+    let Some(first) = lines.next() else { return };
+    if first.trim_end_matches(['\n', '\r']).trim_end() != "---" {
+        return;
+    }
+    let mut offset = bom + first.len();
+    let mut blanks = 0usize;
+    let closer = loop {
+        let Some(line) = lines.next() else { return };
+        let content = line.trim_end_matches(['\n', '\r']);
+        if content.trim().is_empty() {
+            blanks += 1;
+            offset += line.len();
+        } else if content.trim_end() == "---" && blanks > 0 {
+            break (offset, offset + content.len());
+        } else {
+            return;
+        }
+    };
+    // Without a BOM the opener parses as a thematic
+    // break at 0; with one it parses as a paragraph
+    // holding the BOM and dashes (pulldown-cmark does
+    // not strip the BOM), which is the same opener.
+    let opener_ok = blocks.first().is_some_and(|b| {
+        b.source_start == 0
+            && ((bom == 0 && matches!(b.kind, BlockKind::Hr))
+                || (bom > 0
+                    && matches!(b.kind, BlockKind::Paragraph)
+                    && b.source.trim_end() == "\u{feff}---"))
+    });
+    let closer_ok = blocks.get(1).is_some_and(|b| {
+        matches!(b.kind, BlockKind::Hr) && b.source_start == closer.0
+    });
+    if opener_ok && closer_ok {
+        let yaml = Block::new(
+            BlockKind::Yaml,
+            0,
+            closer.1,
+            text[..closer.1].to_string(),
+        );
+        blocks.splice(0..2, [yaml]);
+    }
+}
+
 pub fn parse_single(text: &str, ext: &Extensions) -> ParsedDoc {
     if needs_syntax_rewrite(ext) {
         let (rewritten, map) = rewrite_syntax(text, ext);
         let neutral = Extensions { strict: true, unicode_punct: false, ..*ext };
-        let mut doc = parse_single_impl(&rewritten, &neutral, true);
+        let mut doc = parse_single_impl(&rewritten, &neutral, true, true);
         remap_rewritten(&mut doc, text, &map);
         return doc;
     }
-    parse_single_impl(text, ext, true)
+    parse_single_impl(text, ext, true, true)
 }
 
 /// `finalize` is false for slice/chunk parses whose caller runs
 /// the whole-document finalize after splicing/merging: numbering
 /// here would be provisional anyway, and references whose
 /// definition lives outside the slice are converted there.
+/// `at_doc_start` is true only when `text` begins at the true
+/// document start (a full parse, or a slice/chunk starting at
+/// offset 0): empty front matter merges only there (dyn9
+/// review P2-1), never in a mid-document slice or sub-parse.
 pub(crate) fn parse_single_impl(
     text: &str,
     ext: &Extensions,
     finalize: bool,
+    at_doc_start: bool,
 ) -> ParsedDoc {
     // Definition-list guard first (invalid `:marker` colons parked
     // as placeholders), then `\(...\)` / `\[...\]` become dollar
@@ -7099,6 +7164,9 @@ pub(crate) fn parse_single_impl(
     let mut cur = Cursor { events, pos: 0 };
     let mut acc = Accum::default();
     let mut blocks = parse_blocks(&mut cur, text, original, &mut acc, 0, ext, None);
+    if at_doc_start {
+        merge_empty_front_matter(&mut blocks, original);
+    }
     split_unclosed_inert_html(&mut blocks, text, ext, &mut acc);
     if ext.inline_math || dl_placeholder.is_some() {
         restore_block_sources(&mut blocks, original);
@@ -9229,6 +9297,69 @@ mod tests {
         let doc = parse("---\ntitle: x\n---\n\n# Hi\n", &Extensions::default());
         assert!(matches!(doc.blocks[0].kind, BlockKind::Yaml));
         assert_eq!(doc.headings.len(), 1);
+        // Typora's empty front matter (R20 D-219): one
+        // Yaml block, not two thematic breaks.
+        let doc = parse("---\n\n---\n\n# Hi\n", &Extensions::default());
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Yaml), "{:?}", doc.blocks);
+        assert_eq!(doc.blocks[0].source, "---\n\n---");
+        assert_eq!(doc.blocks.len(), 2);
+        let doc = parse("---\n\n---\n", &Extensions::default());
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Yaml));
+        // Two thematic breaks with body between stay breaks.
+        let doc = parse("---\n\nbody\n\n---\n", &Extensions::default());
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Hr));
+        // dyn9 review P2-1: the empty-front-matter shape
+        // mid-document is two thematic breaks, never Yaml
+        // — including when it surfaces through the
+        // inert-HTML sub-parse, whose rest-of-block text
+        // starts with the same shape.
+        let doc = parse(
+            "para\n\n---\n\n---\n\nmore\n",
+            &Extensions::default(),
+        );
+        let hrs = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Hr))
+            .count();
+        assert_eq!(hrs, 2, "{:?}", doc.blocks);
+        assert!(
+            !doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Yaml)),
+            "{:?}",
+            doc.blocks
+        );
+        let doc = parse(
+            "<script>\n\n---\n\n---\n\nmore\n",
+            &Extensions::default(),
+        );
+        let hrs = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Hr))
+            .count();
+        assert_eq!(hrs, 2, "{:?}", doc.blocks);
+        assert!(
+            !doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Yaml)),
+            "{:?}",
+            doc.blocks
+        );
+        // Trailing spaces / BOM / CRLF on an empty front
+        // matter at the true document start still merge
+        // (dyn9 review P3), like a non-empty block.
+        for text in [
+            "--- \n\n--- \n\n# Hi\n",
+            "\u{feff}---\n\n---\n\n# Hi\n",
+            "---\r\n\r\n---\r\n\r\n# Hi\r\n",
+        ] {
+            let doc = parse(text, &Extensions::default());
+            assert!(
+                matches!(doc.blocks[0].kind, BlockKind::Yaml),
+                "{text:?}: {:?}",
+                doc.blocks
+            );
+            assert_eq!(doc.blocks.len(), 2, "{text:?}");
+        }
     }
 
     #[test]

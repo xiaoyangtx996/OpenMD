@@ -17,6 +17,62 @@ pub struct TreeEntry {
 
 const MD_EXTS: [&str; 10] = crate::fileindex::MARKDOWN_EXTS;
 
+/// Would egui show the vertical bar for this content?
+/// Same criterion as its `content_is_too_large`.
+pub fn sidebar_bar_show(content_h: f32, inner_h: f32) -> bool {
+    inner_h < content_h
+}
+
+/// Snap a sidebar ScrollArea's bar-visibility animation
+/// (R15 D-146): egui fades the handle in over the 0.15 s
+/// style animation time when the panel content first
+/// appears at the end of the open slide, which read as
+/// an ~8 px right-edge overshoot-and-settle
+/// (239 -> 237 -> 236 -> 234 -> 231) and kept the
+/// content width growing after the slide finished.
+/// Pre-seeding the same animation ids with a zero
+/// duration, in the same `ui` the ScrollArea will use,
+/// lands the handle (and the allocated bar width) in
+/// one frame.
+///
+/// The snapped value must be the *real* show state
+/// (dyn4 F R4-02): forcing `v = true` every frame made
+/// short content oscillate forever — the ScrollArea
+/// animated the factor back toward false (requesting a
+/// repaint each frame, so the sidebar never idled) and
+/// the snap reset it to true next frame, allocating a
+/// phantom bar width over content that fits. The real
+/// state is measured from the previous frame's
+/// ScrollArea output (`store_sidebar_bar_show`); before
+/// the first measurement it defaults to shown, keeping
+/// the D-146 first-frame behaviour for long content,
+/// and a short list is corrected on its second frame.
+fn snap_sidebar_bars(ui: &Ui, salt: &str) {
+    let id = ui.make_persistent_id(egui::Id::new(salt));
+    let show = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(id.with("openmd-bar-show")))
+        .unwrap_or(true);
+    ui.ctx().animate_bool_with_time(id.with("v"), show, 0.0);
+    ui.ctx().animate_bool_with_time(id.with("h"), false, 0.0);
+}
+
+/// Record the measured bar-visibility for the next
+/// frame's `snap_sidebar_bars` (see above). Content
+/// height here is row-count driven, independent of the
+/// allocated bar width, so the measured value is stable
+/// and cannot flip-flop against the snap.
+fn store_sidebar_bar_show<R>(
+    ui: &Ui,
+    salt: &str,
+    out: &egui::scroll_area::ScrollAreaOutput<R>,
+) {
+    let id = ui.make_persistent_id(egui::Id::new(salt));
+    let show = sidebar_bar_show(out.content_size.y, out.inner_rect.height());
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(id.with("openmd-bar-show"), show));
+}
+
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -706,7 +762,9 @@ pub fn show_sidebar(app: &mut OpenMdApp, ui: &mut Ui) {
     // Click-focus tracking: a click inside the sidebar focuses it
     // (tree keys respond), a click anywhere else unfocuses it
     // (Preview/panels keep arrow/Enter keys).
-    if ui.input(|i| i.pointer.primary_clicked()) {
+    if ui.input(|i| i.pointer.primary_clicked())
+        && !crate::menus::menu_press_swallowed(ui.ctx())
+    {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             app.sidebar_focused = ui.max_rect().contains(pos);
         }
@@ -724,10 +782,35 @@ pub fn show_sidebar(app: &mut OpenMdApp, ui: &mut Ui) {
         egui::Stroke::new(1.0_f32, palette(app).line),
     );
     show_tab_bar(app, ui);
+    // Tab transition (R12 D-167): outline -> files fades in
+    // over ~290 ms (blank first, then the list), while
+    // files -> outline is instant in Typora.
+    if app.sidebar_tab != app.sidebar_prev_tab {
+        let from_outline = app.sidebar_prev_tab == SidebarTab::Outline;
+        app.sidebar_prev_tab = app.sidebar_tab;
+        app.sidebar_tab_fade = if from_outline && app.sidebar_tab == SidebarTab::Files {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+    }
+    if let Some(start) = app.sidebar_tab_fade {
+        let t = start.elapsed().as_secs_f32() / 0.29;
+        if t >= 1.0 {
+            app.sidebar_tab_fade = None;
+        } else {
+            // Hold blank briefly, then fade (measured: still
+            // blank at ~100 ms, list present by ~200 ms).
+            let opacity = ((t - 0.3) / 0.7).clamp(0.0, 1.0);
+            ui.set_opacity(opacity);
+            ui.ctx().request_repaint();
+        }
+    }
     match app.sidebar_tab {
         SidebarTab::Files | SidebarTab::Search => show_files(app, ui),
         SidebarTab::Outline => show_outline(app, ui),
     }
+    ui.set_opacity(1.0);
 }
 
 /// Files / Outline text tabs: each half the sidebar width,
@@ -970,6 +1053,9 @@ fn draw_mode_icon(ui: &Ui, c: egui::Pos2, mode: FilesMode, color: egui::Color32)
 /// popup matches the editor right-click menu.
 fn sidebar_menu(app: &mut OpenMdApp, ui: &mut Ui, target: Option<&TreeEntry>) {
     use crate::menus::{row, sep, Row};
+    // Press-to-close applies to context menus (D-179);
+    // register the popup id for the targeted close.
+    crate::menus::register_ctx_popup(ui);
     let st = crate::menus::ctx_style(app);
     let (k, w) = ("ctx-sidebar", 210.0);
     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
@@ -1179,7 +1265,8 @@ fn show_tree(app: &mut OpenMdApp, ui: &mut Ui) {
         empty_area_menu(app, ui);
         return;
     };
-    egui::ScrollArea::vertical()
+    snap_sidebar_bars(ui, "file-tree");
+    let out = egui::ScrollArea::vertical()
         .id_salt("file-tree")
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
@@ -1208,7 +1295,9 @@ fn show_tree(app: &mut OpenMdApp, ui: &mut Ui) {
                 color,
                 rect.width() - 40.0,
             );
-            resp.context_menu(|ui| sidebar_menu(app, ui, None));
+            crate::menus::with_instant_menus(&ui.ctx().clone(), || {
+                resp.context_menu(|ui| sidebar_menu(app, ui, None))
+            });
             if app.tree_entries.is_empty() && !app.tree_filter.trim().is_empty() {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1225,6 +1314,7 @@ fn show_tree(app: &mut OpenMdApp, ui: &mut Ui) {
                 tree_row(app, ui, &pal, &entry);
             }
         });
+    store_sidebar_bar_show(ui, "file-tree", &out);
 }
 
 fn tree_row(app: &mut OpenMdApp, ui: &mut Ui, pal: &Palette, entry: &TreeEntry) {
@@ -1323,8 +1413,12 @@ fn tree_row(app: &mut OpenMdApp, ui: &mut Ui, pal: &Palette, entry: &TreeEntry) 
             app.status_msg = app.t("sidebar.only_markdown");
         }
     }
-    resp.on_hover_text(&entry.name)
-        .context_menu(|ui| sidebar_menu(app, ui, Some(entry)));
+    // No filename tooltip on hover (R12 D-171): Typora only
+    // highlights the row; ours popped a clipped tooltip
+    // over the next row after ~600 ms.
+    crate::menus::with_instant_menus(&ui.ctx().clone(), || {
+        resp.context_menu(|ui| sidebar_menu(app, ui, Some(entry)))
+    });
 }
 
 fn show_articles(app: &mut OpenMdApp, ui: &mut Ui) {
@@ -1337,7 +1431,8 @@ fn show_articles(app: &mut OpenMdApp, ui: &mut Ui) {
         return;
     }
     let now = std::time::SystemTime::now();
-    egui::ScrollArea::vertical()
+    snap_sidebar_bars(ui, "article-list");
+    let out = egui::ScrollArea::vertical()
         .id_salt("article-list")
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
@@ -1354,6 +1449,7 @@ fn show_articles(app: &mut OpenMdApp, ui: &mut Ui) {
                 article_row(app, ui, &pal, a, now);
             }
         });
+    store_sidebar_bar_show(ui, "article-list", &out);
 }
 
 fn article_row(
@@ -1420,7 +1516,9 @@ fn article_row(
         depth: 0,
         is_dir: false,
     };
-    resp.context_menu(|ui| sidebar_menu(app, ui, Some(&entry)));
+    crate::menus::with_instant_menus(&ui.ctx().clone(), || {
+        resp.context_menu(|ui| sidebar_menu(app, ui, Some(&entry)))
+    });
 }
 
 /// Blank sidebar area (no folder): right-click still offers
@@ -1432,7 +1530,9 @@ fn empty_area_menu(app: &mut OpenMdApp, ui: &mut Ui) {
         ui.id().with("sidebar-empty"),
         Sense::click(),
     );
-    resp.context_menu(|ui| sidebar_menu(app, ui, None));
+    crate::menus::with_instant_menus(&ui.ctx().clone(), || {
+        resp.context_menu(|ui| sidebar_menu(app, ui, None))
+    });
 }
 
 fn show_outline(app: &mut OpenMdApp, ui: &mut Ui) {
@@ -1441,14 +1541,18 @@ fn show_outline(app: &mut OpenMdApp, ui: &mut Ui) {
         // Typora: blank outline for a heading-less document.
         return;
     }
-    let headings: Vec<_> = app
+    // Filtered heading indices (no per-frame clone of every
+    // heading: this runs on every animation frame while the
+    // sidebar is open, R13 D-178).
+    let filtered: Vec<usize> = app
         .parsed
         .headings
         .iter()
-        .filter(|h| outline_matches(&h.text, &app.outline_filter))
-        .cloned()
+        .enumerate()
+        .filter(|(_, h)| outline_matches(&h.text, &app.outline_filter))
+        .map(|(i, _)| i)
         .collect();
-    if headings.is_empty() {
+    if filtered.is_empty() {
         ui.add_space(CONTENT_TOP_PAD);
         ui.horizontal(|ui| {
             ui.add_space(18.0);
@@ -1479,53 +1583,81 @@ fn show_outline(app: &mut OpenMdApp, ui: &mut Ui) {
         })
         .unwrap_or(0);
     let current_start = app.parsed.headings.get(current).map(|h| h.source_start);
-    egui::ScrollArea::vertical()
+    // Outline collapse (File settings): collapsed heading
+    // source offsets live in egui temp memory. Resolve the
+    // visible row list up front so the scroll area can
+    // window-render only the rows on screen (a 60-heading
+    // outline used to lay out every row on every frame of
+    // a scroll/sidebar animation, R13 D-178).
+    let collapse_id = egui::Id::new("outline-collapsed");
+    let mut collapsed: std::collections::HashSet<usize> =
+        ui.data(|d| d.get_temp(collapse_id).unwrap_or_default());
+    let collapsible = app.config.outline_collapsible;
+    let mut visible: Vec<(usize, bool)> = Vec::with_capacity(filtered.len());
+    let mut hide_below: Option<u8> = None;
+    for (pos, &hi) in filtered.iter().enumerate() {
+        let h = &app.parsed.headings[hi];
+        if let Some(level) = hide_below {
+            if h.level > level {
+                continue;
+            }
+            hide_below = None;
+        }
+        if collapsible && collapsed.contains(&h.source_start) {
+            hide_below = Some(h.level);
+        }
+        let has_children = filtered
+            .get(pos + 1)
+            .is_some_and(|&n| app.parsed.headings[n].level > h.level);
+        visible.push((hi, has_children));
+    }
+    let total = visible.len();
+    snap_sidebar_bars(ui, "outline");
+    let out = egui::ScrollArea::vertical()
         .id_salt("outline")
-        .show(ui, |ui| {
+        .show_viewport(ui, |ui, viewport| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-            ui.add_space(CONTENT_TOP_PAD);
-            // Outline collapse (File settings): collapsed heading
-            // source offsets live in egui temp memory.
-            let collapse_id = egui::Id::new("outline-collapsed");
-            let mut collapsed: std::collections::HashSet<usize> =
-                ui.data(|d| d.get_temp(collapse_id).unwrap_or_default());
-            let mut hide_below: Option<u8> = None;
-            for (hi, h) in headings.iter().enumerate() {
-                if let Some(level) = hide_below {
-                    if h.level > level {
-                        continue;
-                    }
-                    hide_below = None;
-                }
-                let has_children = headings
-                    .get(hi + 1)
-                    .is_some_and(|n| n.level > h.level);
-                let is_collapsed = collapsed.contains(&h.source_start);
-                if app.config.outline_collapsible && is_collapsed {
-                    hide_below = Some(h.level);
-                }
-                let is_current = Some(h.source_start) == current_start;
-                let (rect, resp) = row(ui, OUTLINE_ROW_H, &h.text, is_current);
+            let first = (((viewport.min.y - CONTENT_TOP_PAD) / OUTLINE_ROW_H).floor()
+                .max(0.0) as usize)
+                .min(total);
+            let last = (((viewport.max.y - CONTENT_TOP_PAD) / OUTLINE_ROW_H).ceil()
+                .max(0.0) as usize
+                + 1)
+                .min(total);
+            ui.add_space(CONTENT_TOP_PAD + first as f32 * OUTLINE_ROW_H);
+            for &(hi, has_children) in &visible[first..last] {
+                let (level, source_start) = {
+                    let h = &app.parsed.headings[hi];
+                    (h.level, h.source_start)
+                };
+                let is_collapsed = collapsed.contains(&source_start);
+                let is_current = Some(source_start) == current_start;
+                let (rect, resp) = row(
+                    ui,
+                    OUTLINE_ROW_H,
+                    &app.parsed.headings[hi].text,
+                    is_current,
+                );
                 let color = if is_current || resp.hovered() {
                     pal.strong
                 } else {
                     pal.rest
                 };
-                let x = rect.left() + 18.0 + (h.level.saturating_sub(1)) as f32 * 14.0;
+                let x = rect.left() + 18.0 + (level.saturating_sub(1)) as f32 * 14.0;
                 paint_text(
                     ui,
                     egui::pos2(x, rect.center().y - 8.0),
-                    &h.text,
+                    &app.parsed.headings[hi].text,
                     14.0,
                     is_current,
                     color,
                     rect.right() - x - 6.0,
                 );
-                if app.config.outline_collapsible && has_children {
+                if collapsible && has_children {
                     let arrow = if is_collapsed { "▸" } else { "▾" };
                     paint_text(
                         ui,
-                        egui::pos2(rect.left() + 4.0 + (h.level.saturating_sub(1)) as f32 * 14.0, rect.center().y - 8.0),
+                        egui::pos2(rect.left() + 4.0 + (level.saturating_sub(1)) as f32 * 14.0, rect.center().y - 8.0),
                         arrow,
                         11.0,
                         false,
@@ -1534,30 +1666,33 @@ fn show_outline(app: &mut OpenMdApp, ui: &mut Ui) {
                     );
                 }
                 if resp.clicked() {
-                    let toggle_x = rect.left() + 18.0 + (h.level.saturating_sub(1)) as f32 * 14.0;
-                    if app.config.outline_collapsible
+                    let toggle_x = rect.left() + 18.0 + (level.saturating_sub(1)) as f32 * 14.0;
+                    if collapsible
                         && has_children
                         && resp.interact_pointer_pos().is_some_and(|p| p.x < toggle_x)
                     {
                         if is_collapsed {
-                            collapsed.remove(&h.source_start);
+                            collapsed.remove(&source_start);
                         } else {
-                            collapsed.insert(h.source_start);
+                            collapsed.insert(source_start);
                         }
                         ui.data_mut(|d| d.insert_temp(collapse_id, collapsed.clone()));
                         continue;
                     }
                     let map = app.parsed.source_map();
-                    if let Some(bi) = map.block_index_at_offset(h.source_start) {
-                        app.scroll_to = Some(bi);
+                    if let Some(bi) = map.block_index_at_offset(source_start) {
                         if app.view != crate::app::ViewMode::Preview {
                             app.set_view(crate::app::ViewMode::Preview);
-                            app.scroll_to = Some(bi);
                         }
+                        app.jump_to_block_smooth(bi);
                     }
                 }
             }
+            if last < total {
+                ui.add_space((total - last) as f32 * OUTLINE_ROW_H);
+            }
         });
+    store_sidebar_bar_show(ui, "outline", &out);
 }
 
 /// Bounded height of the sidebar search results panel
@@ -1695,7 +1830,8 @@ fn show_search(app: &mut OpenMdApp, ui: &mut Ui) {
     if !app.fs_searched {
         app.ensure_articles();
         let now = std::time::SystemTime::now();
-        egui::ScrollArea::vertical()
+        snap_sidebar_bars(ui, "search-article-list");
+        let out = egui::ScrollArea::vertical()
             .id_salt("search-article-list")
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
@@ -1705,6 +1841,7 @@ fn show_search(app: &mut OpenMdApp, ui: &mut Ui) {
                     article_row(app, ui, &pal, a, now);
                 }
             });
+        store_sidebar_bar_show(ui, "search-article-list", &out);
         return;
     }
     if app.fs_regex_error {
@@ -2076,5 +2213,62 @@ mod tests {
         assert_eq!(relative_time(ago(7200), now), Some((2, "sidebar.hours_ago")));
         assert_eq!(relative_time(ago(172800), now), Some((2, "sidebar.days_ago")));
         assert_eq!(relative_time(None, now), None);
+    }
+
+    #[test]
+    fn dyn4_snap_short_content_does_not_spin() {
+        // R4-02: forcing v=true every frame made short
+        // content oscillate against the ScrollArea's own
+        // bar-visibility animation, requesting a repaint
+        // forever (and allocating a phantom bar). With
+        // the measured show state the frame chain must
+        // settle: no repaint requested once measured, for
+        // both short (no bar) and long (bar) content.
+        assert!(!sidebar_bar_show(100.0, 400.0));
+        assert!(sidebar_bar_show(800.0, 400.0));
+        assert!(!sidebar_bar_show(400.0, 400.0));
+        for rows in [2usize, 40] {
+            let ctx = egui::Context::default();
+            let mut delays = Vec::new();
+            for frame in 0..8 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(300.0, 400.0),
+                        )),
+                        time: Some(frame as f64 / 60.0),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            snap_sidebar_bars(ui, "dyn4-test");
+                            let out = egui::ScrollArea::vertical()
+                                .id_salt("dyn4-test")
+                                .show(ui, |ui| {
+                                    for _ in 0..rows {
+                                        ui.allocate_exact_size(
+                                            egui::vec2(200.0, 20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                    }
+                                });
+                            store_sidebar_bar_show(ui, "dyn4-test", &out);
+                        });
+                    },
+                );
+                delays.push(
+                    out.viewport_output
+                        .get(&egui::ViewportId::ROOT)
+                        .expect("root viewport output")
+                        .repaint_delay,
+                );
+            }
+            assert_eq!(
+                delays.last(),
+                Some(&std::time::Duration::MAX),
+                "rows {rows} still requesting repaints: {delays:?}"
+            );
+        }
     }
 }

@@ -230,6 +230,9 @@ impl OpenMdApp {
             self.settings_tab = tab;
         }
         self.config.last_settings_tab = self.settings_tab.code().to_string();
+        // The link notice belongs to the document surface
+        // Settings covers; its URL must not outlive the switch.
+        self.clear_link_notice();
         self.settings_open = true;
         self.persist_config();
     }
@@ -635,7 +638,9 @@ pub fn percent_encode_query(q: &str) -> String {
     out
 }
 
-/// Display name for the configured search service (menu label).
+/// Display name for the configured search service, shown
+/// in the context menu's search row (R14 D-189 restored
+/// the row R12 D-141 had removed on a mis-measurement).
 pub fn search_service_name(service: &str) -> String {
     match service.trim().to_ascii_lowercase().as_str() {
         "bing" => "Bing".to_string(),
@@ -651,6 +656,17 @@ pub fn search_service_name(service: &str) -> String {
                 None => "Google".to_string(),
             }
         }
+    }
+}
+
+/// Cap a web-search query at 512 chars (char-boundary
+/// safe): a whole-document selection would otherwise
+/// render in full and produce an unbounded URL.
+pub fn truncate_search_query(query: &str) -> String {
+    let trimmed = query.trim();
+    match trimmed.char_indices().nth(512) {
+        Some((byte, _)) => trimmed[..byte].trim_end().to_string(),
+        None => trimmed.to_string(),
     }
 }
 
@@ -804,6 +820,148 @@ pub fn convert_image_syntax(snippet: &str, to_html: bool) -> Option<String> {
     }
 }
 
+/// Every image in a block (paragraph-inline, quote/callout
+/// children, list items, table cells), deduped by source
+/// offset — a quote carries its inner spans both on itself
+/// and on its children — plus whether any non-image text
+/// rides along.
+pub fn block_images(
+    block: &openmd_markdown::Block,
+) -> (Vec<(String, usize)>, bool) {
+    fn walk_spans(
+        spans: &[openmd_markdown::InlineSpan],
+        images: &mut Vec<(String, usize)>,
+        has_text: &mut bool,
+    ) {
+        for span in spans {
+            match &span.image {
+                Some(img) => {
+                    if !images.iter().any(|(_, s)| *s == span.source_start) {
+                        images.push((img.url.clone(), span.source_start));
+                    }
+                }
+                None => {
+                    if !span.text.trim().is_empty() {
+                        *has_text = true;
+                    }
+                }
+            }
+        }
+    }
+    fn walk(
+        block: &openmd_markdown::Block,
+        images: &mut Vec<(String, usize)>,
+        has_text: &mut bool,
+    ) {
+        walk_spans(&block.spans, images, has_text);
+        for item in &block.items {
+            walk_spans(&item.spans, images, has_text);
+            for child in &item.children {
+                walk(child, images, has_text);
+            }
+        }
+        for row in &block.rows {
+            for cell in row {
+                walk_spans(cell, images, has_text);
+            }
+        }
+        for child in &block.children {
+            walk(child, images, has_text);
+        }
+    }
+    let mut images = Vec::new();
+    let mut has_text = false;
+    walk(block, &mut images, &mut has_text);
+    images.sort_by_key(|(_, start)| *start);
+    (images, has_text)
+}
+
+/// The block's sole image when the block is nothing but
+/// that image (a lone paragraph / quote / list-item image,
+/// no caption text): the right-click fallback when the
+/// painted rect was not hit (loading/failed placeholder,
+/// stale rect). A text-bearing block returns `None` so a
+/// text right-click never becomes an image menu.
+pub fn sole_block_image(
+    block: &openmd_markdown::Block,
+) -> Option<(String, usize)> {
+    let (images, has_text) = block_images(block);
+    if has_text || images.len() != 1 {
+        return None;
+    }
+    images.into_iter().next()
+}
+
+/// Default file name for Save Image As (R4-07): the local
+/// file's own name, else the URL path's name when it
+/// carries a known image extension, else the `data:` MIME
+/// type's extension — never a blanket `image.png` for a
+/// JPEG/GIF/WebP source.
+pub fn image_save_as_filename(url: &str, local_name: Option<String>) -> String {
+    if let Some(name) = local_name.filter(|n| !n.is_empty()) {
+        return name;
+    }
+    const EXTS: [&str; 10] = [
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif", "tiff",
+    ];
+    if let Some(rest) = url.strip_prefix("data:image/") {
+        let mime = rest
+            .split([';', ','])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ext = match mime.as_str() {
+            "jpeg" => "jpg",
+            "svg+xml" => "svg",
+            "x-icon" | "vnd.microsoft.icon" => "ico",
+            other if EXTS.contains(&other) => other,
+            _ => "png",
+        };
+        return format!("image.{ext}");
+    }
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    if let Some(name) = path.rsplit('/').next().filter(|n| !n.is_empty()) {
+        if let Some((stem, ext)) = name.rsplit_once('.') {
+            if !stem.is_empty() && EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+                return name.to_string();
+            }
+        }
+    }
+    "image.png".to_string()
+}
+
+/// Same file on disk (exact path, or canonical equality
+/// for `./` / symlink spellings of an existing dest).
+pub fn same_file_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || matches!(
+            (a.canonicalize(), b.canonicalize()),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+/// Save Image As worker body (R4-07): read the local file
+/// or download the remote/`data:` image and write the
+/// chosen path. Runs on a background thread; the document
+/// reference is left untouched.
+pub fn write_image_save_as(
+    src: Option<std::path::PathBuf>,
+    url: &str,
+    dest_path: &std::path::Path,
+) -> Result<(), String> {
+    let bytes = match &src {
+        Some(src) => std::fs::read(src).ok(),
+        None => crate::images::remote_image_bytes(url),
+    };
+    let bytes = bytes.ok_or_else(|| "image not found".to_string())?;
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            crate::images::ensure_real_dir(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::write(dest_path, bytes).map_err(|e| e.to_string())
+}
+
 impl OpenMdApp {
     /// The image Format → Image acts on: the clicked/selected
     /// image, else the first image in the active (editing/focused)
@@ -814,41 +972,49 @@ impl OpenMdApp {
         }
         let idx = self.active_block()?;
         let block = self.parsed.blocks.get(idx)?;
-        fn first(block: &openmd_markdown::Block) -> Option<(String, usize)> {
-            for span in &block.spans {
-                if let Some(img) = &span.image {
-                    return Some((img.url.clone(), span.source_start));
-                }
+        block_images(block)
+            .0
+            .into_iter()
+            .next()
+            .map(|(url, start)| (idx, url, start))
+    }
+
+    /// Bind the right-click menu to the image actually
+    /// clicked in block `idx` (R4-03): a painted-rect hit
+    /// wins (inline / quote / list / table images alike),
+    /// else a sole-image block falls back to its image.
+    /// The image selection is synced to the target so
+    /// every menu item — Delete File and Move included —
+    /// acts on it through `current_image()`, never on a
+    /// previously selected image elsewhere. Returns true
+    /// when the menu is an image menu. A text right-click
+    /// in an image-bearing block records the decision and
+    /// returns false.
+    pub fn sync_ctx_image_target(
+        &mut self,
+        idx: usize,
+        pos: Option<egui::Pos2>,
+    ) -> bool {
+        let hit = pos.and_then(|p| self.images.image_at(idx, p));
+        let target = hit.or_else(|| {
+            self.parsed
+                .blocks
+                .get(idx)
+                .and_then(sole_block_image)
+        });
+        self.ctx_image_decision_block = Some(idx);
+        match target {
+            Some((url, start)) => {
+                self.clear_pending_image_controls();
+                self.images.select(idx, &url, start);
+                self.ctx_image_target = Some((idx, url, start));
+                true
             }
-            for item in &block.items {
-                for span in &item.spans {
-                    if let Some(img) = &span.image {
-                        return Some((img.url.clone(), span.source_start));
-                    }
-                }
-                for child in &item.children {
-                    if let Some(found) = first(child) {
-                        return found.into();
-                    }
-                }
+            None => {
+                self.ctx_image_target = None;
+                false
             }
-            for row in &block.rows {
-                for cell in row {
-                    for span in cell {
-                        if let Some(img) = &span.image {
-                            return Some((img.url.clone(), span.source_start));
-                        }
-                    }
-                }
-            }
-            for child in &block.children {
-                if let Some(found) = first(child) {
-                    return Some(found);
-                }
-            }
-            None
         }
-        first(block).map(|(url, start)| (idx, url, start))
     }
 
     fn image_local_path(&self, url: &str) -> Option<std::path::PathBuf> {
@@ -1162,6 +1328,74 @@ impl OpenMdApp {
         }
     }
 
+    /// Save Image As result: copy the image bytes to the
+    /// chosen path (local file or remote download), without
+    /// rewriting the document reference. The read /
+    /// download / write runs on a background thread
+    /// (R4-07): a slow remote fetch or a large local file
+    /// no longer freezes the UI thread; `poll_image_save_as`
+    /// reports the outcome in the status bar.
+    pub fn image_save_as_to(&mut self, dest_path: std::path::PathBuf, url: &str) {
+        let src = self.image_local_path(url);
+        if let Some(src) = &src {
+            if same_file_path(src, &dest_path) {
+                // Saving onto itself: say so instead of the
+                // old silent return (R4-07).
+                self.status_msg = self.tf(
+                    "msg.image_copy_failed2",
+                    &["destination is the image itself"],
+                );
+                return;
+            }
+        }
+        let url = url.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("openmd-image-save-as".into())
+            .spawn(move || {
+                let _ = tx.send(write_image_save_as(src, &url, &dest_path));
+            });
+        match spawned {
+            Ok(_) => {
+                self.image_save_as_jobs.push(rx);
+                self.status_msg = self.t("msg.image_saving");
+            }
+            Err(e) => {
+                self.status_msg =
+                    self.tf("msg.image_copy_failed2", &[&e.to_string()]);
+            }
+        }
+    }
+
+    /// Drain finished Save Image As jobs into the status
+    /// bar (R4-07); keeps repainting while any run.
+    pub fn poll_image_save_as(&mut self, ctx: &egui::Context) {
+        if self.image_save_as_jobs.is_empty() {
+            return;
+        }
+        let mut pending = Vec::new();
+        let mut results: Vec<Result<(), String>> = Vec::new();
+        for rx in self.image_save_as_jobs.drain(..) {
+            match rx.try_recv() {
+                Ok(result) => results.push(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => pending.push(rx),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    results.push(Err("save thread died".to_string()));
+                }
+            }
+        }
+        self.image_save_as_jobs = pending;
+        for result in results {
+            self.status_msg = match result {
+                Ok(()) => self.tf("msg.images_copied_n", &["1"]),
+                Err(e) => self.tf("msg.image_copy_failed2", &[&e]),
+            };
+        }
+        if !self.image_save_as_jobs.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
     /// Set `typora-root-url` in YAML front matter (inserting the
     /// block when missing), value relative to the doc dir.
     pub fn image_set_root_dir(&mut self, dir: std::path::PathBuf) {
@@ -1217,6 +1451,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dyn4g_image_save_as_filename_and_write() {
+        // R4-07: preset name follows the actual extension.
+        assert_eq!(
+            image_save_as_filename("https://x.test/pic.jpg?w=800", None),
+            "pic.jpg"
+        );
+        assert_eq!(
+            image_save_as_filename("https://x.test/a/b/photo.WEBP#frag", None),
+            "photo.WEBP"
+        );
+        assert_eq!(
+            image_save_as_filename("data:image/jpeg;base64,AAAA", None),
+            "image.jpg"
+        );
+        assert_eq!(
+            image_save_as_filename("data:image/svg+xml,<svg/>", None),
+            "image.svg"
+        );
+        assert_eq!(
+            image_save_as_filename("https://x.test/noext", None),
+            "image.png"
+        );
+        assert_eq!(
+            image_save_as_filename("https://x.test/pic.jpg", Some("local.gif".into())),
+            "local.gif"
+        );
+        // Worker body: local copy + same-path detection.
+        let dir = std::env::temp_dir().join(format!(
+            "openmd-dyn4g-saveas-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.png");
+        std::fs::write(&src, b"png-bytes").unwrap();
+        let dest = dir.join("sub/b.png");
+        write_image_save_as(Some(src.clone()), "a.png", &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
+        assert!(same_file_path(&src, &src));
+        assert!(same_file_path(&src, &dir.join("./a.png")));
+        assert!(!same_file_path(&src, &dest));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn transforms() {
         assert_eq!(trim_trailing_spaces("a  \nb\t\n"), "a\nb\n");
         assert_eq!(collapse_blank_lines("a\n\n\n\nb\n"), "a\n\nb\n");
@@ -1246,6 +1525,12 @@ mod tests {
         assert_eq!(search_url("https://example.org/s?q={}", "你好"), "https://example.org/s?q=%E4%BD%A0%E5%A5%BD");
         assert_eq!(search_url("nonsense", "x"), "https://www.google.com/search?q=x");
         assert_eq!(search_service_name("google"), "Google");
+        // Search query truncation: 512 chars, char-safe.
+        assert_eq!(truncate_search_query("  hello  "), "hello");
+        let long = "你".repeat(600);
+        assert_eq!(truncate_search_query(&long).chars().count(), 512);
+        let exact = "a".repeat(512);
+        assert_eq!(truncate_search_query(&exact), exact);
         assert!(yaml_upload_enabled("---\ntypora-upload-images: true\n---\n\n![a](x.png)"));
         assert!(!yaml_upload_enabled("---\ntypora-upload-images: false\n---\n"));
         assert!(!yaml_upload_enabled("typora-upload-images: true\n"));
@@ -1344,13 +1629,40 @@ impl OpenMdApp {
             self.status_msg = self.t("msg.no_image_selected");
             return;
         };
-        let name = self
-            .image_local_path(&url)
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "image.png".to_string());
+        let name = image_save_as_filename(
+            &url,
+            self.image_local_path(&url).and_then(|p| {
+                p.file_name().map(|n| n.to_string_lossy().into_owned())
+            }),
+        );
         let identity = self.doc_identity;
         self.run_native_dialog(
             crate::app::DialogThen::ImageMoveTo { url, identity },
+            move || {
+                crate::app::DialogReply::File(
+                    rfd::FileDialog::new().set_file_name(name).save_file(),
+                )
+            },
+        );
+    }
+
+    /// Image context menu → Save Image As... (R15 D-202):
+    /// save dialog preset with the current file name; the
+    /// document reference is left untouched.
+    pub fn image_save_as_dialog(&mut self) {
+        let Some((_, url, _)) = self.current_image() else {
+            self.status_msg = self.t("msg.no_image_selected");
+            return;
+        };
+        let name = image_save_as_filename(
+            &url,
+            self.image_local_path(&url).and_then(|p| {
+                p.file_name().map(|n| n.to_string_lossy().into_owned())
+            }),
+        );
+        let identity = self.doc_identity;
+        self.run_native_dialog(
+            crate::app::DialogThen::ImageSaveAs { url, identity },
             move || {
                 crate::app::DialogReply::File(
                     rfd::FileDialog::new().set_file_name(name).save_file(),

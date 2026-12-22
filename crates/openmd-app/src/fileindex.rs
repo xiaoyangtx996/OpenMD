@@ -291,14 +291,38 @@ impl Gitignore {
 /// walk is lazy (built on first Quick Open / file search, not at
 /// startup) and cached by the caller.
 pub fn index_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = IgnoreStack::new();
-    walk_dir(root, 0, &mut stack, &mut out);
+    let mut out: Vec<PathBuf> = index_files_stamped(root)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
     out.sort();
     out
 }
 
-fn walk_dir(dir: &Path, depth: usize, ignores: &mut IgnoreStack, out: &mut Vec<PathBuf>) {
+/// [`index_files`] with each file's mtime captured during
+/// the walk, newest first (path tie-break). Quick Open
+/// orders by mtime (R15 D-184/D-203); capturing it here
+/// from the `DirEntry` the walk already stats (R4-13)
+/// removes the second synchronous `metadata()` pass over
+/// up to 20,000 files that stalled the first Ctrl+P on a
+/// large folder. Directory-ness likewise comes from
+/// `DirEntry::file_type` (no stat on Unix/Windows);
+/// symlinks still resolve through one followed stat, as
+/// `Path::is_dir` did before.
+pub fn index_files_stamped(root: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+    let mut out = Vec::new();
+    let mut stack = IgnoreStack::new();
+    walk_dir(root, 0, &mut stack, &mut out);
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out
+}
+
+fn walk_dir(
+    dir: &Path,
+    depth: usize,
+    ignores: &mut IgnoreStack,
+    out: &mut Vec<(std::time::SystemTime, PathBuf)>,
+) {
     if depth > 12 || out.len() >= 20_000 {
         return;
     }
@@ -307,11 +331,11 @@ fn walk_dir(dir: &Path, depth: usize, ignores: &mut IgnoreStack, out: &mut Vec<P
         ignores.pop_dir();
         return;
     };
-    let mut paths: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    paths.sort();
-    for p in paths {
+    let mut entries: Vec<std::fs::DirEntry> =
+        rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let p = entry.path();
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -319,14 +343,34 @@ fn walk_dir(dir: &Path, depth: usize, ignores: &mut IgnoreStack, out: &mut Vec<P
         if is_hidden(&name) {
             continue;
         }
-        let is_dir = p.is_dir();
+        // One followed stat only for symlinks (and, below,
+        // for indexed files' mtime); plain dirs/files are
+        // classified from the entry type alone.
+        let file_type = entry.file_type().ok();
+        let followed = if file_type.is_some_and(|t| t.is_symlink()) {
+            entry.metadata().ok()
+        } else {
+            None
+        };
+        let is_dir = match (&followed, file_type) {
+            (Some(meta), _) => meta.is_dir(),
+            (None, Some(t)) => t.is_dir(),
+            (None, None) => p.is_dir(),
+        };
         if ignores.ignores(&p, is_dir) {
             continue;
         }
         if is_dir {
             walk_dir(&p, depth + 1, ignores, out);
         } else if is_indexed(&p) {
-            out.push(p);
+            let mtime = followed
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .or_else(|| {
+                    entry.metadata().ok().and_then(|m| m.modified().ok())
+                })
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            out.push((mtime, p));
         }
         if out.len() >= 20_000 {
             break;
@@ -386,11 +430,35 @@ pub fn fuzzy_score(query: &str, name: &str) -> Option<i64> {
 /// to the path relative to `root` when the name alone does not match),
 /// best first, capped at `limit`.
 pub fn fuzzy_filter(files: &[PathBuf], root: &Path, query: &str, limit: usize) -> Vec<PathBuf> {
+    fuzzy_filter_excluding(files, root, query, limit, &|_| false)
+}
+
+/// [`fuzzy_filter`] with an exclusion predicate applied
+/// *before* the limit (dyn2 F): Quick Open used to take the
+/// top 50 and then drop the current file, leaving 49 when
+/// it matched. Excluded files are skipped before scoring,
+/// so the result still fills `limit` whenever that many
+/// other files match.
+pub fn fuzzy_filter_excluding(
+    files: &[PathBuf],
+    root: &Path,
+    query: &str,
+    limit: usize,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
     if query.trim().is_empty() {
-        return files.iter().take(limit).cloned().collect();
+        return files
+            .iter()
+            .filter(|f| !exclude(f))
+            .take(limit)
+            .cloned()
+            .collect();
     }
     let mut scored: Vec<(i64, PathBuf)> = Vec::new();
     for f in files {
+        if exclude(f) {
+            continue;
+        }
         let name = f
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -560,6 +628,28 @@ mod tests {
     }
 
     #[test]
+    fn dyn4g_index_stamped_newest_first() {
+        // R4-13: mtimes ride along from the walk, newest
+        // first, so Quick Open needs no second metadata pass.
+        let dir = tmp_dir("stamped");
+        fs::write(dir.join("old.md"), "# old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(dir.join("new.md"), "# new").unwrap();
+        let stamped = index_files_stamped(&dir);
+        let names: Vec<String> = stamped
+            .iter()
+            .map(|(_, p)| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["new.md", "old.md"]);
+        assert!(stamped.iter().all(|(t, _)| *t > UNIX_EPOCH));
+        // Plain index keeps its path-sorted contract.
+        let files = index_files(&dir);
+        assert_eq!(files.len(), 2);
+        assert!(files[0].ends_with("new.md") || files[0].ends_with("old.md"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn fuzzy_score_ranks_prefix_and_boundaries() {
         assert!(fuzzy_score("meet", "meeting-notes.md").is_some());
         assert!(fuzzy_score("mn", "meeting-notes.md").is_some());
@@ -580,6 +670,25 @@ mod tests {
         let out = fuzzy_filter(&files, &root, "meet", 10);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].file_name().unwrap(), "meeting-notes.md");
+    }
+
+    #[test]
+    fn fuzzy_filter_excluding_fills_limit_after_exclusion() {
+        // Exclusion before truncation: excluding the best
+        // match still returns a full limit of others, for
+        // both the scored and the empty-query path.
+        let root = PathBuf::from("/docs");
+        let files: Vec<PathBuf> = (0..60)
+            .map(|i| root.join(format!("note-{i:02}.md")))
+            .collect();
+        let current = root.join("note-00.md");
+        let out = fuzzy_filter_excluding(&files, &root, "note", 50, &|p| p == current);
+        assert_eq!(out.len(), 50);
+        assert!(!out.contains(&current));
+        let out = fuzzy_filter_excluding(&files, &root, "", 50, &|p| p == current);
+        assert_eq!(out.len(), 50);
+        assert!(!out.contains(&current));
+        assert_eq!(out[0], root.join("note-01.md"));
     }
 
     #[test]

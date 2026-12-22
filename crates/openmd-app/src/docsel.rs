@@ -89,6 +89,49 @@ pub struct ClickTracker {
     /// another block above it (which shifts document offsets)
     /// does not stale it.
     pub first_rel_offset: Option<usize>,
+    /// The latest press completed an image double-click:
+    /// it landed on an image body as click detail 2 of a
+    /// fast press sequence (presses within
+    /// [`IMAGE_DOUBLE_CLICK_WINDOW_S`] and
+    /// [`IMAGE_DOUBLE_CLICK_MAX_DIST`] of each other).
+    /// Read by the image click route on release; a plain
+    /// click only selects the alt. Typora's pairing is
+    /// Chromium's click detail — time and position only
+    /// (dyn22-b re-measured): the first press need not
+    /// have hit the same image (a 2 px cross-boundary
+    /// press onto a second image selects that image's
+    /// syntax), and Escape between the clicks does not
+    /// break the pair (click, Esc, re-click at 280 ms
+    /// selects the syntax; only a gap past the window
+    /// re-selects the alt). The detail cycles 1-2-3-1
+    /// (dyn23-b, R34 fast triple click): the third fast
+    /// press on an image re-selects the alt, the fourth
+    /// still the alt, and the fifth is detail 2 again
+    /// and re-selects the syntax (likewise the eighth).
+    /// egui's `double_clicked()` was still wrong for
+    /// this: its 300 ms window missed slow double-clicks
+    /// Typora accepts. The misfire sequences the review
+    /// pinned (paragraph / status bar / panel / menu,
+    /// then a fast image click) stay plain clicks
+    /// because those presses land far from the image,
+    /// so the distance test excludes them on its own.
+    pub image_double_click: bool,
+    /// Previous primary press (time / position / image
+    /// source start it landed on), for the image
+    /// double-click judgement above. Every primary press
+    /// updates it — document presses through
+    /// [`ClickTracker::press`], presses that never reach
+    /// the document (menu, status bar, panel, popup,
+    /// modal, scrollbar, overlay) through
+    /// [`ClickTracker::note_other_press`] — so the pair
+    /// is always judged against the immediately
+    /// preceding press, wherever it landed.
+    prev_press_time: f64,
+    prev_press_pos: egui::Pos2,
+    prev_press_image: Option<usize>,
+    /// Click detail (1/2/3, cycling) of the previous
+    /// primary press, for the image judgement above.
+    prev_press_detail: u8,
 }
 
 impl Default for ClickTracker {
@@ -99,6 +142,11 @@ impl Default for ClickTracker {
             count: 0,
             from_preview: false,
             first_rel_offset: None,
+            image_double_click: false,
+            prev_press_time: f64::NEG_INFINITY,
+            prev_press_pos: egui::Pos2::ZERO,
+            prev_press_image: None,
+            prev_press_detail: 0,
         }
     }
 }
@@ -109,13 +157,32 @@ impl Default for ClickTracker {
 pub const MULTI_CLICK_WINDOW_S: f64 = 0.45;
 pub const MULTI_CLICK_MAX_DIST: f32 = 8.0;
 
+/// Image double-click window / distance, measured on
+/// Typora 1.14.9 (dyn22-b review P1-2, rich.md image):
+/// press gaps of 490 ms still select the syntax and
+/// 505 ms only the alt; a second press 2 px (or 2,2 px
+/// diagonal) from the first still counts, 3 px does
+/// not. Chromium's click-detail window, stricter and
+/// longer than the text multi-click window above, so
+/// the image judgement keeps its own constants.
+pub const IMAGE_DOUBLE_CLICK_WINDOW_S: f64 = 0.5;
+pub const IMAGE_DOUBLE_CLICK_MAX_DIST: f32 = 3.0;
+
 impl ClickTracker {
     /// Register a primary press; returns the click count
     /// (1, 2, or 3 — capped, so a fourth click re-selects the
     /// paragraph). `inside_editor` says whether this press
     /// landed inside the block editor (or placeholder editor);
     /// it only matters for the first press of a sequence.
-    pub fn press(&mut self, time: f64, pos: egui::Pos2, inside_editor: bool) -> u8 {
+    /// `image` is the source start of the rendered image
+    /// the press landed on, if any (dyn22-b review P1-2).
+    pub fn press(
+        &mut self,
+        time: f64,
+        pos: egui::Pos2,
+        inside_editor: bool,
+        image: Option<usize>,
+    ) -> u8 {
         if time - self.last_time < MULTI_CLICK_WINDOW_S
             && pos.distance(self.last_pos) < MULTI_CLICK_MAX_DIST
             && self.count >= 1
@@ -128,7 +195,75 @@ impl ClickTracker {
         }
         self.last_time = time;
         self.last_pos = pos;
+        self.note_image_press(time, pos, image);
         self.count
+    }
+
+    /// Record a primary press that does not go through
+    /// [`ClickTracker::press`] (menu / status bar / panel /
+    /// popup / modal / scrollbar / overlay / other view).
+    /// It becomes the previous press for the next one:
+    /// judged by position alone, a press far from the
+    /// image (status bar, panel, menu bar) keeps a fast
+    /// image click after it a plain alt click, while a
+    /// press swallowed by a closing menu that landed on
+    /// the image still counts as the first click of the
+    /// pair (Typora: menu covering the image, click,
+    /// click fast selects the syntax).
+    pub fn note_other_press(&mut self, time: f64, pos: egui::Pos2) {
+        self.image_double_click = false;
+        self.prev_press_detail = self.next_press_detail(time, pos);
+        self.prev_press_time = time;
+        self.prev_press_pos = pos;
+        self.prev_press_image = None;
+    }
+
+    /// Click detail of a press at `time`/`pos`: one more
+    /// than the previous press's detail (cycling 3 -> 1)
+    /// when it lands within the image double-click
+    /// window and distance of that press, else 1.
+    fn next_press_detail(&self, time: f64, pos: egui::Pos2) -> u8 {
+        if self.prev_press_detail >= 1
+            && time - self.prev_press_time <= IMAGE_DOUBLE_CLICK_WINDOW_S
+            && pos.distance(self.prev_press_pos) < IMAGE_DOUBLE_CLICK_MAX_DIST
+        {
+            self.prev_press_detail % 3 + 1
+        } else {
+            1
+        }
+    }
+
+    fn note_image_press(
+        &mut self,
+        time: f64,
+        pos: egui::Pos2,
+        image: Option<usize>,
+    ) {
+        // Time and position only, as Typora / Chromium
+        // judge click detail: what the previous press
+        // hit (another image across a 2 px boundary, a
+        // paragraph, a menu covering the image) and any
+        // Escape in between do not matter. Only detail 2
+        // selects the syntax: the third fast press
+        // (detail 3) and the fourth (detail 1 again)
+        // re-select the alt, the fifth (detail 2)
+        // selects the syntax once more (dyn23-b).
+        let detail = self.next_press_detail(time, pos);
+        self.image_double_click = image.is_some() && detail == 2;
+        self.prev_press_detail = detail;
+        self.prev_press_time = time;
+        self.prev_press_pos = pos;
+        self.prev_press_image = image;
+    }
+
+    /// True when the latest press completed a double-click
+    /// on the image whose syntax starts at `source_start`
+    /// (the latest press itself must have landed on that
+    /// image; the press before it may have hit anything
+    /// within the time / distance window).
+    pub fn image_double_click_for(&self, source_start: usize) -> bool {
+        self.image_double_click
+            && self.prev_press_image == Some(source_start)
     }
 
     pub fn granularity(&self) -> SelGranularity {
@@ -176,6 +311,15 @@ pub struct SelDrag {
     /// the user was already using, where the editor galley is
     /// the exact surface the user pressed on.
     pub press_offset: Option<usize>,
+    /// Editor cursor at press time, for freezing inline
+    /// marker visibility during an in-editor drag
+    /// (dyn13-b): expanding the `**` markers when the
+    /// growing selection first touches the construct
+    /// shifted the text right mid-drag, so a forward drag
+    /// ended several chars short of the same drag in
+    /// reverse (rich.md paragraph 9/58 vs 10/63, Typora
+    /// 10/64 both ways with markers unexpanded).
+    pub layout_cursor: Option<Range<usize>>,
 }
 
 /// Block-editor geometry recorded each frame, so a drag starting
@@ -298,10 +442,101 @@ fn is_word_class(class: CharClass) -> bool {
 /// text / before whitespace or a newline where the preceding
 /// word wins.
 pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
+    if let Some(range) = marker_word_snap(text, offset) {
+        return range;
+    }
     if let Some(range) = crate::wordbreak::word_segment_at(text, offset) {
         return range;
     }
     word_range_fallback(text, offset)
+}
+
+/// Double-click landing on an inline marker run selects the
+/// word it wraps (R12 D-149). The first click of the pair
+/// expands `**` around the word and shifts it right, so the
+/// second press at the same x lands on the marker itself;
+/// Typora selects the whole word there. Only paired markers
+/// snap (`**bold**`, `*it*`, `` `code` ``, `~~gone~~`,
+/// `==hi==`, `$x$`) plus a heading `#` prefix — a lone
+/// literal `*` in prose keeps its punctuation selection.
+fn marker_word_snap(text: &str, offset: usize) -> Option<Range<usize>> {
+    let offset = floor_boundary(text, offset.min(text.len()));
+    let is_marker = |c: char| matches!(c, '*' | '_' | '~' | '=' | '`' | '$' | '#');
+    // The marker run touching the offset (same char both ways).
+    let mut start = offset;
+    let mut marker = None;
+    while start > 0 {
+        let c = text[..start].chars().next_back().unwrap();
+        if !is_marker(c) || marker.is_some_and(|m| m != c) {
+            break;
+        }
+        marker = Some(c);
+        start -= c.len_utf8();
+    }
+    let mut end = offset;
+    while end < text.len() {
+        let c = text[end..].chars().next().unwrap();
+        if !is_marker(c) || marker.is_some_and(|m| m != c) {
+            break;
+        }
+        marker = Some(c);
+        end += c.len_utf8();
+    }
+    let marker = marker?;
+    if start == end {
+        return None;
+    }
+    let run = &text[start..end];
+    if marker == '#' {
+        // Heading prefix at line start: snap to the first word.
+        let line_start = text[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if text[line_start..start].chars().all(|c| c == ' ') {
+            let rest = &text[end..];
+            let word_at = end + rest.len() - rest.trim_start_matches(' ').len();
+            if word_at > end && word_at < text.len() {
+                let word = word_range_fallback(text, word_at);
+                if word.start == word_at && word.end > word.start {
+                    return Some(word);
+                }
+            }
+        }
+        return None;
+    }
+    // Opening marker: word right after, paired closing run
+    // later on the same line.
+    if end < text.len() {
+        let next = text[end..].chars().next().unwrap();
+        if is_word_class(char_class(next)) {
+            let word = word_range_fallback(text, end);
+            if word.start == end && word.end > word.start {
+                let line_end = text[word.end..]
+                    .find('\n')
+                    .map(|i| word.end + i)
+                    .unwrap_or(text.len());
+                if text[word.end..line_end].contains(run) {
+                    return Some(word);
+                }
+            }
+        }
+    }
+    // Closing marker: word right before, paired opening run
+    // earlier on the same line.
+    if start > 0 {
+        let prev = text[..start].chars().next_back().unwrap();
+        if is_word_class(char_class(prev)) {
+            let word = word_range_fallback(text, start - prev.len_utf8());
+            if word.end == start && word.end > word.start {
+                let line_start = text[..word.start]
+                    .rfind('\n')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                if text[line_start..word.start].contains(run) {
+                    return Some(word);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Script-class word range, used when no system ICU is
@@ -414,6 +649,24 @@ pub(crate) fn word_range_fallback(text: &str, offset: usize) -> Range<usize> {
 /// word. ICU segmentation when available (Chinese words move
 /// by dictionary word, like Typora), class runs otherwise.
 pub fn next_word_end(text: &str, offset: usize) -> usize {
+    // Sentence punctuation is its own word-motion stop
+    // (dyn20 A, R31): Ctrl+Shift+Left from after
+    // `words.` lands before the `.` (69/425, typing
+    // leaves `Q.`), not at the start of `words`
+    // (68/419); the next press reaches the word start.
+    // Markdown markers (`**`) are not sentence
+    // punctuation and stay skipped, as before.
+    let offset0 = floor_boundary(text, offset.min(text.len()));
+    if let Some(c) = text[offset0..].chars().next() {
+        if matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
+            && text[..offset0]
+                .chars()
+                .next_back()
+                .is_some_and(|p| p.is_alphanumeric())
+        {
+            return offset0 + c.len_utf8();
+        }
+    }
     if let Some(end) = crate::wordbreak::word_motion(text, offset, true) {
         return end;
     }
@@ -441,7 +694,33 @@ pub fn next_word_end(text: &str, offset: usize) -> usize {
 /// Offset of the start of the previous word before `offset`
 /// (Ctrl+Shift+Left).
 pub fn prev_word_start(text: &str, offset: usize) -> usize {
-    if let Some(start) = crate::wordbreak::word_motion(text, offset, false) {
+    // Sentence-punctuation stop, mirror of
+    // `next_word_end` (dyn20 A, R31, see there).
+    let offset0 = floor_boundary(text, offset.min(text.len()));
+    if let Some(c) = text[..offset0].chars().next_back() {
+        if matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
+            && text[..offset0 - c.len_utf8()]
+                .chars()
+                .next_back()
+                .is_some_and(|p| p.is_alphanumeric())
+        {
+            return offset0 - c.len_utf8();
+        }
+    }
+    if let Some(mut start) = crate::wordbreak::word_motion(text, offset, false) {
+        // ICU segments include the leading space
+        // (` words`); Typora's Ctrl+Shift+Left lands on
+        // the word itself (dyn20 A probe: second press
+        // 68/420, not 68/419).
+        while start < offset0
+            && text[start..].starts_with(' ')
+            && text[start + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric())
+        {
+            start += 1;
+        }
         return start;
     }
     let mut i = floor_boundary(text, offset.min(text.len()));
@@ -759,7 +1038,33 @@ fn segment_offset_at(
     pos: egui::Pos2,
 ) -> usize {
     let galley = segment_galley(fonts, seg);
-    let cursor = galley.cursor_from_pos(pos - seg.rect.min);
+    // 1px left bias (dyn5/R17 D-155): egui's `char_at` puts
+    // the caret after a glyph once the pointer reaches
+    // its logical centre, Chromium/Typora before it at
+    // the centre. Measured on the 36px heading
+    // "Word Count Heading One": a drag starting at x255
+    // (the centre of the 'o' in "Word")
+    // anchors before the 'o' in Typora after the
+    // word-count panel has been opened (selection
+    // "ord Count Head", 14 chars) but after it in ours
+    // ("rd Count Head", 13) — the whole R16 word-count
+    // 13-vs-14 residual; the counting basis itself is
+    // identical (keyboard selection of 14 chars and of
+    // the whole 22-char heading both count 14/22 in
+    // Typora, and our selection chars are the UTF-16
+    // length of the selected source). Bias sweeps on
+    // the R17 drag (255,95 -> 520,95) read 13 chars at
+    // 1px left, 12 at 2px left and 13 (paragraph 18,
+    // against Typora's 20) at 1px right. R19 still
+    // measured 13 vs 14; dyn8-c traced it to the press
+    // anchor using the pointer's latest position, so
+    // motion steps coalesced into a delayed press
+    // frame anchored a character late (highlight
+    // x267..520, "rd Count Head") — fixed at the press
+    // site in `doc_sel_pointer` (press origin), after
+    // which the same drag highlights x245..520
+    // ("ord Count Head", 14). The 1px bias stays.
+    let cursor = galley.cursor_from_pos(pos - seg.rect.min - egui::vec2(1.0, 0.0));
     let display_chars = seg.display.chars().count();
     let logical_chars = seg.logical.chars().count();
     let logical_char = if display_chars == logical_chars || display_chars == 0 {
@@ -1234,6 +1539,94 @@ mod tests {
     }
 
     #[test]
+    fn hit_test_table_header_endpoint_matches_typora() {
+        // dyn11-b: the R20-R22 cross-block drag endpoint
+        // (630,366) sits above the header row in column B's
+        // x-range. Typora lands the focus at the Column B
+        // cell start there (selection highlight ends at the
+        // whole Column A cell, copy carries an empty B cell);
+        // inside the row both map by character. Lock both so
+        // a y-clamp "char-level" change cannot move the
+        // above-row endpoint to the cell end.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let text = "| Column A | Column B | Column C |";
+        let seg = |x: f32, src: Range<usize>| TextSegment {
+            rect: egui::Rect::from_min_size(
+                egui::pos2(x, 382.0),
+                egui::vec2(74.0, 25.0),
+            ),
+            display: text[src.clone()].into(),
+            logical: text[src.clone()].into(),
+            font: egui::FontId::proportional(16.0),
+            italics: false,
+            line_height: 25.0,
+            src,
+            clip: egui::Rect::EVERYTHING,
+        };
+        let segments = vec![seg(228.0, 2..10), seg(549.0, 13..21), seg(870.0, 24..32)];
+        let hit = |pos: egui::Pos2| {
+            ctx.fonts(|fonts| hit_test(fonts, text, &segments, &[], pos))
+        };
+        // Above the row, column B x-range: B cell start.
+        assert_eq!(hit(egui::pos2(630.0, 366.0)), Some(13));
+        assert_eq!(hit(egui::pos2(580.0, 366.0)), Some(13));
+        // Inside the row: character-level, not whole-cell.
+        let inside = hit(egui::pos2(580.0, 390.0)).unwrap();
+        assert!(
+            (15..=19).contains(&inside),
+            "inside-row endpoint is char-level: {inside}"
+        );
+        // Inside the row right of the B text: cell end.
+        assert_eq!(hit(egui::pos2(630.0, 390.0)), Some(21));
+    }
+
+    #[test]
+    fn hit_test_empty_code_segment_anchors_inside_block() {
+        // B1: an empty code block records an empty segment
+        // over its content row; a press anywhere in the box
+        // (even far right) anchors at the empty content
+        // offset, not on the nearest paragraph — otherwise
+        // drag-out of an empty block selected across blocks.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let text = "Para before.\n\n```\n```\n\nPara after.\n";
+        let para = |y: f32, src: Range<usize>| TextSegment {
+            rect: egui::Rect::from_min_size(
+                egui::pos2(216.0, y),
+                egui::vec2(90.0, 25.0),
+            ),
+            display: text[src.clone()].into(),
+            logical: text[src.clone()].into(),
+            font: egui::FontId::proportional(16.0),
+            italics: false,
+            line_height: 25.0,
+            src,
+            clip: egui::Rect::EVERYTHING,
+        };
+        let content_at = text.find("```\n```").unwrap() + 4;
+        let empty = TextSegment {
+            rect: egui::Rect::from_min_size(
+                egui::pos2(232.0, 110.0),
+                egui::vec2(936.0, 23.0),
+            ),
+            display: "".into(),
+            logical: "".into(),
+            font: egui::FontId::monospace(14.0),
+            italics: false,
+            line_height: 23.0,
+            src: content_at..content_at,
+            clip: egui::Rect::EVERYTHING,
+        };
+        let segments = vec![para(72.0, 0..12), empty, para(150.0, 23..34)];
+        let hit = |pos: egui::Pos2| {
+            ctx.fonts(|fonts| hit_test(fonts, text, &segments, &[], pos))
+        };
+        assert_eq!(hit(egui::pos2(400.0, 122.0)), Some(content_at));
+        assert_eq!(hit(egui::pos2(1100.0, 122.0)), Some(content_at));
+    }
+
+    #[test]
     fn word_range_inside_bold_and_link() {
         let text = "Para **bold words** and [link text](https://x.com) end";
         let bold = text.find("bold").unwrap();
@@ -1245,6 +1638,30 @@ mod tests {
         // At the space between words: following word wins when the
         // offset is at its start.
         assert_eq!(word_range_at(text, words), words..words + 5);
+    }
+
+    #[test]
+    fn word_range_on_bold_marker_selects_word() {
+        // R12 D-149: the second click lands on the expanded
+        // `**` after the first click shifted the word right.
+        let text = "A paragraph with **boldword** and plain text";
+        let bold = text.find("boldword").unwrap();
+        for at in [bold - 2, bold - 1, bold, bold + 8, bold + 9, bold + 10] {
+            assert_eq!(
+                word_range_at(text, at),
+                bold..bold + 8,
+                "offset {at}"
+            );
+        }
+        // Italic / code / strike markers snap too; a lone
+        // literal asterisk does not.
+        assert_eq!(word_range_at("a *it* b", 2), 3..5);
+        assert_eq!(word_range_at("a `code` b", 2), 3..7);
+        assert_eq!(word_range_at("a ~~gone~~ b", 3), 4..8);
+        assert_eq!(word_range_at("2 * 3", 2), 2..3);
+        // Heading prefix snaps to the first word.
+        assert_eq!(word_range_at("# Alpha line", 0), 2..7);
+        assert_eq!(word_range_at("# Alpha line", 1), 2..7);
     }
 
     #[test]
@@ -1321,44 +1738,191 @@ mod tests {
         let mut t = ClickTracker::default();
         // Single click: count 1, char granularity, sequence
         // from preview (first press outside the editor).
-        assert_eq!(t.press(10.0, pos, false), 1);
+        assert_eq!(t.press(10.0, pos, false, None), 1);
         assert_eq!(t.granularity(), SelGranularity::Char);
         assert!(t.from_preview);
         // Second press inside the window at the same spot:
         // double-click, word granularity. The press now lands
         // inside the editor the first click opened, but the
         // sequence origin stays "from preview".
-        assert_eq!(t.press(10.25, pos, true), 2);
+        assert_eq!(t.press(10.25, pos, true, None), 2);
         assert_eq!(t.granularity(), SelGranularity::Word);
         assert!(t.from_preview);
         // Third: paragraph. Fourth: capped at 3.
-        assert_eq!(t.press(10.5, pos, false), 3);
+        assert_eq!(t.press(10.5, pos, false, None), 3);
         assert_eq!(t.granularity(), SelGranularity::Paragraph);
-        assert_eq!(t.press(10.7, pos, false), 3);
+        assert_eq!(t.press(10.7, pos, false, None), 3);
         // A press after the window starts a new sequence; its
         // origin is re-recorded (inside editor this time, so
         // a following double-click keeps native editor
         // selection).
-        assert_eq!(t.press(11.5, pos, true), 1);
+        assert_eq!(t.press(11.5, pos, true, None), 1);
         assert!(!t.from_preview);
-        assert_eq!(t.press(11.7, pos, true), 2);
+        assert_eq!(t.press(11.7, pos, true, None), 2);
         assert!(!t.from_preview);
         // A press far away starts a new sequence even inside
         // the window.
-        assert_eq!(t.press(11.8, egui::pos2(300.0, 100.0), false), 1);
+        assert_eq!(t.press(11.8, egui::pos2(300.0, 100.0), false, None), 1);
         assert!(t.from_preview);
         // Past the window: not a continuation.
         assert_eq!(
-            t.press(11.8 + MULTI_CLICK_WINDOW_S + 0.01, egui::pos2(300.0, 100.0), false),
+            t.press(11.8 + MULTI_CLICK_WINDOW_S + 0.01, egui::pos2(300.0, 100.0), false, None),
             1
         );
         // The first-press landing offset survives the sequence
         // and is cleared when a new sequence starts.
         t.first_rel_offset = Some(2);
-        assert_eq!(t.press(12.5, egui::pos2(300.0, 100.0), true), 2);
+        assert_eq!(t.press(12.5, egui::pos2(300.0, 100.0), true, None), 2);
         assert_eq!(t.first_rel_offset, Some(2));
-        assert_eq!(t.press(13.5, egui::pos2(300.0, 100.0), false), 1);
+        assert_eq!(t.press(13.5, egui::pos2(300.0, 100.0), false, None), 1);
         assert_eq!(t.first_rel_offset, None);
+    }
+
+    #[test]
+    fn image_double_click_judgement() {
+        // Typora measured: 490 ms press gap selects the
+        // syntax, 505 ms the alt; 2 px (and 2,2
+        // diagonal) counts, 3 px does not. The pairing is
+        // Chromium click detail — time and position only:
+        // the first press need not hit the same image,
+        // and Escape between the clicks does not break
+        // it (dyn22-b re-measured: click, Esc, re-click
+        // at 280 ms selects the syntax; a 2 px press
+        // across the boundary onto a second image
+        // selects that image's syntax). Far-away first
+        // presses (paragraph, status bar, panel, menu)
+        // stay plain clicks through the distance test.
+        let pos = egui::pos2(420.0, 665.0);
+        let img = Some(400usize);
+        let mut t = ClickTracker::default();
+        // First press on the image: plain click.
+        t.press(10.0, pos, false, img);
+        assert!(!t.image_double_click_for(400));
+        // Fast second press on the same image: double.
+        t.press(10.18, pos, false, img);
+        assert!(t.image_double_click_for(400));
+        assert!(!t.image_double_click_for(401));
+        // Slow double-click inside Typora's window.
+        t.press(11.0, pos, false, img);
+        assert!(!t.image_double_click_for(400));
+        t.press(11.49, pos, false, img);
+        assert!(t.image_double_click_for(400), "490 ms gap");
+        // Past the window: plain click again.
+        t.press(12.0, pos, false, img);
+        t.press(12.51, pos, false, img);
+        assert!(!t.image_double_click_for(400), "510 ms gap");
+        // Distance: 2 px counts, 3 px does not. Each
+        // scenario below starts from a fresh tracker:
+        // with click detail cycling, a press within
+        // 500 ms of the previous scenario's last press
+        // would continue its detail count instead of
+        // starting a new sequence (the GUI measurements
+        // were fresh sessions / >500 ms apart).
+        t = ClickTracker::default();
+        t.press(13.0, pos, false, img);
+        t.press(13.18, pos + egui::vec2(2.0, 0.0), false, img);
+        assert!(t.image_double_click_for(400), "2 px");
+        t.press(14.0, pos, false, img);
+        t.press(14.18, pos + egui::vec2(3.0, 0.0), false, img);
+        assert!(!t.image_double_click_for(400), "3 px");
+        t.press(15.0, pos, false, img);
+        t.press(15.18, pos + egui::vec2(20.0, 0.0), false, img);
+        assert!(!t.image_double_click_for(400), "20 px");
+        // The first press's target does not matter, only
+        // its position: a paragraph press at the same
+        // spot, then the image fast, still pairs.
+        t.press(16.0, pos, false, None);
+        t.press(16.18, pos, false, img);
+        assert!(t.image_double_click_for(400), "same spot, any target");
+        // …but a paragraph press far away (the review's
+        // misfire sequence) does not: plain click.
+        t.press(16.5, egui::pos2(500.0, 146.0), false, None);
+        t.press(16.68, pos, false, img);
+        assert!(!t.image_double_click_for(400), "paragraph far first");
+        // Another image first, 2 px across the boundary:
+        // pairs, and selects this (second) image.
+        t = ClickTracker::default();
+        t.press(17.0, pos + egui::vec2(0.0, -2.0), false, Some(500));
+        t.press(17.18, pos, false, img);
+        assert!(t.image_double_click_for(400), "cross-boundary 2 px");
+        assert!(!t.image_double_click_for(500), "not the first image");
+        // Two images centre to centre, fast: far apart,
+        // plain click on the second.
+        t.press(17.5, egui::pos2(420.0, 400.0), false, Some(500));
+        t.press(17.68, egui::pos2(420.0, 800.0), false, img);
+        assert!(!t.image_double_click_for(400), "centre to centre");
+        // A non-document press between, far away (status
+        // bar / panel open+close / menu bar), becomes the
+        // previous press and the distance test excludes
+        // the pair.
+        t.press(18.0, pos, false, img);
+        t.note_other_press(18.1, egui::pos2(1348.0, 883.0));
+        t.press(18.2, pos, false, img);
+        assert!(!t.image_double_click_for(400), "status bar between");
+        t.press(18.5, pos, false, img);
+        t.note_other_press(18.6, egui::pos2(1348.0, 883.0));
+        t.note_other_press(18.75, egui::pos2(1348.0, 883.0));
+        t.press(18.8, pos, false, img);
+        assert!(!t.image_double_click_for(400), "panel open+close between");
+        t.press(19.0, pos, false, img);
+        t.note_other_press(19.1, egui::pos2(120.0, 14.0));
+        t.press(19.3, pos, false, img);
+        assert!(!t.image_double_click_for(400), "menu bar between");
+        // A menu-swallowed press on the image body still
+        // counts as the first click of the pair (Typora:
+        // menu covering the image, click, click fast
+        // selects the syntax).
+        t.note_other_press(20.0, pos);
+        t.press(20.2, pos, false, img);
+        assert!(t.image_double_click_for(400), "menu-swallowed first");
+        // Escape between does not break the pair: click,
+        // Esc, re-click at 280 ms selects the syntax
+        // (the app test drives Esc through
+        // handle_shortcuts; here nothing intervenes).
+        t.press(21.0, pos, false, img);
+        assert!(!t.image_double_click_for(400));
+        t.press(21.28, pos, false, img);
+        assert!(t.image_double_click_for(400), "Esc between, 280 ms");
+        // Past the window after Esc: plain click again.
+        t.press(22.0, pos, false, img);
+        t.press(22.56, pos, false, img);
+        assert!(!t.image_double_click_for(400), "Esc between, 560 ms");
+        // Fast multi-click detail cycles 1-2-3-1 (dyn23-b,
+        // R34): syntax on the 2nd, 5th and 8th press,
+        // alt on the 1st, 3rd, 4th, 6th and 7th — at
+        // 180 ms gaps and at 400 ms gaps alike.
+        for (start, gap) in [(23.0, 0.18), (30.0, 0.4)] {
+            t = ClickTracker::default();
+            for n in 1..=8u32 {
+                t.press(start + gap * (n - 1) as f64, pos, false, img);
+                assert_eq!(
+                    t.image_double_click_for(400),
+                    n % 3 == 2,
+                    "press {n} at {gap}s gaps"
+                );
+            }
+        }
+        // Double click, Esc, fast third press: detail 3,
+        // back to the alt (dyn23-b).
+        t = ClickTracker::default();
+        t.press(40.0, pos, false, img);
+        t.press(40.18, pos, false, img);
+        assert!(t.image_double_click_for(400), "double");
+        t.press(40.63, pos, false, img);
+        assert!(!t.image_double_click_for(400), "Esc then fast third");
+        // A menu-swallowed press starts the detail cycle
+        // too: swallowed, image, image, image, image is
+        // detail 1-2-3-1-2, so the last selects syntax.
+        t = ClickTracker::default();
+        t.note_other_press(41.0, pos);
+        t.press(41.18, pos, false, img);
+        assert!(t.image_double_click_for(400), "menu first, detail 2");
+        t.press(41.36, pos, false, img);
+        assert!(!t.image_double_click_for(400), "detail 3");
+        t.press(41.54, pos, false, img);
+        assert!(!t.image_double_click_for(400), "detail 1 again");
+        t.press(41.72, pos, false, img);
+        assert!(t.image_double_click_for(400), "detail 2 again");
     }
 
     #[test]
@@ -1370,6 +1934,22 @@ mod tests {
         assert_eq!(next_word_end(text, 16), bold_end);
         assert_eq!(prev_word_start(text, text.len()), text.len() - 3);
         assert_eq!(prev_word_start(text, bold_end), text.find("bold").unwrap());
+        // Sentence punctuation stops (dyn20 A, R31):
+        // after `words.` the first Ctrl+Shift+Left lands
+        // before the `.`, the second at the word start;
+        // forward from before the `.` lands after it.
+        let text = "final words.";
+        let dot = text.len() - 1;
+        assert_eq!(prev_word_start(text, text.len()), dot);
+        assert_eq!(
+            prev_word_start(text, dot),
+            text.find("words").unwrap()
+        );
+        assert_eq!(
+            prev_word_start(text, text.find("words").unwrap()),
+            text.find("final").unwrap()
+        );
+        assert_eq!(next_word_end(text, dot), text.len());
     }
 
     #[test]

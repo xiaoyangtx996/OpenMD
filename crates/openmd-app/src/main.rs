@@ -84,6 +84,18 @@ struct RootApp {
     /// stops receiving / releases the instance role.
     _instance_listener: Option<instance::Listener>,
     _app_lock: Option<instance::AppLock>,
+    /// GL clear colour for the viewport about to paint
+    /// (dyn6 A D-178): eframe asks the *root* app for one
+    /// clear colour per paint, but each document window
+    /// has its own theme bg, and the central panel no
+    /// longer paints an opaque ground fill over the clear
+    /// (that full-window rect was ~1/3 of the software-GL
+    /// frame CPU). `update` records the bg of the window
+    /// it is about to drive; immediate viewports paint
+    /// inside `show_viewport_immediate`, before the next
+    /// window is driven, so the recorded value is the
+    /// painting window's.
+    clear_bg: std::cell::Cell<[f32; 4]>,
 }
 
 impl RootApp {
@@ -115,6 +127,9 @@ impl RootApp {
             instance_rx: None,
             _instance_listener: None,
             _app_lock: None,
+            clear_bg: std::cell::Cell::new(
+                egui::Color32::WHITE.to_normalized_gamma_f32(),
+            ),
         }
     }
 
@@ -243,6 +258,12 @@ impl RootApp {
 }
 
 impl eframe::App for RootApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // dyn6 A D-178: the painting window's theme bg
+        // (recorded in `update`); see `clear_bg`.
+        self.clear_bg.get()
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.frames == 0 {
             startup_prof::mark("root_first_update");
@@ -281,6 +302,10 @@ impl eframe::App for RootApp {
         let mut windows = std::mem::take(&mut self.windows);
         let mut pending: Vec<(usize, WindowRequest)> = Vec::new();
         for (i, win) in windows.iter_mut().enumerate() {
+            // dyn6 A D-178: this window's ground colour
+            // for the paint that follows its update.
+            self.clear_bg
+                .set(win.app.theme.bg.to_normalized_gamma_f32());
             let host_on_root = cfg!(target_os = "windows") && i == 0;
             if host_on_root {
                 win.app.update(ctx, frame);
@@ -306,6 +331,15 @@ impl eframe::App for RootApp {
                     let cascade = (win.uid.min(8) as f32) * 28.0;
                     builder = builder.with_position([x + cascade, y + cascade]);
                 }
+                // Frame-cost diagnostic (D-174): the
+                // immediate-viewport call includes the
+                // document update, tessellation, paint
+                // and swap, which FRAME_PROFILE (update
+                // only) cannot see.
+                static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let profile = *PROFILE
+                    .get_or_init(|| std::env::var_os("OPENMD_PROFILE_FRAMES").is_some());
+                let prof_t0 = profile.then(std::time::Instant::now);
                 ctx.show_viewport_immediate(
                     id,
                     builder,
@@ -313,6 +347,12 @@ impl eframe::App for RootApp {
                         win.app.update(vctx, frame);
                     },
                 );
+                if let Some(t0) = prof_t0 {
+                    eprintln!(
+                        "ROOT_FRAME doc_ms={:.3}",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
             }
             if win.app.close_requested {
                 win.closed = true;
@@ -334,6 +374,16 @@ impl eframe::App for RootApp {
             }
         }
         self.frames += 1;
+        // The root viewport paints after this update: on
+        // Windows it hosts the first document, so its
+        // clear colour must be that window's bg, not the
+        // last immediate window driven above (dyn6 A).
+        if cfg!(target_os = "windows") {
+            if let Some(first) = windows.first() {
+                self.clear_bg
+                    .set(first.app.theme.bg.to_normalized_gamma_f32());
+            }
+        }
         self.windows = windows;
         for (i, req) in pending {
             self.handle_request(req, i, ctx);
@@ -908,6 +958,17 @@ fn main() -> eframe::Result<()> {
                     .with_taskbar(false)
             }
         },
+        // Repainting is request-driven (no idle spin), and
+        // animation frames are paced to ~60 fps by
+        // `request_anim_repaint` (dyn4 F R4-01: the delay
+        // compensates egui's predicted_dt subtraction, so
+        // the pacing is real and vsync-off no longer
+        // means back-to-back spins); a swap-interval wait
+        // on top of that only coarsened animation steps
+        // on software GL (R15 D-178: ~90 ms frame gaps,
+        // intermediates 1/3-2/3 of Typora's). Measured
+        // +25% animation frames with vsync off in Xvfb.
+        vsync: false,
         ..Default::default()
     };
     // Startup prep (v14): everything the first frame needs that

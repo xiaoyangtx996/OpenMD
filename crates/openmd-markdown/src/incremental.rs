@@ -520,10 +520,19 @@ fn block_references_labels(block: &Block, labels: &[String]) -> bool {
 /// definitions would contaminate the slice (an unclosed fence /
 /// comment / metadata block swallowing them, a slice-local
 /// definition the document does not have, …): the caller expands
-/// the slice or falls back to a full parse.
-fn parse_slice_with_defs(slice: &str, defs: &RefDefs, ext: &Extensions) -> Option<ParsedDoc> {
+/// the slice or falls back to a full parse. `at_doc_start` says
+/// the slice begins at the true document start (offset 0), the
+/// only place empty front matter may merge (dyn9 review P2-1);
+/// a mid-document slice opening with `---\n\n---` is two
+/// thematic breaks.
+fn parse_slice_with_defs(
+    slice: &str,
+    defs: &RefDefs,
+    ext: &Extensions,
+    at_doc_start: bool,
+) -> Option<ParsedDoc> {
     if defs.is_empty() {
-        return Some(parse_single_impl(slice, ext, false));
+        return Some(parse_single_impl(slice, ext, false, at_doc_start));
     }
     let slice_defs = extract_ref_defs(slice, ext);
     if slice_defs.keys().any(|label| !defs.contains_key(label)) {
@@ -548,7 +557,7 @@ fn parse_slice_with_defs(slice: &str, defs: &RefDefs, ext: &Extensions) -> Optio
         }
         let prefix = format!("{defs_text}\n");
         let text = format!("{prefix}{slice}");
-        let mut doc = parse_single_impl(&text, ext, false);
+        let mut doc = parse_single_impl(&text, ext, false, false);
         let base = prefix.len();
         if doc.blocks.iter().any(|b| b.source_start < base)
             || doc.headings.iter().any(|h| h.source_start < base)
@@ -568,7 +577,7 @@ fn parse_slice_with_defs(slice: &str, defs: &RefDefs, ext: &Extensions) -> Optio
         Some(doc)
     } else {
         let text = format!("{slice}\n\n{defs_text}");
-        let doc = parse_single_impl(&text, ext, false);
+        let doc = parse_single_impl(&text, ext, false, at_doc_start);
         // Contamination: a block reaching into the appended
         // definitions (unclosed fence/comment/metadata/math), or a
         // block born inside them (a definition that failed to be
@@ -985,7 +994,9 @@ pub fn parse_incremental(
             return None;
         }
         let slice = &new_text[slice_start_old..slice_end_new];
-        let Some(doc) = parse_slice_with_defs(slice, &new_defs, ext) else {
+        let Some(doc) =
+            parse_slice_with_defs(slice, &new_defs, ext, slice_start_old == 0)
+        else {
             // Attached definitions contaminated the slice (e.g. an
             // unclosed fence swallowing them): swallow more blocks
             // and retry, or refuse at the document end.
@@ -1480,9 +1491,11 @@ pub fn parse_parallel(text: &str, ext: &Extensions) -> Option<ParsedDoc> {
         // thread competing for cores/allocator arenas.
         let handles: Vec<_> = chunks[1..]
             .iter()
-            .map(|chunk| scope.spawn(|| parse_slice_with_defs(chunk, &defs, ext)))
+            .map(|chunk| {
+                scope.spawn(|| parse_slice_with_defs(chunk, &defs, ext, false))
+            })
             .collect();
-        let first = parse_slice_with_defs(chunks[0], &defs, ext);
+        let first = parse_slice_with_defs(chunks[0], &defs, ext, true);
         let mut docs = vec![first];
         // A panicking chunk worker degrades to re-parsing that
         // chunk on this thread (exact same result) instead of
@@ -1491,7 +1504,7 @@ pub fn parse_parallel(text: &str, ext: &Extensions) -> Option<ParsedDoc> {
         docs.extend(handles.into_iter().zip(chunks[1..].iter()).map(
             |(h, chunk)| match h.join() {
                 Ok(doc) => doc,
-                Err(_) => parse_slice_with_defs(chunk, &defs, ext),
+                Err(_) => parse_slice_with_defs(chunk, &defs, ext, false),
             },
         ));
         docs
@@ -1864,6 +1877,48 @@ More text [a][r1] here.
         assert!(
             incremental_used > 150,
             "incremental path rarely taken with references: {incremental_used}/500"
+        );
+    }
+
+    #[test]
+    fn dyn9r_empty_front_matter_only_at_doc_start() {
+        // P2-1: a mid-document slice that happens to
+        // start at `---\n\n---` must keep two thematic
+        // breaks; a slice starting at offset 0 keeps the
+        // empty front matter merged as Yaml.
+        let ext = Extensions::default();
+        let old = "# T\n\npara one\n\n---\n\n---\n\npara two\n\npara three\n";
+        let new = old.replace("para two", "para 2 changed");
+        let inc = parse_incremental(crate::parse(old, &ext), old, &new, &ext)
+            .expect("incremental taken");
+        assert_same(&inc.doc, &crate::parse(&new, &ext), "mid double hr");
+        assert_eq!(
+            inc.doc
+                .blocks
+                .iter()
+                .filter(|b| matches!(b.kind, crate::BlockKind::Hr))
+                .count(),
+            2,
+            "{:?}",
+            inc.doc.blocks
+        );
+        assert!(
+            !inc.doc
+                .blocks
+                .iter()
+                .any(|b| matches!(b.kind, crate::BlockKind::Yaml)),
+            "{:?}",
+            inc.doc.blocks
+        );
+        let old = "---\n\n---\n\n# Hi\n\npara\n\nmore\n";
+        let new = old.replace("para", "para changed");
+        let inc = parse_incremental(crate::parse(old, &ext), old, &new, &ext)
+            .expect("incremental taken");
+        assert_same(&inc.doc, &crate::parse(&new, &ext), "doc-start empty yaml");
+        assert!(
+            matches!(inc.doc.blocks[0].kind, crate::BlockKind::Yaml),
+            "{:?}",
+            inc.doc.blocks
         );
     }
 
